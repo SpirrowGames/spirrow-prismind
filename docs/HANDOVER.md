@@ -131,6 +131,7 @@ default_user = "default"
 - セッション状態: `"prismind:session:{project}:{user}"`（デフォルト/レガシー）
   - コンテキスト author 分割時: `"prismind:session:{project}:{user}:{author}"`
   - `author` 空は従来キー形式を維持（後方互換）。保存済み author は `list_context_authors` で取得可能
+  - thread 分割時: `"prismind:thread_session:{project}:{user}:{author}:{thread}"`（`thread` は `author` 必須、空白のみ・`:` 含みは拒否）。一覧系は両方の名前空間を走査し、`list_context_authors` は (user, author) 単位で 1 行
 - 現在プロジェクト: `"prismind:current_project:{user}"`
 
 ### Google Sheets構成（プロジェクトごと）

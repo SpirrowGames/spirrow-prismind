@@ -107,6 +107,17 @@ Claude Codeの設定に追加:
 author（ロール）ごとに独立したコンテキストを保持できます。`author` 空の場合は
 従来のキー形式を維持します（後方互換）。
 
+`start_session` / `end_session` / `save_session` / `update_session_progress` /
+`delete_session` は任意の `thread` 引数も受け取ります。author のコンテキストを
+thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{user}:{author}:{thread}`）
+に分割します。`thread` には `author` が必須で、空白だけの値と `:` を含む値は
+拒否されます。`thread` 付きの場合、保存系ツールは解決後の
+`partition: {user, author, thread}` を返し、`start_session` は `thread_state` を
+返します：`found` / `none`（`partition` 付き。`none` は空の状態を返し、author
+単位のレコードにはフォールバックしません）、または `unread`（ストアを読んで
+いない。`partition` の代わりに `reason` と `resolved`）。`thread` なしの呼び出しは
+従来どおりです。
+
 ### プロジェクト管理
 | ツール | 説明 |
 |--------|------|
