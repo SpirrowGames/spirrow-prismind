@@ -107,6 +107,9 @@ def parse_last_verified(value: Any) -> Optional[date]:
 def _strip_fences(text: str) -> str:
     """Blank out fenced code blocks (``` or ~~~, three or more).
 
+    A backtick opener whose rest of line holds another backtick is not a
+    fence (CommonMark); a tilde opener's info string may hold backticks.
+
     A fence closes on a line of the same character at least as long. An
     unclosed fence runs to the end of the text.
     """
@@ -116,6 +119,12 @@ def _strip_fences(text: str) -> str:
     for line in text.split("\n"):
         if fence_char is None:
             m = _FENCE_OPEN_RE.match(line)
+            # A backtick fence's info string cannot contain a backtick, so a
+            # line like ```x``` is an inline code span, not an opener
+            # (tests/test_doc_links.py::TestBodyNonLinks::
+            # test_triple_backtick_inline_span_is_not_a_fence).
+            if m and m.group(1)[0] == "`" and "`" in line[m.end():]:
+                m = None
             if m:
                 fence_char = m.group(1)[0]
                 fence_len = len(m.group(1))

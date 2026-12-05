@@ -89,6 +89,20 @@ class TestBodyNonLinks:
     def test_unclosed_fence_runs_to_end(self):
         assert extract_body_links("[[a:c]]\n```\n[[a:b]]\n") == ["a:c"]
 
+    def test_triple_backtick_inline_span_is_not_a_fence(self):
+        # Gate round 1: ```example``` is inline code; the link after it
+        # must survive, and a link inside the span is still ignored.
+        assert extract_body_links("```example```\nSee [[a:missing]].") == [
+            "a:missing"
+        ]
+        assert extract_body_links("```[[a:b]]```\n[[a:c]]") == ["a:c"]
+
+    def test_backtick_in_backtick_info_string_is_not_a_fence(self):
+        assert extract_body_links("```py `x\n[[a:c]]") == ["a:c"]
+
+    def test_tilde_fence_info_string_may_hold_backticks(self):
+        assert extract_body_links("~~~ `md`\n[[a:b]]\n~~~\n[[a:c]]") == ["a:c"]
+
     def test_inline_code(self):
         assert extract_body_links("`[[a:b]]` and ``x [[a:d]] ` y`` [[a:c]]") == [
             "a:c"
