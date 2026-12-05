@@ -1,8 +1,8 @@
 """Catalog management tools for Spirrow-Prismind."""
 
 import logging
-from datetime import datetime
-from typing import Optional
+from datetime import date, datetime, timezone
+from typing import Any, Optional
 
 from ..integrations import (
     DocumentStore,
@@ -10,17 +10,22 @@ from ..integrations import (
     GoogleSheetsClient,
     RAGClient,
 )
+from ..integrations.doc_links import (
+    DEAD_STATUSES,
+    DEFAULT_STALE_AFTER_DAYS,
+    build_link_graph,
+    lint_documents,
+    normalize_checks,
+)
 from ..models import CatalogEntry, SearchCatalogResult, SyncCatalogResult
 from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
 
-# Statuses that mean "do not surface this any more". `archived` is what
-# DocumentStore.delete() writes as its reversible delete (design §6.3), and
-# `superseded` marks a document explicitly replaced by another. Both must
-# stay out of search results by default; `draft` must not, because a draft
-# is live work, which is exactly what people search for.
-DEAD_STATUSES = frozenset({"archived", "superseded"})
+# DEAD_STATUSES (archived, superseded) lives in integrations.doc_links and is
+# re-exported here. Both must stay out of search results by default; `draft`
+# must not, because a draft is live work, which is exactly what people
+# search for.
 
 
 class CatalogTools:
@@ -342,6 +347,23 @@ class CatalogTools:
                 message=f"ドキュメントストアの走査に失敗しました: {e}",
             )
 
+        # The link graph spans every repository, or every link into another
+        # repository would look broken. If the full scan fails the sync still
+        # goes ahead on this project's documents alone (design D6); the
+        # message says so (tests/test_catalog_tools.py::
+        # TestDocumentLinksFilesystem::test_sync_survives_full_scan_failure).
+        graph_scope_note = ""
+        try:
+            graph_docs = self.store.scan(None)
+        except Exception as e:
+            logger.warning(
+                f"Full scan for the link graph failed; building it from "
+                f"project '{project}' only: {e}"
+            )
+            graph_docs = docs
+            graph_scope_note = "（リンクグラフはプロジェクト内のみ）"
+        graph = build_link_graph(graph_docs)
+
         deleted_count = self.rag.delete_catalog_entries_by_project(project)
         logger.info(
             f"Deleted {deleted_count} existing catalog entries for project {project}"
@@ -375,6 +397,10 @@ class CatalogTools:
                     "creator": str(fm.get("creator") or ""),
                     "status": str(fm.get("status") or "active"),
                     "legacy_drive_id": str(fm.get("legacy_drive_id") or ""),
+                    # links / backlinks / supersedes / superseded_by. A
+                    # cache: another project's backlinks stay as of its
+                    # last sync. check_document_links reads the files.
+                    **graph.for_doc(doc.doc_id),
                 },
                 content=doc.body,
             )
@@ -383,8 +409,113 @@ class CatalogTools:
         return SyncCatalogResult(
             success=True,
             synced_count=synced_count,
-            message=f"{synced_count} 件の目録エントリを同期しました。",
+            message=f"{synced_count} 件の目録エントリを同期しました。{graph_scope_note}",
         )
+
+    def check_document_links(
+        self,
+        project: Optional[str] = None,
+        doc_type: Optional[str] = None,
+        checks: Optional[list[str]] = None,
+        stale_after_days: Any = DEFAULT_STALE_AFTER_DAYS,
+        user: Optional[str] = None,
+        today: Optional[date] = None,
+    ) -> dict[str, Any]:
+        """Read-only lint of document links (filesystem backend only).
+
+        Reads the files directly, not the RAG catalog, so no sync is
+        needed. Targets are the live documents of ``project`` (``doc_type``
+        exact match if given); links resolve against every repository.
+
+        Args:
+            project: Project to check (None for current)
+            doc_type: Only check documents of this type
+            checks: Subset of ``doc_links.ALL_CHECKS``; None runs them all
+            stale_after_days: ``stale`` threshold, an integer >= 0
+            user: User ID
+            today: Fixed "today" for tests; defaults to today in UTC
+
+        Returns:
+            ``{success, project, doc_type, checks, stale_after_days,
+            checked_count, counts, findings, message}``; on failure
+            ``{success: False, message}``.
+        """
+        if not isinstance(self.store, FilesystemDocumentStore):
+            return {
+                "success": False,
+                "message": (
+                    "check_document_links は filesystem バックエンド専用です。"
+                    "現在のドキュメントストアでは使えません。"
+                ),
+            }
+
+        try:
+            run_checks = normalize_checks(checks)
+        except ValueError as e:
+            return {"success": False, "message": str(e)}
+
+        if (
+            isinstance(stale_after_days, bool)
+            or not isinstance(stale_after_days, int)
+            or stale_after_days < 0
+        ):
+            return {
+                "success": False,
+                "message": (
+                    f"stale_after_days は 0 以上の整数にしてください: "
+                    f"{stale_after_days!r}"
+                ),
+            }
+
+        user = user or self.user_name
+        if project is None:
+            project = self.project_tools.get_current_project_id(user)
+        if not project:
+            return {"success": False, "message": "プロジェクトが選択されていません。"}
+
+        try:
+            targets = self.store.scan(project)
+        except Exception as e:
+            logger.error(f"Failed to scan project '{project}': {e}")
+            return {
+                "success": False,
+                "message": f"ドキュメントストアの走査に失敗しました: {e}",
+            }
+        # Unlike sync_catalog, a failed full scan fails the lint: checking
+        # against this project alone would report every link into another
+        # repository as broken_link (tests/test_catalog_tools.py::
+        # TestDocumentLinksFilesystem::test_full_scan_failure_fails_the_lint).
+        try:
+            all_docs = self.store.scan(None)
+        except Exception as e:
+            logger.error(f"Failed to scan all repositories: {e}")
+            return {
+                "success": False,
+                "message": f"全リポジトリの走査に失敗しました: {e}",
+            }
+
+        today = today or datetime.now(timezone.utc).date()
+        result = lint_documents(
+            targets,
+            all_docs,
+            checks=run_checks,
+            stale_after_days=stale_after_days,
+            today=today,
+            doc_type=doc_type,
+        )
+        total = len(result["findings"])
+        return {
+            "success": True,
+            "project": project,
+            "doc_type": doc_type,
+            "checks": run_checks,
+            "stale_after_days": stale_after_days,
+            **result,
+            "message": (
+                f"{result['checked_count']} 件を検査し、"
+                f"{total} 件の所見がありました。"
+            ),
+        }
 
     def get_document_by_phase_task(
         self,

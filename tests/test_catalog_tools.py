@@ -556,3 +556,167 @@ class TestSearchCatalogStatusDefault:
         result = catalog_tools.search_catalog(project="nostatus_proj", limit=50)
 
         assert "bare_doc" in {d.doc_id for d in result.documents}
+
+
+class TestDocumentLinksFilesystem:
+    """check_document_links and the link graph in sync_catalog.
+
+    T-llm-wiki-links-and-lint P1: T4, T7, T8 and the tool's argument checks.
+    Two repositories, so cross-repository links are exercised.
+    """
+
+    @pytest.fixture
+    def store(self, tmp_path):
+        from spirrow_prismind.integrations.filesystem_document_store import (
+            FilesystemDocumentStore,
+        )
+
+        a = tmp_path / "spirrow-docs" / "docs"
+        b = tmp_path / "spirrow-prismind" / "docs"
+        a.mkdir(parents=True)
+        b.mkdir(parents=True)
+        # Unquoted YAML: `related: [[...]]` is a nested list and
+        # `last_verified` a date -- both have to be read as such.
+        (a / "hub.md").write_text(
+            "---\n"
+            "id: platform:hub\n"
+            "title: Hub\n"
+            "type: design\n"
+            "last_verified: 2026-12-01\n"
+            "related: [[prismind:design]]\n"
+            "---\n\n"
+            "See [[prismind:design#links]] and [[platform:gone]].\n"
+            "```sh\n[[ -n \"$x\" ]] && echo [[platform:in-fence]]\n```\n",
+            encoding="utf-8",
+        )
+        (b / "design.md").write_text(
+            "---\n"
+            "id: prismind:design\n"
+            "title: Design\n"
+            "type: design\n"
+            "last_verified: 2026-12-01\n"
+            "supersedes: []\n"
+            "---\n\n"
+            "Back to [[platform:hub|the hub]].\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "repos.toml").write_text(
+            "[repos]\n"
+            'spirrow-docs = "spirrow-docs"\n'
+            'spirrow-prismind = "spirrow-prismind"\n',
+            encoding="utf-8",
+        )
+        return FilesystemDocumentStore(root=str(tmp_path))
+
+    @pytest.fixture
+    def tools(self, store, mock_rag_client, mock_sheets_client, project_tools):
+        from spirrow_prismind.tools.catalog_tools import CatalogTools
+
+        return CatalogTools(
+            rag_client=mock_rag_client,
+            sheets_client=mock_sheets_client,
+            project_tools=project_tools,
+            user_name="test_user",
+            store=store,
+        )
+
+    def _check(self, tools, **kwargs):
+        from datetime import date
+
+        kwargs.setdefault("project", "spirrow-docs")
+        return tools.check_document_links(today=date(2026, 12, 5), **kwargs)
+
+    def test_cross_repo_link_is_not_broken(self, tools):
+        # T4: platform:hub (spirrow-docs) -> prismind:design (spirrow-prismind)
+        r = self._check(tools, checks=["broken_link", "orphan"])
+
+        assert r["success"] is True
+        assert r["checked_count"] == 1
+        assert [(f["check"], f.get("target")) for f in r["findings"]] == [
+            ("broken_link", "platform:gone")
+        ]
+        assert r["counts"] == {"broken_link": 1, "orphan": 0}
+
+    def test_all_checks_and_response_shape(self, tools):
+        r = self._check(tools)
+
+        from spirrow_prismind.integrations.doc_links import ALL_CHECKS
+
+        assert r["checks"] == list(ALL_CHECKS)
+        assert r["stale_after_days"] == 180
+        assert r["project"] == "spirrow-docs"
+        assert r["doc_type"] is None
+        assert set(r["counts"]) == set(r["checks"])
+        assert all(isinstance(f, dict) for f in r["findings"])
+
+    def test_doc_type_filter(self, tools):
+        r = self._check(tools, doc_type="wiki")
+        assert r["checked_count"] == 0
+        assert r["findings"] == []
+
+    @pytest.mark.parametrize("checks", [[], ["broken_link", "nope"]])
+    def test_bad_checks_are_refused(self, tools, checks):
+        r = self._check(tools, checks=checks)
+        assert r["success"] is False
+        assert "broken_link" in r["message"]
+
+    @pytest.mark.parametrize("days", [-1, "180", 1.5, True])
+    def test_bad_stale_after_days_is_refused(self, tools, days):
+        r = self._check(tools, stale_after_days=days)
+        assert r["success"] is False
+
+    def test_full_scan_failure_fails_the_lint(self, tools, store, monkeypatch):
+        real_scan = store.scan
+
+        def scan(project_id=None):
+            if project_id is None:
+                raise OSError("disk gone")
+            return real_scan(project_id)
+
+        monkeypatch.setattr(store, "scan", scan)
+        r = self._check(tools)
+        assert r["success"] is False
+        assert "disk gone" in r["message"]
+
+    def test_google_backend_refuses(self, catalog_tools):
+        # T8: the default fixture's store is not a FilesystemDocumentStore.
+        r = catalog_tools.check_document_links(project="test")
+        assert r["success"] is False
+        assert "filesystem" in r["message"]
+
+    def test_sync_puts_cross_repo_backlinks_in_metadata(
+        self, tools, mock_rag_client
+    ):
+        # T7: sync spirrow-prismind; its design doc is linked from
+        # spirrow-docs' hub.
+        result = tools.sync_catalog(project="spirrow-prismind")
+        assert result.success is True
+        assert "プロジェクト内のみ" not in result.message
+
+        storage = mock_rag_client._storage[mock_rag_client.collection_name]
+        meta = storage["catalog:spirrow-prismind:prismind:design"].metadata
+        assert meta["backlinks"] == ["platform:hub"]
+        assert meta["links"] == ["platform:hub"]
+        assert meta["supersedes"] == []
+        assert meta["superseded_by"] == []
+
+    def test_sync_survives_full_scan_failure(
+        self, tools, store, mock_rag_client, monkeypatch
+    ):
+        real_scan = store.scan
+
+        def scan(project_id=None):
+            if project_id is None:
+                raise OSError("disk gone")
+            return real_scan(project_id)
+
+        monkeypatch.setattr(store, "scan", scan)
+        result = tools.sync_catalog(project="spirrow-prismind")
+
+        assert result.success is True
+        assert result.synced_count == 1
+        assert "リンクグラフはプロジェクト内のみ" in result.message
+        storage = mock_rag_client._storage[mock_rag_client.collection_name]
+        meta = storage["catalog:spirrow-prismind:prismind:design"].metadata
+        assert meta["backlinks"] == []
+        assert meta["links"] == ["platform:hub"]
