@@ -63,6 +63,9 @@ class SessionState:
     next_action: str = ""
     updated_at: str = ""
     embodiment: Optional[str] = None  # ADR-2026-05-29-12 self-declared
+    # Thread partition ("" = the author-level / legacy record). A non-empty
+    # value selects the ``prismind:thread_session:`` key namespace.
+    thread: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -84,7 +87,31 @@ class SessionState:
             next_action=data.get("next_action", ""),
             updated_at=data.get("updated_at", ""),
             embodiment=data.get("embodiment"),
+            thread=data.get("thread") or "",
         )
+
+
+SESSION_KEY_PREFIX = "prismind:session:"
+THREAD_SESSION_KEY_PREFIX = "prismind:thread_session:"
+
+
+def validate_session_partition(author: str, thread: str) -> None:
+    """Reject an ``(author, thread)`` pair that cannot name a thread record.
+
+    ``thread == ""`` is the legacy (author-level) partition and is always
+    accepted. A non-empty ``thread`` is rejected with ``ValueError`` when
+    ``author`` is empty, when it is only whitespace, or when it contains
+    ``:`` (the key separator). Pinned by
+    ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``.
+    """
+    if not thread:
+        return
+    if not author:
+        raise ValueError("thread requires a non-empty author")
+    if not thread.strip():
+        raise ValueError("thread must not be whitespace only")
+    if ":" in thread:
+        raise ValueError("thread must not contain ':'")
 
 
 @dataclass
@@ -862,7 +889,9 @@ class MemoryClient:
     # Session State Operations
     # =======================
 
-    def _session_key(self, project: str, user: str, author: str = "") -> str:
+    def _session_key(
+        self, project: str, user: str, author: str = "", thread: str = ""
+    ) -> str:
         """Generate session state key.
 
         When ``author`` is empty the legacy key format
@@ -870,7 +899,17 @@ class MemoryClient:
         before context-author partitioning remain readable. When ``author`` is
         given it becomes the last key segment, allowing multiple independent
         contexts (one per author/role) under the same project+user.
+
+        When ``thread`` is non-empty the key is
+        ``prismind:thread_session:{project}:{user}:{author}:{thread}``; with
+        ``thread`` empty it is the same string as before threads existed
+        (``tests/test_session_thread_partition.py::TestT4Legacy``). Invalid
+        ``(author, thread)`` pairs raise ``ValueError`` (see
+        ``validate_session_partition``).
         """
+        validate_session_partition(author, thread)
+        if thread:
+            return f"{THREAD_SESSION_KEY_PREFIX}{project}:{user}:{author}:{thread}"
         if author:
             return f"prismind:session:{project}:{user}:{author}"
         return f"prismind:session:{project}:{user}"
@@ -880,9 +919,15 @@ class MemoryClient:
         project: str,
         user: str,
         author: str = "",
+        thread: str = "",
     ) -> Optional[SessionState]:
-        """Get session state for a project/user/author."""
-        key = self._session_key(project, user, author)
+        """Get session state for one project/user/author/thread key.
+
+        Reads exactly that key: a thread record that does not exist answers
+        ``None`` and is not filled from the author-level record
+        (``tests/test_session_thread_partition.py::TestT11PartitionMatchesKey``).
+        """
+        key = self._session_key(project, user, author, thread)
         entry = self.get(key)
 
         if entry is None or entry.value is None:
@@ -903,9 +948,11 @@ class MemoryClient:
         self,
         state: SessionState,
     ) -> MemoryOperationResult:
-        """Save session state."""
+        """Save session state under the key its project/user/author/thread name."""
+        key = self._session_key(
+            state.project, state.user, state.author, state.thread
+        )
         state.updated_at = datetime.now().isoformat()
-        key = self._session_key(state.project, state.user, state.author)
 
         return self.set(key, state.to_dict())
 
@@ -914,9 +961,10 @@ class MemoryClient:
         project: str,
         user: str,
         author: str = "",
+        thread: str = "",
     ) -> MemoryOperationResult:
-        """Delete session state."""
-        key = self._session_key(project, user, author)
+        """Delete the one session key the project/user/author/thread name."""
+        key = self._session_key(project, user, author, thread)
         return self.delete(key)
 
     # =============================
@@ -973,24 +1021,31 @@ class MemoryClient:
         self,
         project: str,
     ) -> list[SessionState]:
-        """Get all session states for a project."""
-        prefix = f"prismind:session:{project}:"
-        keys = self.list_keys(prefix)
-
+        """Get all session states for a project, legacy and thread keys alike."""
         sessions = []
-        for key in keys:
-            entry = self.get(key)
-            if entry and entry.value:
-                if isinstance(entry.value, str):
-                    try:
-                        value = json.loads(entry.value)
-                        sessions.append(SessionState.from_dict(value))
-                    except json.JSONDecodeError:
-                        pass
-                else:
-                    sessions.append(SessionState.from_dict(entry.value))
+        for prefix in (SESSION_KEY_PREFIX, THREAD_SESSION_KEY_PREFIX):
+            for key in self.list_keys(f"{prefix}{project}:"):
+                state = self._load_listed_session(key)
+                if state is not None:
+                    sessions.append(state)
 
         return sessions
+
+    def _load_listed_session(self, key: str) -> Optional[SessionState]:
+        """Read one listed session key; empty or undecodable values are skipped."""
+        entry = self.get(key)
+        if not (entry and entry.value):
+            return None
+        return self._load_session_entry_value(entry.value)
+
+    @staticmethod
+    def _load_session_entry_value(raw: Any) -> Optional[SessionState]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                return None
+        return SessionState.from_dict(raw)
 
     def get_all_sessions_for_user(
         self,
@@ -1002,23 +1057,12 @@ class MemoryClient:
         context-author partitioning makes the key end with the author segment
         instead of the user.
         """
-        all_keys = self.list_keys("prismind:session:")
-
         sessions = []
-        for key in all_keys:
-            entry = self.get(key)
-            if not (entry and entry.value):
-                continue
-            if isinstance(entry.value, str):
-                try:
-                    value = json.loads(entry.value)
-                except json.JSONDecodeError:
-                    continue
-            else:
-                value = entry.value
-            state = SessionState.from_dict(value)
-            if state.user == user:
-                sessions.append(state)
+        for prefix in (SESSION_KEY_PREFIX, THREAD_SESSION_KEY_PREFIX):
+            for key in self.list_keys(prefix):
+                state = self._load_listed_session(key)
+                if state is not None and state.user == user:
+                    sessions.append(state)
 
         return sessions
 

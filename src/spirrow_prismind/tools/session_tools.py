@@ -25,12 +25,27 @@ from ..models import (
     SaveSessionResult,
     SessionContext,
     SessionInfo,
+    SessionPartition,
     UpdateSummaryResult,
     UpsertIdentityResult,
+)
+from ..integrations.memory_client import validate_session_partition
+from ..models.session import (
+    THREAD_STATE_FOUND,
+    THREAD_STATE_NONE,
+    THREAD_STATE_UNREAD,
 )
 from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
+
+
+class SessionPartitionError(ValueError):
+    """A session call named a ``(author, thread)`` pair that is not allowed.
+
+    Raised by ``SessionTools._resolve_partition`` before the store is touched;
+    the server dispatch turns it into ``success: False`` with ``error``.
+    """
 
 
 class SessionTools:
@@ -85,11 +100,45 @@ class SessionTools:
         # フォールバック: ローカル状態
         return self._current_project
 
+    def _resolve_partition(
+        self,
+        user: Optional[str],
+        author: Optional[str],
+        thread: Optional[str],
+        *,
+        for_start: bool,
+    ) -> SessionPartition:
+        """Fill in the defaults for ``(user, author, thread)`` in one place.
+
+        The user default is the one each tool used before threads existed:
+        ``start_session`` / ``delete_session`` take ``user or user_name``;
+        the save-type tools take ``user or current user or user_name``.
+        The store key and the ``partition`` echo are both built from the
+        returned value. Raises ``SessionPartitionError`` (before any store
+        access) for an author-less thread, a whitespace-only thread, or a
+        thread containing ``:`` -- pinned by
+        ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``.
+        """
+        if for_start:
+            resolved_user = user or self.user_name
+        else:
+            resolved_user = user or self._current_user or self.user_name
+        resolved_author = author or ""
+        resolved_thread = thread or ""
+        try:
+            validate_session_partition(resolved_author, resolved_thread)
+        except ValueError as e:
+            raise SessionPartitionError(str(e)) from e
+        return SessionPartition(
+            user=resolved_user, author=resolved_author, thread=resolved_thread
+        )
+
     def start_session(
         self,
         project: Optional[str] = None,
         user: Optional[str] = None,
         author: Optional[str] = None,
+        thread: Optional[str] = None,
     ) -> SessionContext:
         """Start a session and load saved state.
 
@@ -97,20 +146,44 @@ class SessionTools:
             project: Project ID (None to use current)
             user: User ID (uses default if None)
             author: Context author/role partition (empty = default context)
+            thread: Thread partition under the author (empty = the
+                author-level record). With a thread the result carries
+                ``thread_state``; an unwritten thread answers ``none`` with an
+                empty state and is not filled from the author-level record.
 
         Returns:
             SessionContext with loaded state and recommendations
         """
-        user = user or self.user_name
-        author = author or ""
-        
+        part = self._resolve_partition(user, author, thread, for_start=True)
+        user = part.user
+        author = part.author
+        threaded = bool(part.thread)
+
         # Get project (from parameter or current)
         if project is None:
             current = self.memory.get_current_project(user)
             if current:
                 project = current.project_id
-        
+
         if not project:
+            if threaded:
+                return SessionContext(
+                    project="",
+                    project_name="",
+                    user=user,
+                    author=author,
+                    started_at=datetime.now(),
+                    current_phase="",
+                    current_task="",
+                    last_completed="",
+                    blockers=[],
+                    recommended_docs=[],
+                    notes="プロジェクトが指定されていません。switch_project でプロジェクトを選択してください。",
+                    thread=part.thread,
+                    thread_state=THREAD_STATE_UNREAD,
+                    unread_reason="no_project",
+                    resolved={},
+                )
             return SessionContext(
                 project="",
                 project_name="",
@@ -128,6 +201,16 @@ class SessionTools:
         # Get project config
         config = self.project_tools.get_project_config(project, user)
         if not config:
+            unread = (
+                dict(
+                    thread=part.thread,
+                    thread_state=THREAD_STATE_UNREAD,
+                    unread_reason="project_config_not_found",
+                    resolved={"project": project},
+                )
+                if threaded
+                else {}
+            )
             return SessionContext(
                 project=project,
                 project_name="",
@@ -140,10 +223,13 @@ class SessionTools:
                 blockers=[],
                 recommended_docs=[],
                 notes=f"プロジェクト '{project}' の設定が見つかりません。",
+                **unread,
             )
-        
+
         # Load session state from Memory
-        session_state = self.memory.get_session_state(project, user, author)
+        session_state = self.memory.get_session_state(
+            project, user, author, part.thread
+        )
         
         # Track session
         self._session_start = datetime.now()
@@ -192,6 +278,13 @@ class SessionTools:
             notes=notes,
             last_summary=last_summary,
             next_action=next_action,
+            thread=part.thread,
+            thread_state=(
+                (THREAD_STATE_FOUND if session_state else THREAD_STATE_NONE)
+                if threaded
+                else None
+            ),
+            partition=part if threaded else None,
         )
 
     def end_session(
@@ -203,6 +296,7 @@ class SessionTools:
         project: Optional[str] = None,
         user: Optional[str] = None,
         author: Optional[str] = None,
+        thread: Optional[str] = None,
         embodiment: Optional[str] = None,
     ) -> EndSessionResult:
         """End the session and save state.
@@ -214,14 +308,16 @@ class SessionTools:
             notes: Notes for next session
             project: Project ID (uses current if None)
             user: User ID (uses default if None)
+            thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
 
         Returns:
             EndSessionResult
         """
-        user = user or self._current_user or self.user_name
-        author = author or ""
+        part = self._resolve_partition(user, author, thread, for_start=False)
+        user = part.user
+        author = part.author
         if project is None or project == "":
             project = self._get_current_project(user)
 
@@ -240,13 +336,16 @@ class SessionTools:
             duration = timedelta(0)
 
         # Load existing state
-        existing_state = self.memory.get_session_state(project, user, author)
+        existing_state = self.memory.get_session_state(
+            project, user, author, part.thread
+        )
 
         # Build updated state
         state = SessionState(
             project=project,
             user=user,
             author=author,
+            thread=part.thread,
             current_phase=existing_state.current_phase if existing_state else "",
             current_task=existing_state.current_task if existing_state else "",
             last_completed=existing_state.last_completed if existing_state else "",
@@ -285,6 +384,7 @@ class SessionTools:
             session_duration=duration,
             saved_to=saved_to,
             message=message,
+            partition=part if part.thread else None,
         )
 
     def save_session(
@@ -298,6 +398,7 @@ class SessionTools:
         project: Optional[str] = None,
         user: Optional[str] = None,
         author: Optional[str] = None,
+        thread: Optional[str] = None,
         embodiment: Optional[str] = None,
     ) -> SaveSessionResult:
         """Save session state without ending.
@@ -311,14 +412,16 @@ class SessionTools:
             current_task: Update current task
             project: Project ID (uses current if None)
             user: User ID (uses default if None)
+            thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
 
         Returns:
             SaveSessionResult
         """
-        user = user or self._current_user or self.user_name
-        author = author or ""
+        part = self._resolve_partition(user, author, thread, for_start=False)
+        user = part.user
+        author = part.author
         if project is None or project == "":
             project = self._get_current_project(user)
 
@@ -330,13 +433,16 @@ class SessionTools:
             )
 
         # Load existing state
-        existing_state = self.memory.get_session_state(project, user, author)
+        existing_state = self.memory.get_session_state(
+            project, user, author, part.thread
+        )
 
         # Build updated state
         state = SessionState(
             project=project,
             user=user,
             author=author,
+            thread=part.thread,
             current_phase=current_phase if current_phase is not None else (existing_state.current_phase if existing_state else ""),
             current_task=current_task if current_task is not None else (existing_state.current_task if existing_state else ""),
             last_completed=existing_state.last_completed if existing_state else "",
@@ -368,6 +474,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
+            partition=part if part.thread else None,
         )
 
     def update_progress(
@@ -379,6 +486,7 @@ class SessionTools:
         project: Optional[str] = None,
         user: Optional[str] = None,
         author: Optional[str] = None,
+        thread: Optional[str] = None,
         embodiment: Optional[str] = None,
     ) -> SaveSessionResult:
         """Update progress in the session.
@@ -390,14 +498,16 @@ class SessionTools:
             blockers: Updated blockers
             project: Project ID (uses current if None)
             user: User ID
+            thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
 
         Returns:
             SaveSessionResult
         """
-        user = user or self._current_user or self.user_name
-        author = author or ""
+        part = self._resolve_partition(user, author, thread, for_start=False)
+        user = part.user
+        author = part.author
         if project is None or project == "":
             project = self._get_current_project(user)
 
@@ -409,7 +519,9 @@ class SessionTools:
             )
 
         # Load existing state
-        existing_state = self.memory.get_session_state(project, user, author)
+        existing_state = self.memory.get_session_state(
+            project, user, author, part.thread
+        )
 
         # Build updated state
         last_completed = completed_task if completed_task else (existing_state.last_completed if existing_state else "")
@@ -418,6 +530,7 @@ class SessionTools:
             project=project,
             user=user,
             author=author,
+            thread=part.thread,
             current_phase=current_phase if current_phase is not None else (existing_state.current_phase if existing_state else ""),
             current_task=current_task if current_task is not None else (existing_state.current_task if existing_state else ""),
             last_completed=last_completed,
@@ -449,6 +562,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
+            partition=part if part.thread else None,
         )
 
     def update_summary(
@@ -745,6 +859,7 @@ class SessionTools:
                     last_summary=state.last_summary,
                     next_action=state.next_action,
                     updated_at=updated_at,
+                    thread=state.thread,
                 ))
 
             # Sort by updated_at descending (most recent first)
@@ -772,6 +887,7 @@ class SessionTools:
         project: str,
         user: Optional[str] = None,
         author: Optional[str] = None,
+        thread: Optional[str] = None,
     ) -> DeleteSessionResult:
         """Delete a saved session.
 
@@ -779,12 +895,17 @@ class SessionTools:
             project: Project ID of the session to delete
             user: User ID (uses default if None)
             author: Context author/role partition (empty = default context)
+            thread: Thread partition. With a thread only that thread's key is
+                deleted; without one only the author-level (legacy) key is.
+                There is no bulk delete of an author's thread keys.
 
         Returns:
             DeleteSessionResult
         """
-        user = user or self.user_name
-        author = author or ""
+        part = self._resolve_partition(user, author, thread, for_start=True)
+        user = part.user
+        author = part.author
+        thread_note = f", thread={part.thread}" if part.thread else ""
 
         if not project:
             return DeleteSessionResult(
@@ -794,24 +915,28 @@ class SessionTools:
 
         try:
             # Check if session exists
-            existing = self.memory.get_session_state(project, user, author)
+            existing = self.memory.get_session_state(
+                project, user, author, part.thread
+            )
             if not existing:
                 return DeleteSessionResult(
                     success=False,
                     project=project,
                     user=user,
-                    message=f"セッションが見つかりません: project={project}, user={user}, author={author or '(default)'}",
+                    message=f"セッションが見つかりません: project={project}, user={user}, author={author or '(default)'}{thread_note}",
                 )
 
             # Delete the session
-            result = self.memory.delete_session_state(project, user, author)
+            result = self.memory.delete_session_state(
+                project, user, author, part.thread
+            )
 
             if result.success:
                 return DeleteSessionResult(
                     success=True,
                     project=project,
                     user=user,
-                    message=f"セッションを削除しました: project={project}, user={user}",
+                    message=f"セッションを削除しました: project={project}, user={user}{thread_note}",
                 )
             else:
                 return DeleteSessionResult(

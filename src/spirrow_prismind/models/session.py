@@ -7,6 +7,29 @@ from typing import Optional
 from .document import DocReference
 
 
+@dataclass(frozen=True)
+class SessionPartition:
+    """The resolved ``(user, author, thread)`` a session call acts on.
+
+    Built once per call by ``SessionTools._resolve_partition``; the store key
+    and the ``partition`` echo in tool responses are both made from it, never
+    from the raw tool arguments.
+    """
+
+    user: str
+    author: str
+    thread: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"user": self.user, "author": self.author, "thread": self.thread}
+
+
+# ``thread_state`` values of a start_session called with a thread.
+THREAD_STATE_FOUND = "found"
+THREAD_STATE_NONE = "none"
+THREAD_STATE_UNREAD = "unread"
+
+
 @dataclass
 class SessionContext:
     """Context returned when starting a session."""
@@ -35,6 +58,16 @@ class SessionContext:
 
     # Context-author partition this context belongs to ("" = default/legacy)
     author: str = ""
+
+    # Thread partition ("" = not called with a thread). The fields below are
+    # only set when the call carried a thread: ``thread_state`` is
+    # found / none / unread; ``partition`` is set for found / none;
+    # ``unread_reason`` and ``resolved`` are set for unread.
+    thread: str = ""
+    thread_state: Optional[str] = None
+    partition: Optional[SessionPartition] = None
+    unread_reason: str = ""
+    resolved: Optional[dict[str, str]] = None
 
 
 @dataclass
@@ -108,6 +141,8 @@ class EndSessionResult:
     session_duration: timedelta = field(default_factory=lambda: timedelta(0))
     saved_to: list[str] = field(default_factory=list)
     message: str = ""
+    # Set only when the call carried a thread and a state was written.
+    partition: Optional[SessionPartition] = None
 
 
 @dataclass
@@ -117,6 +152,8 @@ class SaveSessionResult:
     success: bool
     saved_to: list[str] = field(default_factory=list)
     message: str = ""
+    # Set only when the call carried a thread and a state was written.
+    partition: Optional[SessionPartition] = None
 
 
 @dataclass
@@ -133,6 +170,7 @@ class SessionInfo:
     last_summary: str = ""
     next_action: str = ""
     updated_at: Optional[datetime] = None
+    thread: str = ""  # "" for legacy (author-level) records
 
 
 @dataclass

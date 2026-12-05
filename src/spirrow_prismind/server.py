@@ -40,9 +40,23 @@ from .tools import (
     SessionTools,
     SetupTools,
 )
+from .tools.session_tools import SessionPartitionError
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
+
+
+def _with_partition(result: Any, response: dict) -> dict:
+    """Add ``partition`` to a save-type response when the call had a thread.
+
+    The echo is the ``SessionPartition`` the tool resolved and built its store
+    key from (``result.partition``), never the raw tool arguments. Calls
+    without a thread leave ``result.partition`` unset, so their response is
+    unchanged.
+    """
+    if result.partition is not None:
+        response["partition"] = result.partition.to_dict()
+    return response
 
 # Tools that must never overlap a catalog rebuild. A rebuild deletes a
 # project's whole RAG catalog and re-adds it one document at a time, which
@@ -160,6 +174,10 @@ TOOLS = [
                     "type": "string",
                     "description": "Context author/role partition to restore (omit for the default context)",
                 },
+                "thread": {
+                    "type": "string",
+                    "description": "Thread partition under 'author' (omit for the author-level context). Requires 'author'; must not be whitespace only or contain ':'.",
+                },
                 "embodiment": {
                     "type": ["string", "null"],
                     "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
@@ -198,6 +216,10 @@ TOOLS = [
                 "author": {
                     "type": "string",
                     "description": "Context author/role partition (omit for the default context)",
+                },
+                "thread": {
+                    "type": "string",
+                    "description": "Thread partition under 'author' (omit for the author-level context). Requires 'author'; must not be whitespace only or contain ':'.",
                 },
                 "embodiment": {
                     "type": ["string", "null"],
@@ -246,6 +268,10 @@ TOOLS = [
                     "type": "string",
                     "description": "Context author/role partition (omit for the default context)",
                 },
+                "thread": {
+                    "type": "string",
+                    "description": "Thread partition under 'author' (omit for the author-level context). Requires 'author'; must not be whitespace only or contain ':'.",
+                },
                 "embodiment": {
                     "type": ["string", "null"],
                     "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
@@ -284,6 +310,10 @@ TOOLS = [
                 "author": {
                     "type": "string",
                     "description": "Context author/role partition (omit for the default context)",
+                },
+                "thread": {
+                    "type": "string",
+                    "description": "Thread partition under 'author' (omit for the author-level context). Requires 'author'; must not be whitespace only or contain ':'.",
                 },
                 "embodiment": {
                     "type": ["string", "null"],
@@ -327,6 +357,10 @@ TOOLS = [
                 "author": {
                     "type": "string",
                     "description": "Context author/role partition to delete (omit for the default context)",
+                },
+                "thread": {
+                    "type": "string",
+                    "description": "Thread partition under 'author' (omit for the author-level context). Requires 'author'; must not be whitespace only or contain ':'.",
                 },
             },
             "required": ["project"],
@@ -1959,11 +1993,15 @@ class PrismindServer:
 
         # Session Management
         if name == "start_session":
-            result = self._session_tools.start_session(
-                project=args.get("project"),
-                author=args.get("author"),
-            )
-            return {
+            try:
+                result = self._session_tools.start_session(
+                    project=args.get("project"),
+                    author=args.get("author"),
+                    thread=args.get("thread"),
+                )
+            except SessionPartitionError as e:
+                return {"success": False, "error": str(e)}
+            response = {
                 "success": True,
                 "project": result.project,
                 "project_name": result.project_name,
@@ -1980,57 +2018,77 @@ class PrismindServer:
                 "last_summary": result.last_summary,
                 "next_action": result.next_action,
             }
-        
+            if result.thread_state is not None:
+                response["thread_state"] = result.thread_state
+                if result.partition is not None:
+                    response["partition"] = result.partition.to_dict()
+                else:
+                    response["reason"] = result.unread_reason
+                    response["resolved"] = dict(result.resolved or {})
+            return response
+
         elif name == "end_session":
-            result = self._session_tools.end_session(
-                summary=args.get("summary"),
-                next_action=args.get("next_action"),
-                blockers=args.get("blockers"),
-                notes=args.get("notes"),
-                project=args.get("project"),
-                author=args.get("author"),
-                embodiment=args.get("embodiment"),
-            )
-            return {
+            try:
+                result = self._session_tools.end_session(
+                    summary=args.get("summary"),
+                    next_action=args.get("next_action"),
+                    blockers=args.get("blockers"),
+                    notes=args.get("notes"),
+                    project=args.get("project"),
+                    author=args.get("author"),
+                    thread=args.get("thread"),
+                    embodiment=args.get("embodiment"),
+                )
+            except SessionPartitionError as e:
+                return {"success": False, "error": str(e)}
+            return _with_partition(result, {
                 "success": result.success,
                 "session_duration": str(result.session_duration),
                 "saved_to": result.saved_to,
                 "message": result.message,
-            }
+            })
 
         elif name == "save_session":
-            result = self._session_tools.save_session(
-                summary=args.get("summary"),
-                next_action=args.get("next_action"),
-                blockers=args.get("blockers"),
-                notes=args.get("notes"),
-                current_phase=args.get("current_phase"),
-                current_task=args.get("current_task"),
-                project=args.get("project"),
-                author=args.get("author"),
-                embodiment=args.get("embodiment"),
-            )
-            return {
+            try:
+                result = self._session_tools.save_session(
+                    summary=args.get("summary"),
+                    next_action=args.get("next_action"),
+                    blockers=args.get("blockers"),
+                    notes=args.get("notes"),
+                    current_phase=args.get("current_phase"),
+                    current_task=args.get("current_task"),
+                    project=args.get("project"),
+                    author=args.get("author"),
+                    thread=args.get("thread"),
+                    embodiment=args.get("embodiment"),
+                )
+            except SessionPartitionError as e:
+                return {"success": False, "error": str(e)}
+            return _with_partition(result, {
                 "success": result.success,
                 "saved_to": result.saved_to,
                 "message": result.message,
-            }
+            })
 
         elif name == "update_session_progress":
-            result = self._session_tools.update_progress(
-                current_phase=args.get("current_phase"),
-                current_task=args.get("current_task"),
-                completed_task=args.get("completed_task"),
-                blockers=args.get("blockers"),
-                project=args.get("project"),
-                author=args.get("author"),
-                embodiment=args.get("embodiment"),
-            )
-            return {
+            try:
+                result = self._session_tools.update_progress(
+                    current_phase=args.get("current_phase"),
+                    current_task=args.get("current_task"),
+                    completed_task=args.get("completed_task"),
+                    blockers=args.get("blockers"),
+                    project=args.get("project"),
+                    author=args.get("author"),
+                    thread=args.get("thread"),
+                    embodiment=args.get("embodiment"),
+                )
+            except SessionPartitionError as e:
+                return {"success": False, "error": str(e)}
+            return _with_partition(result, {
                 "success": result.success,
                 "saved_to": result.saved_to,
                 "message": result.message,
-            }
+            })
 
         elif name == "list_sessions":
             result = self._session_tools.list_sessions(
@@ -2051,6 +2109,7 @@ class PrismindServer:
                         "last_summary": s.last_summary,
                         "next_action": s.next_action,
                         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+                        "thread": s.thread,
                     }
                     for s in result.sessions
                 ],
@@ -2059,11 +2118,15 @@ class PrismindServer:
             }
 
         elif name == "delete_session":
-            result = self._session_tools.delete_session(
-                project=args["project"],
-                user=args.get("user"),
-                author=args.get("author"),
-            )
+            try:
+                result = self._session_tools.delete_session(
+                    project=args["project"],
+                    user=args.get("user"),
+                    author=args.get("author"),
+                    thread=args.get("thread"),
+                )
+            except SessionPartitionError as e:
+                return {"success": False, "error": str(e)}
             return {
                 "success": result.success,
                 "project": result.project,

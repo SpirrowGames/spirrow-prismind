@@ -107,6 +107,17 @@ optional `author` argument. It adds a partition segment to the session key
 multiple independent contexts — one per author/role. An empty `author` keeps
 the legacy key for backward compatibility.
 
+`start_session` / `end_session` / `save_session` / `update_session_progress` /
+`delete_session` also accept an optional `thread` argument, which partitions an
+author's context per thread under a separate key namespace
+(`prismind:thread_session:{project}:{user}:{author}:{thread}`). `thread`
+requires `author`, and must not be whitespace only or contain `:`. With a
+`thread`, the save-type tools echo the resolved `partition: {user, author,
+thread}`, and `start_session` adds `thread_state`: `found` / `none` (with
+`partition`; `none` returns an empty state and never falls back to the
+author-level record) or `unread` (the store was not read; `reason` and
+`resolved` instead of `partition`). Calls without `thread` behave as before.
+
 ### Project Management
 | Tool | Description |
 |------|-------------|

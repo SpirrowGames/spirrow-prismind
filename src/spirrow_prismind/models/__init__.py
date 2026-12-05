@@ -61,6 +61,7 @@ from .session import (
     SaveSessionResult,
     SessionContext,
     SessionInfo,
+    SessionPartition,
     SessionState,
     UpsertIdentityResult,
 )
@@ -146,6 +147,7 @@ __all__ = [
     "SaveSessionResult",
     "SessionContext",
     "SessionInfo",
+    "SessionPartition",
     "SessionState",
     "UpsertIdentityResult",
     # Setup
