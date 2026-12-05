@@ -29,6 +29,7 @@ from .integrations import (
     MemoryClient,
     RAGClient,
 )
+from .integrations.doc_links import ALL_CHECKS, DEFAULT_STALE_AFTER_DAYS
 from .integrations.lexora_rerank import LexoraReranker
 from .tools import (
     CatalogTools,
@@ -913,6 +914,48 @@ TOOLS = [
                 "project": {
                     "type": "string",
                     "description": "Project ID (uses current project if omitted)",
+                },
+            },
+        },
+    ),
+    Tool(
+        name="check_document_links",
+        description=(
+            "Read-only lint of links between documents (filesystem backend "
+            "only). Reads the files directly, so no sync_catalog is needed; "
+            "links resolve across every repository. The links/backlinks in "
+            "the catalog are a cache: another project's backlinks stay as of "
+            "that project's last sync, while this tool is always current."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Project ID (uses current project if omitted)",
+                },
+                "doc_type": {
+                    "type": "string",
+                    "description": "Only check documents of this type (exact match)",
+                },
+                "checks": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_CHECKS)},
+                    "description": (
+                        "Checks to run (all if omitted): broken_link = target "
+                        "does not exist; dead_link = target archived/superseded; "
+                        "orphan = no live document links here; stale = "
+                        "last_verified older than stale_after_days; unverified "
+                        "= last_verified missing or not a date; "
+                        "superseded_active = listed in some supersedes but "
+                        "still live."
+                    ),
+                },
+                "stale_after_days": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": DEFAULT_STALE_AFTER_DAYS,
+                    "description": "Threshold for the stale check, in days",
                 },
             },
         },
@@ -1903,7 +1946,7 @@ class PrismindServer:
             "delete_document", "list_documents",
             "list_document_types", "register_document_type", "delete_document_type",
             "find_similar_document_type",
-            "search_catalog", "sync_catalog",
+            "search_catalog", "sync_catalog", "check_document_links",
             "get_progress", "update_task_status", "add_task",
             "get_task", "delete_task", "update_task",
         ]
@@ -2421,6 +2464,16 @@ class PrismindServer:
                 "message": result.message,
             }
         
+        elif name == "check_document_links":
+            return self._catalog_tools.check_document_links(
+                project=args.get("project"),
+                doc_type=args.get("doc_type"),
+                checks=args.get("checks"),
+                stale_after_days=args.get(
+                    "stale_after_days", DEFAULT_STALE_AFTER_DAYS
+                ),
+            )
+
         # Knowledge Operations
         elif name == "add_knowledge":
             result = self._knowledge_tools.add_knowledge(

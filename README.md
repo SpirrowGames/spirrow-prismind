@@ -128,6 +128,7 @@ the legacy key for backward compatibility.
 |------|-------------|
 | `search_catalog` | Search the document catalog |
 | `sync_catalog` | Sync catalog (Sheets → RAG) |
+| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active (filesystem backend) |
 
 ### Knowledge Operations
 | Tool | Description |

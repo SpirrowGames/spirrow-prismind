@@ -13,6 +13,7 @@ the fields so MCP validation does not silently strip them.
 """
 
 import asyncio
+import json
 from unittest.mock import MagicMock
 
 from spirrow_prismind.server import PrismindServer, TOOLS
@@ -594,3 +595,105 @@ class TestSearchCatalogStatusDispatch:
 
     def test_schema_declares_status(self):
         assert "status" in _tool_schema("search_catalog")["properties"]
+
+
+class TestCheckDocumentLinksDispatch:
+    """T9: arguments reach CatalogTools; the schema enum is ALL_CHECKS."""
+
+    def test_dispatch_forwards_arguments_and_returns_dict(self):
+        server, catalog = _make_server_with_mock_catalog()
+        catalog.check_document_links.return_value = {
+            "success": True,
+            "findings": [{"check": "orphan", "doc_id": "a:b", "path": "x.md"}],
+        }
+
+        result = asyncio.run(
+            server._dispatch_tool(
+                "check_document_links",
+                {
+                    "project": "p",
+                    "doc_type": "wiki",
+                    "checks": ["orphan"],
+                    "stale_after_days": 30,
+                },
+            )
+        )
+
+        kwargs = catalog.check_document_links.call_args.kwargs
+        assert kwargs == {
+            "project": "p",
+            "doc_type": "wiki",
+            "checks": ["orphan"],
+            "stale_after_days": 30,
+        }
+        assert result["findings"][0] == {
+            "check": "orphan",
+            "doc_id": "a:b",
+            "path": "x.md",
+        }
+
+    def test_omitted_arguments_take_defaults(self):
+        server, catalog = _make_server_with_mock_catalog()
+        catalog.check_document_links.return_value = {"success": True}
+
+        asyncio.run(server._dispatch_tool("check_document_links", {}))
+
+        kwargs = catalog.check_document_links.call_args.kwargs
+        assert kwargs["project"] is None
+        assert kwargs["checks"] is None
+        assert kwargs["stale_after_days"] == 180
+
+    def test_through_call_tool_with_real_catalog_tools(self, tmp_path):
+        """End to end through the MCP handler with a real filesystem store."""
+        from spirrow_prismind.integrations.filesystem_document_store import (
+            FilesystemDocumentStore,
+        )
+        from spirrow_prismind.tools.catalog_tools import CatalogTools
+
+        docs = tmp_path / "r" / "docs"
+        docs.mkdir(parents=True)
+        (docs / "a.md").write_text(
+            "---\nid: r:a\nlast_verified: 2026-12-01\n---\n[[r:missing]]\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "repos.toml").write_text('[repos]\nr = "r"\n', encoding="utf-8")
+
+        server = PrismindServer()
+        server._initialized = True
+        server._project_tools = MagicMock()
+        server._catalog_tools = CatalogTools(
+            rag_client=MagicMock(),
+            sheets_client=MagicMock(),
+            project_tools=MagicMock(),
+            store=FilesystemDocumentStore(root=str(tmp_path)),
+        )
+
+        out = asyncio.run(
+            server._handle_tool_call(
+                "check_document_links",
+                {"project": "r", "checks": ["broken_link"]},
+            )
+        )
+        payload = json.loads(out[0].text)
+        assert payload["success"] is True
+        assert payload["counts"] == {"broken_link": 1}
+        assert payload["findings"] == [
+            {
+                "check": "broken_link",
+                "doc_id": "r:a",
+                "path": "r/docs/a.md",
+                "target": "r:missing",
+            }
+        ]
+
+    def test_schema_enum_matches_all_checks(self):
+        from spirrow_prismind.integrations.doc_links import ALL_CHECKS
+
+        schema = _tool_schema("check_document_links")
+        assert schema["properties"]["checks"]["items"]["enum"] == list(ALL_CHECKS)
+        assert set(schema["properties"]) == {
+            "project",
+            "doc_type",
+            "checks",
+            "stale_after_days",
+        }
