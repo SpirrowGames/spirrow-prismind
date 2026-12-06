@@ -118,6 +118,15 @@ thread}`, and `start_session` adds `thread_state`: `found` / `none` (with
 author-level record) or `unread` (the store was not read; `reason` and
 `resolved` instead of `partition`). Calls without `thread` behave as before.
 
+With a `thread`, `author` must resolve to a registered identity of the user
+(ADR-2026-05-29-11): it is matched case-insensitively with whitespace / `_` /
+`-` runs treated alike (`bohr`, ` BOHR ` -> `Bohr`), or through an explicit
+alias (`bohr_main` -> `Bohr`), and the key and `partition` use the canonical
+name. An unknown or ambiguous author fails with `success: false`,
+`error_kind: "partition_not_found"` and `candidates` (plus `collisions` when
+ambiguous) before any session key is touched. The `unread` exits come first.
+Calls without `thread` keep the raw author and are not resolved.
+
 ### Project Management
 | Tool | Description |
 |------|-------------|
