@@ -770,3 +770,30 @@ class TestT20AliasCollisionAndMissingTarget:
         assert other.session_keys("set") == []
         # the alias does not create the identity it points at
         assert not any(op == "set" and k.startswith(IDENTITY_PREFIX) for op, k in other.calls)
+
+    def test_sole_registered_bohr_main_without_bohr_resolves(self):
+        # PR #38 gate round 1: with no Bohr for the user the alias is dead, so
+        # the only registered identity bohr-main is reachable on all 5 tools.
+        other = RecordingStore()
+        other.register("bohr-main")
+        other.calls.clear()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=other,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        srv = PrismindServer()
+        srv._initialized = True
+        srv._project_tools = tools.project_tools
+        srv._session_tools = tools
+        key = f"{THREAD_PREFIX}{PROJECT}:{DEFAULT_USER}:bohr-main:A"
+        for tool in ("save_session", "update_session_progress", "end_session",
+                     "start_session", "delete_session"):
+            resp = call(srv, tool, {
+                "project": PROJECT, "author": "bohr_main", "thread": "A",
+                **SAVE_ARGS[tool],
+            })
+            assert resp["success"] is True, (tool, resp)
+            assert "error_kind" not in resp
+        assert set(other.session_keys("set")) == {key}
+        assert other.session_keys("delete") == [key]

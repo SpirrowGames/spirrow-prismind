@@ -89,3 +89,9 @@ class TestResolvePartition:
     def test_no_suffix_rule_for_other_personas(self):
         with pytest.raises(PartitionNotFoundError):
             resolve_partition(_memory("Einstein"), USER, "einstein_main")
+
+    def test_sole_registered_identity_matching_a_dead_alias_resolves(self):
+        # PR #38 gate round 1: Bohr is not registered, so the alias is dead
+        # and the sole registered bohr-main is not ambiguous.
+        for spelling in ("bohr-main", "bohr_main", "BOHR MAIN"):
+            assert resolve_partition(_memory("bohr-main"), USER, spelling) == "bohr-main"

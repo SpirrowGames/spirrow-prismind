@@ -86,8 +86,9 @@ def resolve_partition(memory: Any, user: str, author: str) -> str:
          a registered identity of ``user``;
       3. otherwise ``PartitionNotFoundError``.
     Ambiguity is refused before step 1 returns: two registered identities
-    with the same normalised name, or an alias key that a registered
-    identity also normalises to, raise ``PartitionNotFoundError`` with the
+    with the same normalised name, or a live alias (target registered for
+    ``user``) whose key a registered identity also normalises to, raise
+    ``PartitionNotFoundError`` with the
     colliding names instead of picking one. Each branch is pinned in
     ``tests/test_partition_resolver.py``.
     """
@@ -95,7 +96,11 @@ def resolve_partition(memory: Any, user: str, author: str) -> str:
     key = normalize_author(author)
 
     matches = sorted({n for n in names if normalize_author(n) == key})
+    # An alias is live only when its target is registered for this user; a
+    # dead alias neither resolves nor collides with a registered identity.
     alias_target = EXPLICIT_ALIASES.get(key)
+    if alias_target not in names:
+        alias_target = None
 
     if len(matches) > 1:
         raise PartitionNotFoundError(author, names, matches)
@@ -103,6 +108,6 @@ def resolve_partition(memory: Any, user: str, author: str) -> str:
         raise PartitionNotFoundError(author, names, [matches[0], alias_target])
     if matches:
         return matches[0]
-    if alias_target is not None and alias_target in names:
+    if alias_target is not None:
         return alias_target
     raise PartitionNotFoundError(author, names)
