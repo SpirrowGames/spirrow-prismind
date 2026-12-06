@@ -6,6 +6,7 @@ Pure functions only; the tool and sync wiring are in test_catalog_tools.py.
 from datetime import date, datetime
 
 import pytest
+import yaml
 
 from spirrow_prismind.integrations.doc_links import (
     ALL_CHECKS,
@@ -457,6 +458,19 @@ class TestInvalidLink:
         # element is the inner list ["a:b"], rendered as "[a:b]".
         d = doc("a:x", related=[["a:b"]], supersedes=["[[a:c]]"])
         assert self.invalid(d) == [("related", "[a:b]"), ("supersedes", "[[a:c]]")]
+
+    def test_frontmatter_trailing_newline_is_invalid(self):
+        # A YAML literal block element parses to "a:b\n"; a regex ending
+        # in `$` with .match() would accept it.
+        fm = yaml.safe_load("related:\n  - |\n    a:b\nsupersedes:\n  - |\n    a:c\n")
+        assert fm["related"] == ["a:b\n"]
+        d = doc("a:x", **fm)
+        assert self.invalid(d) == [("related", "a:b\n"), ("supersedes", "a:c\n")]
+
+    def test_body_trailing_newline_cannot_pass(self):
+        # Body candidates never span a line, so a newline cannot reach the
+        # strict check there: the unclosed `[[a:b` is the finding.
+        assert self.invalid(doc("a:x", "[[a:b\n]]")) == [("body", "[[a:b")]
 
     def test_frontmatter_negative(self):
         d = doc("a:x", related=["a:b", "c-1:d-2"], supersedes=["a:old"])

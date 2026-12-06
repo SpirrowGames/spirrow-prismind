@@ -82,7 +82,10 @@ _BLANK_LINE_SPLIT_RE = re.compile(r"(\n[ \t]*\n)")
 # Conventions v1.4 §3.3: the only valid link is ``[[<id>]]`` with exactly one
 # colon and lowercase ``[a-z0-9-]`` on both sides. Frontmatter ``related`` /
 # ``supersedes`` hold the same id bare. Used by the invalid_link check only;
-# the graph keeps using DOC_ID_RE.
+# the graph keeps using DOC_ID_RE. Always apply with fullmatch: ``$`` alone
+# also matches before a final newline, so ``"a:b\n"`` (a YAML literal block)
+# would pass (tests/test_doc_links.py::TestInvalidLink::
+# test_frontmatter_trailing_newline_is_invalid).
 STRICT_DOC_ID_RE = re.compile(r"^[a-z0-9-]+:[a-z0-9-]+$")
 
 # Frontmatter fields whose shape invalid_link checks (D8.1).
@@ -331,7 +334,7 @@ def invalid_body_links(body: str) -> list[str]:
                 raw = line[i : close + 2]
                 inner = line[i + 2 : close]
                 nxt = line.find("[[", close + 2)
-            if inner is None or not STRICT_DOC_ID_RE.match(inner):
+            if inner is None or not STRICT_DOC_ID_RE.fullmatch(inner):
                 seen.setdefault(raw, None)
             i = nxt
     return list(seen)
@@ -368,7 +371,7 @@ def invalid_frontmatter_refs(frontmatter: dict[str, Any]) -> list[tuple[str, str
             continue
         seen: dict[str, None] = {}
         for item in value:
-            if isinstance(item, str) and STRICT_DOC_ID_RE.match(item):
+            if isinstance(item, str) and STRICT_DOC_ID_RE.fullmatch(item):
                 continue
             seen.setdefault(_render(item), None)
         out.extend((key, raw) for raw in seen)
