@@ -349,6 +349,28 @@ class TestUnverified:
         r = lint([doc("a:x", last_verified=date(2026, 1, 1))], checks=["unverified"])
         assert found(r, "unverified") == []
 
+    # D8.3: conventions v1.4 lets a type: wiki draft omit last_verified.
+    def test_draft_wiki_missing_is_negative(self):
+        d = doc("a:x", type="wiki", status="draft")
+        del d.frontmatter["last_verified"]
+        assert found(lint([d], checks=["unverified"]), "unverified") == []
+
+    def test_draft_wiki_not_a_date_is_positive(self):
+        d = doc("a:x", type="wiki", status="draft", last_verified="TBD")
+        assert found(lint([d], checks=["unverified"]), "unverified")[0][
+            "last_verified"
+        ] == "TBD"
+
+    def test_active_wiki_missing_is_positive(self):
+        d = doc("a:x", type="wiki", status="active")
+        del d.frontmatter["last_verified"]
+        assert len(found(lint([d], checks=["unverified"]), "unverified")) == 1
+
+    def test_draft_non_wiki_missing_is_positive(self):
+        d = doc("a:x", type="design", status="draft")
+        del d.frontmatter["last_verified"]
+        assert len(found(lint([d], checks=["unverified"]), "unverified")) == 1
+
 
 class TestSupersededActive:
     def test_positive_declared_by_live(self):
@@ -378,6 +400,93 @@ class TestSupersededActive:
 
     def test_negative_not_declared(self):
         assert found(lint([doc("a:x")], checks=["superseded_active"]), "superseded_active") == []
+
+
+class TestInvalidLink:
+    """D8.1: conventions v1.4 §3.3 syntax; the graph is unchanged (D8.2)."""
+
+    def invalid(self, d):
+        return [
+            (f["location"], f["raw"])
+            for f in found(lint([d], checks=["invalid_link"]), "invalid_link")
+        ]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "[[a:b|X]]",
+            "[[a:b#x]]",
+            "[[A:b]]",
+            "[[a:b/c]]",
+            "[[a:b:c]]",
+            "[[a]]",
+            '[[ -n "$x" ]]',
+        ],
+    )
+    def test_body_positive(self, raw):
+        assert self.invalid(doc("a:x", f"See {raw} here.")) == [("body", raw)]
+
+    def test_unclosed_runs_to_end_of_line(self):
+        d = doc("a:x", "See [[a:b and more  \nnext [[a:c]] line")
+        assert self.invalid(d) == [("body", "[[a:b and more")]
+
+    def test_body_negative(self):
+        d = doc(
+            "a:x",
+            "[[a:b]] and [[a-1:c-2]]\n`[[a:b|X]]`\n```\n[[ -n \"$x\" ]]\n```\n",
+        )
+        assert self.invalid(d) == []
+
+    def test_each_raw_once(self):
+        assert self.invalid(doc("a:x", "[[a:b|X]] [[a:b|X]]")) == [("body", "[[a:b|X]]")]
+
+    def test_frontmatter_scalar_string_is_one_finding(self):
+        d = doc("a:x", related="a:b, a:c")
+        assert self.invalid(d) == [("related", "a:b, a:c")]
+
+    def test_frontmatter_bad_elements_each(self):
+        d = doc("a:x", related=["a:b", "spirrow-docs", "A:B"], supersedes=["a:o|X"])
+        assert self.invalid(d) == [
+            ("related", "spirrow-docs"),
+            ("related", "A:B"),
+            ("supersedes", "a:o|X"),
+        ]
+
+    def test_frontmatter_bracketed_element(self):
+        # YAML reads unquoted `related: [[a:b]]` as [["a:b"]]; the bad
+        # element is the inner list ["a:b"], rendered as "[a:b]".
+        d = doc("a:x", related=[["a:b"]], supersedes=["[[a:c]]"])
+        assert self.invalid(d) == [("related", "[a:b]"), ("supersedes", "[[a:c]]")]
+
+    def test_frontmatter_negative(self):
+        d = doc("a:x", related=["a:b", "c-1:d-2"], supersedes=["a:old"])
+        assert self.invalid(d) == []
+        assert self.invalid(doc("a:x", related=None)) == []
+
+    def test_related_docs_not_checked(self):
+        assert self.invalid(doc("a:x", related_docs="A:B, x")) == []
+
+    def test_edge_kept(self):
+        docs = [doc("a:x", "[[a:b|X]]"), doc("a:b")]
+        assert build_link_graph(docs).links["a:x"] == ["a:b"]
+        r = lint(docs)
+        assert found(r, "broken_link") == []
+        assert [f["raw"] for f in found(r, "invalid_link")] == ["[[a:b|X]]"]
+
+    def test_finding_shape(self):
+        hits = found(lint([doc("a:x", "[[a:b#s]]")], checks=["invalid_link"]), "invalid_link")
+        assert hits == [
+            {
+                "check": "invalid_link",
+                "doc_id": "a:x",
+                "path": "a/x.md",
+                "location": "body",
+                "raw": "[[a:b#s]]",
+            }
+        ]
+
+    def test_last_in_all_checks(self):
+        assert ALL_CHECKS[-1] == "invalid_link"
 
 
 class TestLintShape:

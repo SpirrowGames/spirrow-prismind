@@ -15,7 +15,19 @@ A document refers to another in two ways:
 replaced the listed ones, and it is kept apart from ``links``.
 
 Design: thread T-llm-wiki-links-and-lint, msg-167 (D1-D7) as amended by
-msg-169 and msg-171.
+msg-169 and msg-171; the ``invalid_link`` check and the draft-wiki rule for
+``unverified`` are D8 (msg-186, msg-188).
+
+The graph is built from the lenient extraction above. Conventions v1.4
+§3.3 is stricter (``[[<id>]]`` only, id ``[a-z0-9-]+:[a-z0-9-]+``, bare ids
+in frontmatter); writing that does not meet it is reported by
+``invalid_link`` while its edge stays in the graph, so backlinks and
+broken_link do not lose ids the store itself issues.
+
+This lint covers link syntax, link relations and freshness only. Zero
+findings do not mean a document conforms to conventions v1.4 as a whole:
+``type`` values, ``sources``, the ``(src: ...)`` citation format and other
+frontmatter requirements are not checked.
 """
 
 from __future__ import annotations
@@ -42,6 +54,7 @@ ALL_CHECKS: tuple[str, ...] = (
     "stale",
     "unverified",
     "superseded_active",
+    "invalid_link",
 )
 
 DEFAULT_STALE_AFTER_DAYS = 180
@@ -65,6 +78,15 @@ _BODY_LINK_RE = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _BLANK_LINE_SPLIT_RE = re.compile(r"(\n[ \t]*\n)")
+
+# Conventions v1.4 §3.3: the only valid link is ``[[<id>]]`` with exactly one
+# colon and lowercase ``[a-z0-9-]`` on both sides. Frontmatter ``related`` /
+# ``supersedes`` hold the same id bare. Used by the invalid_link check only;
+# the graph keeps using DOC_ID_RE.
+STRICT_DOC_ID_RE = re.compile(r"^[a-z0-9-]+:[a-z0-9-]+$")
+
+# Frontmatter fields whose shape invalid_link checks (D8.1).
+STRICT_REF_FIELDS: tuple[str, ...] = ("related", "supersedes")
 
 
 # ----------------------------------------------------------------------
@@ -280,6 +302,80 @@ def document_supersedes(doc_id: str, frontmatter: dict[str, Any]) -> list[str]:
 
 
 # ----------------------------------------------------------------------
+# Convention v1.4 syntax (invalid_link)
+# ----------------------------------------------------------------------
+
+
+def invalid_body_links(body: str) -> list[str]:
+    """Raw ``[[...]]`` text in a body that is not a v1.4 link.
+
+    Outside code fences and inline code, every ``[[`` starts a candidate.
+    It ends at the first ``]]`` on the same line; with no ``]]`` on that
+    line, the candidate runs to the end of the line. A candidate whose
+    contents do not match :data:`STRICT_DOC_ID_RE` is returned whole
+    (``[[a:b|X]]``, ``[[a:b#x]]``, shell ``[[ -n "$x" ]]``). First-seen
+    order, each raw text once.
+    Pinned by tests/test_doc_links.py::TestInvalidLink.
+    """
+    text = _strip_inline_code(_strip_fences(body or ""))
+    seen: dict[str, None] = {}
+    for line in text.split("\n"):
+        i = line.find("[[")
+        while i != -1:
+            close = line.find("]]", i + 2)
+            if close == -1:
+                raw = line[i:].rstrip()
+                inner = None
+                nxt = -1
+            else:
+                raw = line[i : close + 2]
+                inner = line[i + 2 : close]
+                nxt = line.find("[[", close + 2)
+            if inner is None or not STRICT_DOC_ID_RE.match(inner):
+                seen.setdefault(raw, None)
+            i = nxt
+    return list(seen)
+
+
+def _render(value: Any) -> str:
+    """A frontmatter value as text for a finding's ``raw``.
+
+    Lists render as ``[a, b]``: the element YAML makes of an unquoted
+    ``related: [[a:b]]`` (the inner list ``["a:b"]``) reads ``[a:b]``.
+    """
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_render(v) for v in value) + "]"
+    return str(value)
+
+
+def invalid_frontmatter_refs(frontmatter: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(field, raw)`` pairs in ``related`` / ``supersedes`` that break v1.4.
+
+    The value must be a YAML list of bare ids. A missing or null value is
+    not checked. Any other non-list value is one finding for the whole
+    value; in a list, each element that is not a string matching
+    :data:`STRICT_DOC_ID_RE` is one finding (a ``[[a:b]]`` element
+    included).
+    Pinned by tests/test_doc_links.py::TestInvalidLink.
+    """
+    out: list[tuple[str, str]] = []
+    for key in STRICT_REF_FIELDS:
+        value = frontmatter.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, (list, tuple)):
+            out.append((key, _render(value)))
+            continue
+        seen: dict[str, None] = {}
+        for item in value:
+            if isinstance(item, str) and STRICT_DOC_ID_RE.match(item):
+                continue
+            seen.setdefault(_render(item), None)
+        out.extend((key, raw) for raw in seen)
+    return out
+
+
+# ----------------------------------------------------------------------
 # Graph
 # ----------------------------------------------------------------------
 
@@ -359,6 +455,14 @@ def normalize_checks(checks: Optional[Iterable[str]]) -> list[str]:
 
 def _doc_type(frontmatter: dict[str, Any]) -> str:
     return str(frontmatter.get("type") or frontmatter.get("doc_type") or "")
+
+
+def _last_verified_optional(frontmatter: dict[str, Any]) -> bool:
+    """Conventions v1.4: a ``type: wiki`` draft may omit ``last_verified``."""
+    return (
+        _doc_type(frontmatter).strip().lower() == "wiki"
+        and doc_status(frontmatter) == "draft"
+    )
 
 
 def lint_documents(
@@ -445,7 +549,15 @@ def lint_documents(
             if age > stale_after_days:
                 add("stale", doc, last_verified=lv.isoformat(), age_days=age)
 
-        if "unverified" in checks and lv is None:
+        # A draft wiki page without last_verified is not unverified; one
+        # with an unreadable value still is (tests/test_doc_links.py::
+        # TestUnverified::test_draft_wiki_missing_is_negative and
+        # test_draft_wiki_not_a_date_is_positive).
+        if (
+            "unverified" in checks
+            and lv is None
+            and not (raw_lv is None and _last_verified_optional(fm))
+        ):
             extra = {} if raw_lv is None else {"last_verified": str(raw_lv)}
             add("unverified", doc, **extra)
 
@@ -453,6 +565,12 @@ def lint_documents(
             declared_by = graph.superseded_by.get(doc_id, [])
             if declared_by:
                 add("superseded_active", doc, superseded_by=list(declared_by))
+
+        if "invalid_link" in checks:
+            for raw in invalid_body_links(doc.body or ""):
+                add("invalid_link", doc, location="body", raw=raw)
+            for key, raw in invalid_frontmatter_refs(fm):
+                add("invalid_link", doc, location=key, raw=raw)
 
     order = {c: i for i, c in enumerate(ALL_CHECKS)}
     findings.sort(

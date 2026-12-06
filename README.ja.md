@@ -139,7 +139,7 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 |--------|------|
 | `search_catalog` | 目録の検索 |
 | `sync_catalog` | 目録の同期（Sheets → RAG） |
-| `check_document_links` | 文書リンクの読み取り専用検査：リンク切れ・死んだリンク・孤立・陳腐化・未検証・置換済みのまま生存（filesystem バックエンド専用） |
+| `check_document_links` | 文書リンクの読み取り専用検査：リンク切れ・死んだリンク・孤立・陳腐化・未検証・置換済みのまま生存・規約 v1.4 に合わないリンク（filesystem バックエンド専用）。規約全体の適合検査ではない |
 
 ### 知見操作
 | ツール | 説明 |

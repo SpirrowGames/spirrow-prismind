@@ -959,7 +959,11 @@ TOOLS = [
             "only). Reads the files directly, so no sync_catalog is needed; "
             "links resolve across every repository. The links/backlinks in "
             "the catalog are a cache: another project's backlinks stay as of "
-            "that project's last sync, while this tool is always current."
+            "that project's last sync, while this tool is always current. "
+            "It checks link syntax (conventions v1.4 §3.3), link relations "
+            "and freshness only: zero findings do not mean the documents "
+            "conform to conventions v1.4 as a whole (type values, sources, "
+            "citation format and other frontmatter rules are not checked)."
         ),
         inputSchema={
             "type": "object",
@@ -980,9 +984,12 @@ TOOLS = [
                         "does not exist; dead_link = target archived/superseded; "
                         "orphan = no live document links here; stale = "
                         "last_verified older than stale_after_days; unverified "
-                        "= last_verified missing or not a date; "
+                        "= last_verified missing (allowed on a draft wiki page) "
+                        "or not a date; "
                         "superseded_active = listed in some supersedes but "
-                        "still live."
+                        "still live; invalid_link = [[...]] in the body, or a "
+                        "related/supersedes value, that is not a bare "
+                        "conventions v1.4 id."
                     ),
                 },
                 "stale_after_days": {
