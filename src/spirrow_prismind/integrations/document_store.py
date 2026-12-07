@@ -29,6 +29,9 @@ __all__ = [
     "DocumentStore",
     "DocumentStoreError",
     "DocumentNotFound",
+    "DocumentAlreadyExists",
+    "RevisionMismatch",
+    "ConditionalWriteUnsupported",
     "UnsupportedDocumentFormat",
     "StoredDoc",
     "slugify",
@@ -45,6 +48,52 @@ class DocumentNotFound(DocumentStoreError):
     def __init__(self, doc_id: str):
         self.doc_id = doc_id
         super().__init__(f"Document not found: {doc_id}")
+
+
+class DocumentAlreadyExists(DocumentStoreError):
+    """``create`` found the name taken: nothing was created or overwritten."""
+
+    def __init__(self, path: str):
+        self.path = path
+        super().__init__(f"Document already exists: {path}")
+
+
+class RevisionMismatch(DocumentStoreError):
+    """A conditional write saw a revision other than ``expected_revision``.
+
+    Nothing was written. ``current_revision`` is the revision the store
+    observed at the comparison that failed; ``None`` if the store could not
+    compute one.
+    """
+
+    def __init__(
+        self,
+        doc_id: str,
+        expected_revision: str,
+        current_revision: Optional[str],
+    ):
+        self.doc_id = doc_id
+        self.expected_revision = expected_revision
+        self.current_revision = current_revision
+        super().__init__(
+            f"Revision mismatch for '{doc_id}': expected "
+            f"{expected_revision}, found {current_revision}"
+        )
+
+
+class ConditionalWriteUnsupported(DocumentStoreError):
+    """The store cannot honour ``expected_revision`` / ``frontmatter``.
+
+    Raised before anything is written. ``GoogleDocumentStore`` raises it:
+    it has no revision over the bytes it stores and no frontmatter.
+    """
+
+    def __init__(self, doc_id: str, what: str):
+        self.doc_id = doc_id
+        self.what = what
+        super().__init__(
+            f"Document '{doc_id}': this store does not support {what}"
+        )
 
 
 class UnsupportedDocumentFormat(DocumentStoreError):
@@ -81,6 +130,10 @@ class StoredDoc:
     mime_type: str
     path: Optional[str] = None  # filesystem store only; None for Google
     frontmatter: dict[str, Any] = field(default_factory=dict)
+    # ``"sha256:" + hex`` of the file's raw bytes on disk, computed from the
+    # same bytes ``body`` and ``frontmatter`` were decoded from. Filesystem
+    # store only; always None for Google.
+    revision: Optional[str] = None
 
 
 _SLUG_STRIP = re.compile(r"[^\w\s-]", re.UNICODE)
@@ -146,13 +199,35 @@ class DocumentStore(ABC):
         ...
 
     @abstractmethod
-    def write(self, doc_id: str, content: str, *, append: bool = False) -> None:
+    def write(
+        self,
+        doc_id: str,
+        content: Optional[str],
+        *,
+        append: bool = False,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
         """Replace (or append to) a document's body, keeping its id.
+
+        Args:
+            content: New body (or text to append). ``None`` keeps the body.
+            expected_revision: When given, the write is conditional: it
+                fails with :class:`RevisionMismatch` and writes nothing if
+                the document's revision is not this value.
+            frontmatter: When given, replaces the frontmatter wholesale.
+
+        Returns:
+            The revision of the bytes written, or ``None`` for a store
+            without revisions.
 
         Raises:
             DocumentNotFound: no such document.
             UnsupportedDocumentFormat: the document is not rewritable text.
                 Nothing was written.
+            RevisionMismatch: conditional write lost. Nothing was written.
+            ConditionalWriteUnsupported: the store cannot honour
+                ``expected_revision`` / ``frontmatter``. Nothing was written.
         """
         ...
 

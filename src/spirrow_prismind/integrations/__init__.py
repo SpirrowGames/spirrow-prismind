@@ -1,9 +1,12 @@
 """Integration modules for external services."""
 
 from .document_store import (
+    ConditionalWriteUnsupported,
+    DocumentAlreadyExists,
     DocumentNotFound,
     DocumentStore,
     DocumentStoreError,
+    RevisionMismatch,
     StoredDoc,
     UnsupportedDocumentFormat,
     slugify,
@@ -50,7 +53,10 @@ from .retry import (
 
 __all__ = [
     # Document store
+    "ConditionalWriteUnsupported",
+    "DocumentAlreadyExists",
     "DocumentNotFound",
+    "RevisionMismatch",
     "DocumentStore",
     "DocumentStoreError",
     "FilesystemDocumentStore",
