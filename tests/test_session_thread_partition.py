@@ -5,7 +5,9 @@ Real ``MemoryClient`` / ``SessionTools`` code runs against an in-memory store
 compare the key a call actually read or wrote with what its response echoes.
 
 Test ids T1-T7 and T10-T12 are the acceptance rows of the design (A5); T13 and
-T14 were added in design revision 1 (dispatch forwarding / rejected inputs).
+T14 were added in design revision 1 (dispatch forwarding / rejected inputs);
+T15-T20 and the extended T10 come from design revisions 3/4 (msg-199, msg-201:
+ADR-2026-05-29-11 author resolution on the thread namespace).
 """
 
 import asyncio
@@ -17,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from spirrow_prismind.integrations.memory_client import (
+    Identity,
     MemoryClient,
     SessionState,
 )
@@ -33,6 +36,11 @@ AUTHOR = "Heisenberg"
 
 LEGACY_PREFIX = "prismind:session:"
 THREAD_PREFIX = "prismind:thread_session:"
+IDENTITY_PREFIX = "prismind:identity:"
+
+# Identities registered under DEFAULT_USER in the default store fixture, so a
+# threaded call by one of these authors resolves (ADR-2026-05-29-11).
+REGISTERED = ("Heisenberg", "Bohr")
 
 SESSION_TOOLS = (
     "start_session",
@@ -72,6 +80,19 @@ class RecordingStore(MockMemoryClient):
             if o == op and (k.startswith(LEGACY_PREFIX) or k.startswith(THREAD_PREFIX))
         ]
 
+    def partition_calls(self) -> list[tuple[str, str]]:
+        """Every call on an identity or session key (any op)."""
+        return [
+            (o, k) for o, k in self.calls
+            if k.startswith((IDENTITY_PREFIX, LEGACY_PREFIX, THREAD_PREFIX))
+        ]
+
+    def register(self, *names: str, user: str = DEFAULT_USER) -> None:
+        for name in names:
+            self.save_identity(Identity(
+                identity_name=name, user=user, independence_class="main-chain",
+            ))
+
 
 class FakeProjectTools:
     """Only the project config lookup start_session needs."""
@@ -93,7 +114,10 @@ def _split_thread_key(key: str) -> dict[str, str]:
 
 @pytest.fixture
 def store():
-    return RecordingStore()
+    s = RecordingStore()
+    s.register(*REGISTERED)
+    s.calls.clear()
+    return s
 
 
 @pytest.fixture
@@ -389,6 +413,27 @@ class TestT10UnreadOnMissingConfig:
         assert resp["reason"]
         assert store.session_keys("get") == []
 
+    # msg-201 §3: known / unknown / alias author x both early exits. The early
+    # exit comes before author resolution, so none of them is
+    # partition_not_found and no identity or session key is touched.
+    @pytest.mark.parametrize("author", ["Bohr", "nobody", "bohr_main"])
+    @pytest.mark.parametrize("args,reason,resolved", [
+        pytest.param({}, "no_project", {}, id="no_project"),
+        pytest.param({"project": "unregistered"}, "project_config_not_found",
+                     {"project": "unregistered"}, id="project_config_not_found"),
+    ])
+    def test_unread_precedes_author_resolution(
+        self, server, store, author, args, reason, resolved,
+    ):
+        resp = call(server, "start_session", {**args, "author": author, "thread": "T-10"})
+        assert resp["success"] is True
+        assert resp["thread_state"] == "unread"
+        assert resp["reason"] == reason
+        assert resp["resolved"] == resolved
+        assert "partition" not in resp
+        assert "error_kind" not in resp
+        assert store.partition_calls() == []
+
 
 # --------------------------------------------------------------------------
 # T11 — the echoed partition is the key actually used
@@ -575,3 +620,180 @@ class TestT14RejectedThreadInputs:
     def test_session_key_rejects(self, author, thread):
         with pytest.raises(ValueError):
             MockMemoryClient()._session_key(PROJECT, DEFAULT_USER, author, thread)
+
+
+# --------------------------------------------------------------------------
+# T15-T20 — ADR-2026-05-29-11 author resolution on the thread namespace
+# (design revisions 3/4: msg-199 §2, msg-201 §3)
+# --------------------------------------------------------------------------
+
+SAVE_ARGS = {
+    "start_session": {},
+    "save_session": {"summary": "s"},
+    "end_session": {"summary": "s"},
+    "update_session_progress": {"current_task": "t"},
+    "delete_session": {},
+}
+
+
+def _bohr_key(thread="A", user=DEFAULT_USER):
+    return f"{THREAD_PREFIX}{PROJECT}:{user}:Bohr:{thread}"
+
+
+class TestT15AuthorSpellingsResolveToCanonical:
+    @pytest.mark.parametrize("spelling", ["bohr", "BOHR", " Bohr ", "Bohr"])
+    def test_spelling_writes_and_reads_the_canonical_key(self, server, store, spelling):
+        saved = call(server, "save_session", {
+            "project": PROJECT, "author": spelling, "thread": "A", "summary": spelling,
+        })
+        assert saved["success"] is True
+        assert saved["partition"]["author"] == "Bohr"
+        assert store.session_keys("set") == [_bohr_key()]
+
+        started = call(server, "start_session", {
+            "project": PROJECT, "author": spelling, "thread": "A",
+        })
+        assert started["thread_state"] == "found"
+        assert started["partition"]["author"] == "Bohr"
+        assert started["author"] == "Bohr"
+
+    def test_four_spellings_share_one_key(self, tools, store):
+        for spelling in ("bohr", "BOHR", " Bohr ", "Bohr"):
+            tools.save_session(project=PROJECT, author=spelling, thread="A", summary=spelling)
+        assert set(store.session_keys("set")) == {_bohr_key()}
+        threaded = [k for k in store.get_all_entries() if k.startswith(THREAD_PREFIX)]
+        assert threaded == [_bohr_key()]
+
+
+class TestT16UnknownAuthorRejected:
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    def test_unknown_author_is_partition_not_found(self, server, store, tool):
+        resp = call(server, tool, {
+            "project": PROJECT, "author": "nobody", "thread": "A", **SAVE_ARGS[tool],
+        })
+        assert resp["success"] is False
+        assert resp["error"]
+        assert resp["error_kind"] == "partition_not_found"
+        assert resp["candidates"] == sorted(REGISTERED)
+        assert "collisions" not in resp
+        assert "thread_state" not in resp
+        assert "partition" not in resp
+        assert [c for c in store.calls if c[1].startswith((LEGACY_PREFIX, THREAD_PREFIX))] == []
+
+
+class TestT17NormalisationCollisionRejected:
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    def test_two_identities_with_one_normal_form_are_refused(self, server, store, tool):
+        store.register("bohr")  # "Bohr" is already registered
+        store.calls.clear()
+        resp = call(server, tool, {
+            "project": PROJECT, "author": "BOHR", "thread": "A", **SAVE_ARGS[tool],
+        })
+        assert resp["success"] is False
+        assert resp["error_kind"] == "partition_not_found"
+        assert resp["collisions"] == ["Bohr", "bohr"]
+        assert store.session_keys("get") == []
+        assert store.session_keys("set") == []
+        assert store.session_keys("delete") == []
+
+
+class TestT18LegacyKeepsRawAuthor:
+    def test_no_thread_keeps_the_raw_author_and_does_not_resolve(self, tools, store):
+        tools.save_session(project=PROJECT, author="bohr", summary="s")
+        tools.start_session(project=PROJECT, author="bohr")
+        assert store.session_keys("set") == [f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:bohr"]
+        assert not any(k.startswith(IDENTITY_PREFIX) for _, k in store.calls)
+
+    def test_no_thread_unknown_author_is_not_rejected(self, server, store):
+        resp = call(server, "save_session", {"project": PROJECT, "author": "nobody"})
+        assert resp["success"] is True
+        assert "error_kind" not in resp
+        assert store.session_keys("set") == [f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:nobody"]
+
+
+class TestT19ExplicitAlias:
+    def test_bohr_main_round_trips_under_bohr(self, server, store):
+        saved = call(server, "save_session", {
+            "project": PROJECT, "author": "bohr_main", "thread": "A",
+            "summary": "via-alias",
+        })
+        assert saved["success"] is True
+        assert saved["partition"]["author"] == "Bohr"
+        assert store.session_keys("set") == [_bohr_key()]
+
+        stored = store.get_session_state(PROJECT, DEFAULT_USER, "Bohr", "A")
+        assert stored is not None and stored.author == "Bohr"
+
+        # the alias and the canonical name share one key
+        started = call(server, "start_session", {
+            "project": PROJECT, "author": "Bohr", "thread": "A",
+        })
+        assert started["thread_state"] == "found"
+        assert started["last_summary"] == "via-alias"
+        assert started["partition"]["author"] == "Bohr"
+
+
+class TestT20AliasCollisionAndMissingTarget:
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    def test_alias_colliding_with_an_identity_is_refused(self, server, store, tool):
+        store.register("bohr-main")
+        store.calls.clear()
+        resp = call(server, tool, {
+            "project": PROJECT, "author": "bohr_main", "thread": "A", **SAVE_ARGS[tool],
+        })
+        assert resp["success"] is False
+        assert resp["error_kind"] == "partition_not_found"
+        assert resp["collisions"] == ["Bohr", "bohr-main"]
+        assert store.session_keys("get") == []
+        assert store.session_keys("set") == []
+        assert store.session_keys("delete") == []
+
+    def test_alias_target_not_registered_for_the_user_is_refused(self):
+        other = RecordingStore()
+        other.register("Heisenberg")  # no Bohr for this user
+        other.calls.clear()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=other,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        srv = PrismindServer()
+        srv._initialized = True
+        srv._project_tools = tools.project_tools
+        srv._session_tools = tools
+        resp = call(srv, "save_session", {
+            "project": PROJECT, "author": "bohr_main", "thread": "A", "summary": "s",
+        })
+        assert resp["success"] is False
+        assert resp["error_kind"] == "partition_not_found"
+        assert resp["candidates"] == ["Heisenberg"]
+        assert other.session_keys("set") == []
+        # the alias does not create the identity it points at
+        assert not any(op == "set" and k.startswith(IDENTITY_PREFIX) for op, k in other.calls)
+
+    def test_sole_registered_bohr_main_without_bohr_resolves(self):
+        # PR #38 gate round 1: with no Bohr for the user the alias is dead, so
+        # the only registered identity bohr-main is reachable on all 5 tools.
+        other = RecordingStore()
+        other.register("bohr-main")
+        other.calls.clear()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=other,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        srv = PrismindServer()
+        srv._initialized = True
+        srv._project_tools = tools.project_tools
+        srv._session_tools = tools
+        key = f"{THREAD_PREFIX}{PROJECT}:{DEFAULT_USER}:bohr-main:A"
+        for tool in ("save_session", "update_session_progress", "end_session",
+                     "start_session", "delete_session"):
+            resp = call(srv, tool, {
+                "project": PROJECT, "author": "bohr_main", "thread": "A",
+                **SAVE_ARGS[tool],
+            })
+            assert resp["success"] is True, (tool, resp)
+            assert "error_kind" not in resp
+        assert set(other.session_keys("set")) == {key}
+        assert other.session_keys("delete") == [key]

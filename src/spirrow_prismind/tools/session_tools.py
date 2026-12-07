@@ -30,6 +30,7 @@ from ..models import (
     UpsertIdentityResult,
 )
 from ..integrations.memory_client import validate_session_partition
+from ..partition_resolver import resolve_partition
 from ..models.session import (
     THREAD_STATE_FOUND,
     THREAD_STATE_NONE,
@@ -133,6 +134,26 @@ class SessionTools:
             user=resolved_user, author=resolved_author, thread=resolved_thread
         )
 
+    def _canonicalize_author(self, part: SessionPartition) -> SessionPartition:
+        """Resolve a threaded call's author to its canonical identity name.
+
+        Second stage of partition resolution (design revision 4, msg-201 §2):
+        it runs after the input checks and the early exits (no project / no
+        project config), and before any session key is read or written. The
+        key and the ``partition`` echo are both built from what it returns.
+
+        Calls without a thread return ``part`` unchanged: the legacy key keeps
+        the raw author, and the identity store is not read
+        (``tests/test_session_thread_partition.py::TestT18LegacyKeepsRawAuthor``).
+        An author that does not resolve raises
+        ``partition_resolver.PartitionNotFoundError`` before any session key
+        is touched (``TestT16UnknownAuthorRejected``).
+        """
+        if not part.thread:
+            return part
+        canonical = resolve_partition(self.memory, part.user, part.author)
+        return SessionPartition(user=part.user, author=canonical, thread=part.thread)
+
     def start_session(
         self,
         project: Optional[str] = None,
@@ -225,6 +246,9 @@ class SessionTools:
                 notes=f"プロジェクト '{project}' の設定が見つかりません。",
                 **unread,
             )
+
+        part = self._canonicalize_author(part)
+        author = part.author
 
         # Load session state from Memory
         session_state = self.memory.get_session_state(
@@ -329,6 +353,9 @@ class SessionTools:
                 message="アクティブなセッションがありません。",
             )
 
+        part = self._canonicalize_author(part)
+        author = part.author
+
         # Calculate duration
         if self._session_start:
             duration = datetime.now() - self._session_start
@@ -432,6 +459,9 @@ class SessionTools:
                 message="アクティブなプロジェクトがありません。",
             )
 
+        part = self._canonicalize_author(part)
+        author = part.author
+
         # Load existing state
         existing_state = self.memory.get_session_state(
             project, user, author, part.thread
@@ -517,6 +547,9 @@ class SessionTools:
                 saved_to=[],
                 message="アクティブなプロジェクトがありません。",
             )
+
+        part = self._canonicalize_author(part)
+        author = part.author
 
         # Load existing state
         existing_state = self.memory.get_session_state(
@@ -912,6 +945,9 @@ class SessionTools:
                 success=False,
                 message="プロジェクトIDが指定されていません。",
             )
+
+        part = self._canonicalize_author(part)
+        author = part.author
 
         try:
             # Check if session exists

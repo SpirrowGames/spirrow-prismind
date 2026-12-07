@@ -118,6 +118,15 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 いない。`partition` の代わりに `reason` と `resolved`）。`thread` なしの呼び出しは
 従来どおりです。
 
+`thread` 付きの場合、`author` はその user の登録済み identity に解決される必要が
+あります（ADR-2026-05-29-11）。大文字小文字を区別せず、空白・`_`・`-` の連続を
+同一視して照合し（`bohr`、` BOHR ` → `Bohr`）、明示した alias（`bohr_main` →
+`Bohr`）も解決します。キーと `partition` は canonical 名を使います。未知または
+曖昧な author は、session キーに触れる前に `success: false`、
+`error_kind: "partition_not_found"`、`candidates`（曖昧なときは `collisions` も）
+で失敗します。`unread` の早期 exit はこれより先に判定されます。`thread` なしの
+呼び出しは author を生のまま使い、解決しません。
+
 ### プロジェクト管理
 | ツール | 説明 |
 |--------|------|

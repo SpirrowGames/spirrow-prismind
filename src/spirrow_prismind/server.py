@@ -40,10 +40,35 @@ from .tools import (
     SessionTools,
     SetupTools,
 )
+from .partition_resolver import PartitionNotFoundError
 from .tools.session_tools import SessionPartitionError
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
+
+
+def _partition_error_response(e: Exception) -> dict:
+    """Turn a refused session partition into the tool's error response.
+
+    Both kinds are raised before any session key is read or written. A bad
+    ``(author, thread)`` shape (``SessionPartitionError``) answers
+    ``success: False`` with ``error``. An author that does not resolve to one
+    registered identity (``PartitionNotFoundError``, ADR-2026-05-29-11) also
+    carries ``error_kind: "partition_not_found"`` and ``candidates``, plus
+    ``collisions`` when the input was ambiguous. Neither carries
+    ``thread_state`` or ``partition``. Pinned by
+    ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``
+    (store untouched) and ``::TestT16UnknownAuthorRejected`` /
+    ``::TestT17NormalisationCollisionRejected`` /
+    ``::TestT20AliasCollisionAndMissingTarget`` (no session key touched).
+    """
+    response: dict[str, Any] = {"success": False, "error": str(e)}
+    if isinstance(e, PartitionNotFoundError):
+        response["error_kind"] = "partition_not_found"
+        response["candidates"] = list(e.candidates)
+        if e.collisions:
+            response["collisions"] = list(e.collisions)
+    return response
 
 
 def _with_partition(result: Any, response: dict) -> dict:
@@ -2006,8 +2031,8 @@ class PrismindServer:
                     author=args.get("author"),
                     thread=args.get("thread"),
                 )
-            except SessionPartitionError as e:
-                return {"success": False, "error": str(e)}
+            except (SessionPartitionError, PartitionNotFoundError) as e:
+                return _partition_error_response(e)
             response = {
                 "success": True,
                 "project": result.project,
@@ -2046,8 +2071,8 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except SessionPartitionError as e:
-                return {"success": False, "error": str(e)}
+            except (SessionPartitionError, PartitionNotFoundError) as e:
+                return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,
                 "session_duration": str(result.session_duration),
@@ -2069,8 +2094,8 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except SessionPartitionError as e:
-                return {"success": False, "error": str(e)}
+            except (SessionPartitionError, PartitionNotFoundError) as e:
+                return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,
                 "saved_to": result.saved_to,
@@ -2089,8 +2114,8 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except SessionPartitionError as e:
-                return {"success": False, "error": str(e)}
+            except (SessionPartitionError, PartitionNotFoundError) as e:
+                return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,
                 "saved_to": result.saved_to,
@@ -2132,8 +2157,8 @@ class PrismindServer:
                     author=args.get("author"),
                     thread=args.get("thread"),
                 )
-            except SessionPartitionError as e:
-                return {"success": False, "error": str(e)}
+            except (SessionPartitionError, PartitionNotFoundError) as e:
+                return _partition_error_response(e)
             return {
                 "success": result.success,
                 "project": result.project,
