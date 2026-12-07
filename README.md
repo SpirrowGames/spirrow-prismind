@@ -139,7 +139,7 @@ author-level record) or `unread` (the store was not read; `reason` and
 |------|-------------|
 | `search_catalog` | Search the document catalog |
 | `sync_catalog` | Sync catalog (Sheets → RAG) |
-| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active (filesystem backend) |
+| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active / invalid_link (filesystem backend). Not a full conventions v1.4 conformance check |
 
 ### Knowledge Operations
 | Tool | Description |
