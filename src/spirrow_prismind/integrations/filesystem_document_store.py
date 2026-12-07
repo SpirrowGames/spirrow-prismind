@@ -50,6 +50,7 @@ The first entry is where new documents are written.
 """
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -67,6 +68,7 @@ import yaml
 
 from .doc_lock import (
     doc_lock,
+    mode_of,
     read_bytes,
     replace_file,
     revision_of,
@@ -661,8 +663,13 @@ class FilesystemDocumentStore(DocumentStore):
         document.
 
         ``content=None`` keeps the body. ``frontmatter`` replaces the
-        frontmatter wholesale; an ``id`` other than the document's is refused,
-        and a mapping without ``id`` keeps the current one. A document that
+        frontmatter wholesale; a mapping that carries ``id`` at all must carry
+        the document's own id (``id: None`` is refused too), and a mapping
+        without ``id`` keeps the current one (pinned by ``tests/
+        test_filesystem_document_store.py::TestFrontmatterWrite::
+        test_null_id_is_refused``). The replaced file's permission bits are
+        kept on POSIX (``::TestConditionalWrite::
+        test_write_keeps_restricted_mode``). A document that
         disappeared before the lock was taken (moved or deleted) is not
         recreated: :class:`DocumentNotFound`.
 
@@ -713,9 +720,9 @@ class FilesystemDocumentStore(DocumentStore):
         source_is_canonical = self._tier_of(source) == CANONICAL
         target = self._working_twin(repo, source) if source_is_canonical else source
 
-        if frontmatter is not None:
-            new_id = frontmatter.get("id")
-            if new_id is not None and str(new_id) != doc_id:
+        if frontmatter is not None and "id" in frontmatter:
+            new_id = frontmatter["id"]
+            if new_id is None or str(new_id) != doc_id:
                 raise DocumentStoreError(
                     f"Refusing to change the id of '{doc_id}' to '{new_id}' "
                     "through a frontmatter write"
@@ -761,7 +768,10 @@ class FilesystemDocumentStore(DocumentStore):
                     f"'{doc_id}' is canonical; editing a working copy at {target}"
                 )
 
-            tmp = write_temp(target.parent, target.name, data)
+            # A working copy made from canonical is a new file and gets the
+            # default mode, as before; replacing a file keeps its mode.
+            mode = mode_of(current) if current is target else None
+            tmp = write_temp(target.parent, target.name, data, mode)
             try:
                 self._recheck(
                     doc_id, target, current, current_raw, expected_revision
@@ -848,10 +858,50 @@ class FilesystemDocumentStore(DocumentStore):
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
                 ) from None
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                # Across a mount boundary (two bind mounts of one filesystem)
+                # no hard link is possible; copy instead.
+                self._move_by_copy(doc_id, path, destination)
+                self._index_cache = None
+                return doc_id
             path.unlink()
             self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
+
+    def _move_by_copy(self, doc_id: str, path: Path, destination: Path) -> None:
+        """The ``EXDEV`` fallback of :meth:`move`, under the move's locks.
+
+        A complete copy (same bytes, same permission bits) is written to a
+        temp file beside the destination and published with ``os.link``,
+        which refuses to overwrite; only then is the source removed. If
+        publishing fails, the temp file is removed and the source is left as
+        it was; if removing the source fails, the published copy is removed
+        again (pinned by ``tests/test_filesystem_document_store.py::
+        TestMoveAcrossMounts``).
+        """
+        try:
+            raw = read_bytes(path)
+        except FileNotFoundError:
+            raise DocumentNotFound(doc_id) from None
+        tmp = write_temp(destination.parent, destination.name, raw, mode_of(path))
+        try:
+            os.link(tmp, destination)
+        except FileExistsError:
+            raise DocumentStoreError(
+                f"Cannot move '{doc_id}': '{destination}' already exists"
+            ) from None
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        try:
+            path.unlink()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                destination.unlink()
+            raise
 
     def delete(self, doc_id: str, *, permanent: bool = False) -> None:
         """Archive by default (design §6.3), unlink only when asked.
@@ -883,7 +933,7 @@ class FilesystemDocumentStore(DocumentStore):
             frontmatter, body = parse_frontmatter(decode_text(raw))
             frontmatter["status"] = "archived"
             data = render_frontmatter(frontmatter, body).encode("utf-8")
-            tmp = write_temp(path.parent, path.name, data)
+            tmp = write_temp(path.parent, path.name, data, mode_of(path))
             try:
                 replace_file(tmp, path)
             except BaseException:

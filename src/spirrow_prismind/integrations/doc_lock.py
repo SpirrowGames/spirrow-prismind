@@ -22,16 +22,18 @@ import contextlib
 import hashlib
 import os
 import secrets
+import stat
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, Union
+from typing import Iterator, Optional, Union
 
 __all__ = [
     "doc_lock",
     "lock_dir",
+    "mode_of",
     "read_bytes",
     "replace_file",
     "revision_of",
@@ -145,18 +147,37 @@ def read_bytes(path: Path) -> bytes:
             time.sleep(_WIN_RETRY_SLEEP)
 
 
-def write_temp(directory: Path, target_name: str, data: bytes) -> Path:
+def mode_of(path: Path) -> int:
+    """Permission bits of ``path`` (``stat.S_IMODE`` of its ``st_mode``)."""
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def write_temp(
+    directory: Path,
+    target_name: str,
+    data: bytes,
+    mode: Optional[int] = None,
+) -> Path:
     """Write ``data`` to a fresh ``.<target_name>.<rand>.tmp`` and fsync it.
 
     The name does not end in ``.md``, so no scan picks it up. On failure the
     partial temp file is removed and the error re-raised.
+
+    ``mode=None`` creates the file the way ``open(..., "w")`` would (0o666
+    less the umask), which is what the store did before it published through
+    a temp file. Pass ``mode`` (from :func:`mode_of` on the file being
+    replaced) so that ``os.replace`` keeps the replaced file's permission
+    bits -- a 0o600 document stays 0o600 (pinned by ``tests/
+    test_filesystem_document_store.py::TestConditionalWrite::
+    test_write_keeps_restricted_mode``). ``mode`` is applied on POSIX
+    only; on Windows it is ignored.
     """
     tmp = directory / f".{target_name}.{secrets.token_hex(8)}.tmp"
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
     # not be the bytes the caller passed.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o644)
+    fd = os.open(str(tmp), flags, 0o666)
     try:
         try:
             view = memoryview(data)
@@ -166,6 +187,8 @@ def write_temp(directory: Path, target_name: str, data: bytes) -> Path:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if mode is not None and not _IS_WINDOWS:
+            os.chmod(tmp, mode)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()

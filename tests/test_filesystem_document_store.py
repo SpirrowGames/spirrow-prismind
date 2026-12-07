@@ -1,7 +1,11 @@
 """Tests for FilesystemDocumentStore, against a real temporary filesystem."""
 
+import errno
 import os
+import stat
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -992,8 +996,8 @@ class TestConditionalWrite:
         editor_bytes = path.read_bytes().replace(b"v0", b"editor")
         real_write_temp = fsds.write_temp
 
-        def write_temp_then_editor_saves(directory, name, data):
-            tmp = real_write_temp(directory, name, data)
+        def write_temp_then_editor_saves(directory, name, data, mode=None):
+            tmp = real_write_temp(directory, name, data, mode)
             path.write_bytes(editor_bytes)
             return tmp
 
@@ -1085,11 +1089,41 @@ class TestConditionalWrite:
                 )
             return store.write(DESIGN_ID, "edit\n", expected_revision=rev)
 
-        _run_threads(2, act)
+        results = _run_threads(2, act)
+        # The move always succeeds. The write either ran before the move, or
+        # resolved the moved path after it (both "ok"), or resolved the old
+        # path and found it gone (DocumentNotFound) -- never anything else.
+        assert results[0] == ("ok", DESIGN_ID), results
+        assert results[1][0] in {"ok", "DocumentNotFound"}, results
         copies = [
             p for p in (root / "_work").rglob("docs-infrastructure-design.md")
         ]
         assert len(copies) == 1, copies
+        assert copies[0].parent.name == "moved"
+        body = store.read(DESIGN_ID).body
+        if results[1][0] == "ok":
+            assert body == "edit\n"
+        else:
+            assert body != "edit\n"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_write_keeps_restricted_mode(self, store, root):
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o600)
+        store.write(DESIGN_ID, "v1\n", expected_revision=rev)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        store.write(DESIGN_ID, "v2\n")
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_archive_keeps_restricted_mode(self, store, root):
+        _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o600)
+        store.delete(DESIGN_ID)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert store.read(DESIGN_ID).frontmatter["status"] == "archived"
 
     def test_move_refuses_to_overwrite(self, store, root):
         _working_copy(store, root)
@@ -1118,9 +1152,139 @@ class TestFrontmatterWrite:
         store.write(DESIGN_ID, None, frontmatter={"title": "T"})
         assert store.read(DESIGN_ID).frontmatter["id"] == DESIGN_ID
 
+    def test_null_id_is_refused(self, store, root):
+        before = _canonical_design(root).read_bytes()
+        with pytest.raises(DocumentStoreError):
+            store.write(DESIGN_ID, None, frontmatter={"id": None, "title": "T"})
+        assert not _working_design(root).exists()
+        assert _canonical_design(root).read_bytes() == before
+
+    def test_null_id_is_refused_on_a_working_copy(self, store, root):
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        before = path.read_bytes()
+        with pytest.raises(DocumentStoreError):
+            store.write(
+                DESIGN_ID, None, frontmatter={"id": None}, expected_revision=rev
+            )
+        assert path.read_bytes() == before
+        assert store.read(DESIGN_ID).frontmatter["id"] == DESIGN_ID
+
+    def test_matching_id_is_accepted(self, store):
+        store.write(DESIGN_ID, None, frontmatter={"id": DESIGN_ID, "title": "T"})
+        assert store.read(DESIGN_ID).frontmatter["id"] == DESIGN_ID
+
     def test_changing_the_id_is_refused(self, store, root):
         before = _canonical_design(root).read_bytes()
         with pytest.raises(DocumentStoreError):
             store.write(DESIGN_ID, None, frontmatter={"id": "other:id"})
         assert not _working_design(root).exists()
         assert _canonical_design(root).read_bytes() == before
+
+
+class TestMoveAcrossMounts:
+    """move's EXDEV fallback: copy, publish without overwriting, then unlink."""
+
+    @staticmethod
+    def _exdev_for(monkeypatch, source):
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", link)
+
+    def _dest(self, root):
+        return root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
+
+    def test_exdev_move_copies_and_removes_source(self, store, root, monkeypatch):
+        _working_copy(store, root, "v0\n")
+        source = _working_design(root)
+        raw = source.read_bytes()
+        if sys.platform != "win32":
+            os.chmod(source, 0o600)
+        self._exdev_for(monkeypatch, source)
+
+        assert store.move(
+            DESIGN_ID, project_id="spirrow-docs", folder_path="moved"
+        ) == DESIGN_ID
+        dest = self._dest(root)
+        assert dest.read_bytes() == raw
+        assert not source.exists()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+        assert _tmp_files(dest.parent) == []
+        assert store.read(DESIGN_ID).body == "v0\n"
+
+    def test_exdev_publish_failure_leaves_source(self, store, root, monkeypatch):
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            raise OSError(errno.EIO, "I/O error")
+
+        monkeypatch.setattr(os, "link", link)
+        with pytest.raises(OSError):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(os, "link", real_link)
+        dest = self._dest(root)
+        assert source.read_bytes() == before
+        assert not dest.exists()
+        assert _tmp_files(dest.parent) == []
+
+    def test_exdev_source_unlink_failure_removes_copy(
+        self, store, root, monkeypatch
+    ):
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        self._exdev_for(monkeypatch, source)
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                raise PermissionError("in use")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(PermissionError):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        dest = self._dest(root)
+        assert source.read_bytes() == before
+        assert not dest.exists()
+        assert _tmp_files(dest.parent) == []
+
+    def test_exdev_move_refuses_to_overwrite(self, store, root, monkeypatch):
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        dest.parent.mkdir(parents=True)
+        self._exdev_for(monkeypatch, source)
+
+        real_exists = Path.exists
+        calls = {"n": 0}
+
+        # The destination appears after move's own exists() check, so only
+        # the no-overwrite link stands between it and the copy.
+        def exists(self_):
+            if self_ == dest and calls["n"] == 0:
+                calls["n"] += 1
+                result = real_exists(self_)
+                dest.write_text("someone else's\n", encoding="utf-8")
+                return result
+            return real_exists(self_)
+
+        monkeypatch.setattr(Path, "exists", exists)
+        with pytest.raises(DocumentStoreError):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "exists", real_exists)
+        assert dest.read_text(encoding="utf-8") == "someone else's\n"
+        assert source.exists()
+        assert _tmp_files(dest.parent) == []
