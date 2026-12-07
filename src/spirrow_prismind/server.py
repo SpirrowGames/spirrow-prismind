@@ -986,9 +986,21 @@ TOOLS = [
             "the catalog are a cache: another project's backlinks stay as of "
             "that project's last sync, while this tool is always current. "
             "It checks link syntax (conventions v1.4 §3.3), link relations "
-            "and freshness only: zero findings do not mean the documents "
-            "conform to conventions v1.4 as a whole (type values, sources, "
-            "citation format and other frontmatter rules are not checked)."
+            "and freshness. On the kind: thread source items of a type: wiki "
+            "document that carry decides, and only there, it checks exactly "
+            "(invalid_decides / decide_citation_missing): decides is a list "
+            "and each element a mapping; each element's msg exists and is a "
+            "string; context, when present, is a list (element types are not "
+            "checked); the key combination (an element with sha has context "
+            "and context_sha, one without sha has neither); sha and "
+            "context_sha are exactly sha256: plus 64 lowercase hex digits; "
+            "each sN#msg-n in a body (src: ...) is in that item's "
+            "decides[].msg or decides[].context (string elements only). Not "
+            "checked: any other shape of decides (context element types or "
+            "form, the form of a msg value, ...), any other part of sources, "
+            "§6.4 (a)/(b)/(d), type values and other frontmatter rules, and "
+            "conventions v1.5 as a whole. Zero findings do not guarantee "
+            "conformance to §6.2.1 nor to the conventions as a whole."
         ),
         inputSchema={
             "type": "object",
@@ -1014,7 +1026,12 @@ TOOLS = [
                         "superseded_active = listed in some supersedes but "
                         "still live; invalid_link = [[...]] in the body, or a "
                         "related/supersedes value, that is not a bare "
-                        "conventions v1.4 id."
+                        "conventions v1.4 id; invalid_decides = a decides[] "
+                        "structure, key-combination or fingerprint error "
+                        "(type: wiki, kind: thread items with decides only); "
+                        "decide_citation_missing = a body (src: sN#msg-n) "
+                        "whose msg is not in that item's decides[].msg or "
+                        "decides[].context."
                     ),
                 },
                 "stale_after_days": {
