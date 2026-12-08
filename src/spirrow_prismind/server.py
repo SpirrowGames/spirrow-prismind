@@ -450,9 +450,9 @@ TOOLS = [
             "independence_class is required on every upsert (re-declared, not preserved) -- "
             "this is the '書き忘れ不能' guarantee. allowed_roles is required unless "
             "keep_allowed_roles=True. persona_description defaults to preserve-on-omit. "
-            "embodiment is DEPRECATED (ADR-2026-05-29-12); runtime self-declared via the "
-            "five APIs on Magickit (checkpoint/resume/chatroom_*). Pass omit or null; "
-            "the field is preserved in the schema only for the staged migration window."
+            "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
+            "step (iii) G1); the runtime form is self-declared on session state. A "
+            "non-null embodiment argument is refused and nothing is written."
         ),
         inputSchema={
             "type": "object",
@@ -479,11 +479,6 @@ TOOLS = [
                 "persona_description": {
                     "type": "string",
                     "description": "Optional human-readable persona note. Omit to preserve the existing value.",
-                },
-                "embodiment": {
-                    "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
-                    "description": "DEPRECATED (ADR-2026-05-29-12). Pass null or omit. Runtime form is now self-declared on the five APIs at Magickit level.",
                 },
                 "user": {
                     "type": "string",
@@ -2233,13 +2228,32 @@ class PrismindServer:
             }
 
         elif name == "upsert_identity":
+            # ``embodiment`` was removed from the identity in G1
+            # (spirrow-prismind T-adr12-g1-identity-embodiment-removal). The
+            # low-level Server does not reject undeclared arguments, so a
+            # non-null value would otherwise be dropped silently. Refuse it
+            # before any write; absent and explicit null stay accepted (the
+            # old description told callers to "pass null or omit"). Identity
+            # test, not truthiness: False / 0 / "" are refused too. Pinned by
+            # tests/test_server_dispatch.py::TestUpsertIdentityDispatch::test_upsert_identity_refuses_non_null_embodiment
+            # and ::test_upsert_identity_accepts_absent_or_null_embodiment.
+            if args.get("embodiment") is not None:
+                return {
+                    "success": False,
+                    "identity": None,
+                    "created": False,
+                    "message": (
+                        "embodiment は identity から撤去済みです "
+                        "(ADR-2026-05-29-12 step (iii) G1)。null を渡すか省略してください。"
+                        "実行時の形態は session 側で自己申告します。"
+                    ),
+                }
             result = self._session_tools.upsert_identity(
                 identity_name=args["identity_name"],
                 independence_class=args.get("independence_class", ""),
                 allowed_roles=args.get("allowed_roles"),
                 keep_allowed_roles=args.get("keep_allowed_roles", False),
                 persona_description=args.get("persona_description"),
-                embodiment=args.get("embodiment"),
                 user=args.get("user"),
             )
             return {

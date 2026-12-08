@@ -16,6 +16,8 @@ import asyncio
 import json
 from unittest.mock import MagicMock
 
+import pytest
+
 from spirrow_prismind.server import PrismindServer, TOOLS
 
 
@@ -205,9 +207,11 @@ class TestUpdateTaskStatusInputSchema:
 class TestUpsertIdentityDispatch:
     """Verify upsert_identity dispatch forwards all fields and shapes the response.
 
-    Shape locked by msg-002 §1.1 / msg-005 D-5 (α): embodiment and
-    independence_class are required (enum-validated), allowed_roles is
-    required unless keep_allowed_roles=True.
+    Shape locked by msg-002 §1.1 / msg-005 D-5 (α): independence_class is
+    required (enum-validated), allowed_roles is required unless
+    keep_allowed_roles=True. ``embodiment`` was removed in G1
+    (T-adr12-g1-identity-embodiment-removal): non-null is refused before any
+    write, absent / null are accepted.
     """
 
     def test_dispatch_forwards_fields_and_returns_identity(self):
@@ -223,7 +227,6 @@ class TestUpsertIdentityDispatch:
             identity_name="Heisenberg",
             user="test_user",
             allowed_roles=["proposer", "reviewer", "implementer"],
-            embodiment=None,  # ADR-12 deprecated; default None
             independence_class="main-chain",
             persona_description="Heisenberg",
             created_at="2026-05-28T00:00:00",
@@ -249,16 +252,17 @@ class TestUpsertIdentityDispatch:
         session.upsert_identity.assert_called_once()
         kwargs = session.upsert_identity.call_args.kwargs
         for field in (
-            "identity_name", "embodiment", "independence_class",
+            "identity_name", "independence_class",
             "allowed_roles", "keep_allowed_roles", "persona_description", "user",
         ):
             assert field in kwargs, f"upsert_identity dispatch dropped {field!r}"
+        assert "embodiment" not in kwargs
 
         assert result["success"] is True
         assert result["created"] is True
         assert result["identity"]["identity_name"] == "Heisenberg"
-        # ADR-12: embodiment is now Optional on the response (None for fresh records).
-        assert result["identity"]["embodiment"] is None
+        # G1: the identity payload carries no embodiment key at all.
+        assert "embodiment" not in result["identity"]
         assert result["identity"]["independence_class"] == "main-chain"
         assert result["identity"]["allowed_roles"] == ["proposer", "reviewer", "implementer"]
 
@@ -287,13 +291,74 @@ class TestUpsertIdentityDispatch:
         )
         assert session.upsert_identity.call_args.kwargs["keep_allowed_roles"] is False
 
+    @pytest.mark.parametrize(
+        "value",
+        ["terminal_coding_agent", "web_ai_chat", "unknown", "", False, 0, [], {}],
+        ids=["terminal", "web", "unknown", "empty-str", "false", "zero", "list", "dict"],
+    )
+    def test_upsert_identity_refuses_non_null_embodiment(self, value):
+        """Any non-null embodiment -- falsy ones included -- is refused and
+        no write path (session tools / memory) is reached."""
+        server = PrismindServer()
+        server._initialized = True
+        server._project_tools = MagicMock()
+        session = MagicMock()
+        server._session_tools = session
+
+        result = asyncio.run(
+            server._dispatch_tool(
+                "upsert_identity",
+                {
+                    "identity_name": "Heisenberg",
+                    "independence_class": "main-chain",
+                    "allowed_roles": ["proposer"],
+                    "embodiment": value,
+                },
+            )
+        )
+
+        assert result["success"] is False
+        assert result["identity"] is None
+        assert result["created"] is False
+        assert "embodiment" in result["message"]
+        session.upsert_identity.assert_not_called()
+        session.memory.save_identity.assert_not_called()
+        assert session.mock_calls == []
+
+    @pytest.mark.parametrize("with_key", [False, True], ids=["absent", "null"])
+    def test_upsert_identity_accepts_absent_or_null_embodiment(self, with_key):
+        from spirrow_prismind.models import UpsertIdentityResult
+
+        server = PrismindServer()
+        server._initialized = True
+        server._project_tools = MagicMock()
+        session = MagicMock()
+        server._session_tools = session
+        session.upsert_identity.return_value = UpsertIdentityResult(
+            success=True, identity=None, created=True, message="ok",
+        )
+        args = {
+            "identity_name": "Heisenberg",
+            "independence_class": "main-chain",
+            "allowed_roles": ["proposer"],
+        }
+        if with_key:
+            args["embodiment"] = None
+
+        result = asyncio.run(server._dispatch_tool("upsert_identity", args))
+
+        assert result["success"] is True
+        session.upsert_identity.assert_called_once()
+        assert "embodiment" not in session.upsert_identity.call_args.kwargs
+
     def test_input_schema_declares_required_and_optional_fields(self):
-        """ADR-2026-05-29-12 removed ``embodiment`` from required and kept
-        ``identity_name`` + ``independence_class``."""
+        """``identity_name`` + ``independence_class`` are required; G1 removed
+        ``embodiment`` from the schema entirely."""
         schema = _tool_schema("upsert_identity")
         properties = schema.get("properties", {})
+        assert "embodiment" not in properties
         for field in (
-            "identity_name", "embodiment", "independence_class",
+            "identity_name", "independence_class",
             "allowed_roles", "keep_allowed_roles", "persona_description", "user",
         ):
             assert field in properties, (
@@ -303,13 +368,8 @@ class TestUpsertIdentityDispatch:
         assert schema.get("required") == [
             "identity_name", "independence_class",
         ]
-        # independence_class enum pinned; embodiment is deprecated and now
-        # carries the ADR-12 self-declared enum (3 values + null).
         assert properties["independence_class"]["enum"] == [
             "main-chain", "independent", "human", "machine",
-        ]
-        assert properties["embodiment"]["enum"] == [
-            "web_ai_chat", "terminal_coding_agent", "unknown", None,
         ]
 
 
@@ -335,7 +395,6 @@ class TestListContextAuthorsDispatchIdentity:
             identity_name="ident-1",
             user="u",
             allowed_roles=["proposer"],
-            embodiment=None,  # ADR-12: deprecated, default None
             independence_class="main-chain",
             persona_description="Disp",
         )
@@ -371,8 +430,8 @@ class TestListContextAuthorsDispatchIdentity:
         with_ident = result["authors"][0]
         assert with_ident["identity"] is not None
         assert with_ident["identity"]["allowed_roles"] == ["proposer"]
-        # ADR-12: embodiment defaults to None on the identity record.
-        assert with_ident["identity"]["embodiment"] is None
+        # G1: no embodiment key on the identity payload.
+        assert "embodiment" not in with_ident["identity"]
         assert with_ident["identity"]["independence_class"] == "main-chain"
 
         without_ident = result["authors"][1]

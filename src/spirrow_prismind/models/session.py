@@ -199,16 +199,14 @@ class IdentityInfo:
 
     Shape locked by msg-002 §1.1 / msg-005 D-5 (α) on
     T-magickit-identity-extension, revised by ADR-2026-05-29-12 on
-    T-embodiment-self-declared: ``embodiment`` is now ``Optional[str]``
-    (deprecated on identity, self-declared at runtime). For human
-    identities the response-side serializer omits the key entirely
-    (see ``_identity_to_response_dict`` in memory_client).
+    T-embodiment-self-declared. ``embodiment`` was removed from the
+    identity in G1 (spirrow-prismind T-adr12-g1-identity-embodiment-removal);
+    it is self-declared at runtime on ``SessionState`` instead.
     """
 
     identity_name: str = ""
     user: str = ""
     allowed_roles: list[str] = field(default_factory=list)
-    embodiment: Optional[str] = None  # DEPRECATED -- ADR-2026-05-29-12
     independence_class: str = ""
     persona_description: str = ""
     created_at: str = ""
@@ -217,12 +215,11 @@ class IdentityInfo:
     def to_dict(self) -> dict:
         """Serialize for API response.
 
-        Applies ADR-2026-05-29-12 §3 "case 3" human-omit: human identities
-        omit the ``embodiment`` key entirely (not None). The pinned test
-        ``test_human_identity_response_omits_embodiment`` fails if a human
-        record ever leaks the key, catching silent regression.
+        Carries no ``embodiment`` key for any identity (human or AI);
+        pinned by
+        ``tests/test_session_tools.py::TestUpsertIdentity::test_human_identity_response_omits_embodiment``.
         """
-        out: dict = {
+        return {
             "identity_name": self.identity_name,
             "user": self.user,
             "allowed_roles": list(self.allowed_roles),
@@ -231,11 +228,6 @@ class IdentityInfo:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
-        # Avoid importing memory_client here -- keep the constant inline
-        # (it is intentionally short and matches the upstream definition).
-        if self.identity_name not in ("human",):
-            out["embodiment"] = self.embodiment
-        return out
 
 
 @dataclass
