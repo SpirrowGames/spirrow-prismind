@@ -17,7 +17,8 @@ replaced the listed ones, and it is kept apart from ``links``.
 Design: thread T-llm-wiki-links-and-lint, msg-167 (D1-D7) as amended by
 msg-169 and msg-171; the ``invalid_link`` check and the draft-wiki rule for
 ``unverified`` are D8 (msg-186, msg-188); ``invalid_decides`` and
-``decide_citation_missing`` are D9 (msg-233 as amended by msg-235).
+``decide_citation_missing`` are D9 (msg-233 as amended by msg-235);
+``duplicate_source_key`` is D10 (msg-247 as amended by msg-249).
 
 The graph is built from the lenient extraction above. Conventions v1.4
 §3.3 is stricter (``[[<id>]]`` only, id ``[a-z0-9-]+:[a-z0-9-]+``, bare ids
@@ -43,8 +44,10 @@ exactly:
 
 It does not check any other shape of ``decides`` (the type or form of
 ``context`` elements, the form of a ``msg`` value, ...), any other part of
-``sources``, §6.4 (a)/(b)/(d), or conformance to conventions v1.5 as a
-whole. Zero findings do not guarantee conformance to §6.2.1, nor to the
+``sources`` (except that, in a ``type: wiki`` document, it checks with
+``duplicate_source_key`` whether the string ``key`` of mapping items is
+repeated within the page; the form of ``key`` is not checked), §6.4
+(a)/(b)/(d), or conformance to conventions v1.5 as a whole. Zero findings do not guarantee conformance to §6.2.1, nor to the
 conventions as a whole (``type`` values and other frontmatter requirements
 are not checked either).
 """
@@ -76,6 +79,7 @@ ALL_CHECKS: tuple[str, ...] = (
     "invalid_link",
     "invalid_decides",
     "decide_citation_missing",
+    "duplicate_source_key",
 )
 
 DEFAULT_STALE_AFTER_DAYS = 180
@@ -557,6 +561,41 @@ def missing_decide_citations(
     return out
 
 
+def duplicate_source_keys(frontmatter: dict[str, Any]) -> list[dict[str, Any]]:
+    """Source ``key`` values repeated within one wiki page (D10, msg-247).
+
+    Only in a ``type: wiki`` document whose ``sources`` is a list. Compared
+    are the items that are mappings with a string ``key``, by exact string
+    equality, whatever their ``kind`` and whether or not they carry
+    ``decides`` (so v1.4 pages are covered too). Items that are not
+    mappings, have no ``key``, or have a non-string ``key`` are skipped;
+    the form of ``key`` (``s[0-9]+``) is not checked.
+
+    One finding per repeated key, ``{location: "sources", key, indices}``,
+    with every index where the key occurs in ascending order, listed in
+    order of each key's first occurrence.
+    Pinned by tests/test_doc_links.py::TestDuplicateSourceKey.
+    """
+    if not _is_wiki(frontmatter):
+        return []
+    sources = frontmatter.get("sources")
+    if not isinstance(sources, list):
+        return []
+    seen: dict[str, list[int]] = {}
+    for i, item in enumerate(sources):
+        if not isinstance(item, dict):
+            continue
+        key = item.get("key")
+        if not isinstance(key, str):
+            continue
+        seen.setdefault(key, []).append(i)
+    return [
+        {"location": "sources", "key": key, "indices": indices}
+        for key, indices in seen.items()
+        if len(indices) > 1
+    ]
+
+
 # ----------------------------------------------------------------------
 # Graph
 # ----------------------------------------------------------------------
@@ -761,6 +800,10 @@ def lint_documents(
         if "decide_citation_missing" in checks:
             for extra in missing_decide_citations(fm, doc.body or ""):
                 add("decide_citation_missing", doc, **extra)
+
+        if "duplicate_source_key" in checks:
+            for extra in duplicate_source_keys(fm):
+                add("duplicate_source_key", doc, **extra)
 
     order = {c: i for i, c in enumerate(ALL_CHECKS)}
     findings.sort(
