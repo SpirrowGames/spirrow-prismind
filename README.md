@@ -148,7 +148,7 @@ Calls without `thread` keep the raw author and are not resolved.
 |------|-------------|
 | `search_catalog` | Search the document catalog |
 | `sync_catalog` | Sync catalog (Sheets → RAG) |
-| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active / invalid_link (filesystem backend). Not a full conventions v1.4 conformance check |
+| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active / invalid_link / invalid_decides / decide_citation_missing (filesystem backend). On `type: wiki` `kind: thread` source items with `decides` only, it checks: `decides` is a list of mappings; `msg` exists and is a string; `context`, when present, is a list (element types not checked); the `sha` / `context` / `context_sha` key combination; `sha` / `context_sha` are exactly `sha256:` + 64 lowercase hex; each body `(src: sN#msg-n)` msg is in that item's `decides[].msg` or `decides[].context` (strings only). Other `decides` shapes, other `sources` checks, §6.4 (a)/(b)/(d) and conventions v1.5 as a whole are not checked; zero findings do not guarantee §6.2.1 conformance |
 
 ### Knowledge Operations
 | Tool | Description |
