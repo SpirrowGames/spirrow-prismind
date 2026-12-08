@@ -148,7 +148,7 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 |--------|------|
 | `search_catalog` | 目録の検索 |
 | `sync_catalog` | 目録の同期（Sheets → RAG） |
-| `check_document_links` | 文書リンクの読み取り専用検査：リンク切れ・死んだリンク・孤立・陳腐化・未検証・置換済みのまま生存・規約 v1.4 に合わないリンク・`decides[]` の構造の誤り・`decides` に無い msg の引用（filesystem バックエンド専用）。`decides` を持つ `type: wiki` の `kind: thread` のソース項目に限り、`decides` がリストで各要素が mapping か、`msg` が存在し文字列か、`context` があるときリストか（要素の型は検査しない）、`sha` と `context` / `context_sha` のキーの組み合わせ、`sha` と `context_sha` が `sha256:` に小文字 16 進 64 桁を続けた形と完全一致するか、本文の `(src: …)` の `sN#msg-n` がその項目の `decides[].msg` か `decides[].context`（文字列の要素だけ）に入っているか、だけを検査する。それ以外の `decides` の形、`sources` のほかの項目、§6.4 (a)/(b)/(d)、規約 v1.5 全体への適合は検査しない。所見が 0 件でも §6.2.1 への適合は保証しない |
+| `check_document_links` | 文書リンクの読み取り専用検査：リンク切れ・死んだリンク・孤立・陳腐化・未検証・置換済みのまま生存・規約 v1.4 に合わないリンク・`decides[]` の構造の誤り・`decides` に無い msg の引用・ソースの `key` の重複（filesystem バックエンド専用）。`decides` を持つ `type: wiki` の `kind: thread` のソース項目に限り、`decides` がリストで各要素が mapping か、`msg` が存在し文字列か、`context` があるときリストか（要素の型は検査しない）、`sha` と `context` / `context_sha` のキーの組み合わせ、`sha` と `context_sha` が `sha256:` に小文字 16 進 64 桁を続けた形と完全一致するか、本文の `(src: …)` の `sN#msg-n` がその項目の `decides[].msg` か `decides[].context`（文字列の要素だけ）に入っているか、だけを検査する。それ以外の `decides` の形、`sources` のほかの項目（ただし `type: wiki` の文書では、mapping の項目の文字列の `key` がページ内で重複していないかを `duplicate_source_key` で検査します。`key` の形は検査しません）、§6.4 (a)/(b)/(d)、規約 v1.5 全体への適合は検査しない。所見が 0 件でも §6.2.1 への適合は保証しない |
 
 ### 知見操作
 | ツール | 説明 |

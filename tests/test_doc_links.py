@@ -500,11 +500,13 @@ class TestInvalidLink:
         ]
 
     def test_appended_after_the_p1_checks(self):
-        # D8 appended invalid_link; D9 appended its two checks after it.
-        assert ALL_CHECKS[-3:] == (
+        # D8 appended invalid_link; D9 appended its two checks after it;
+        # D10 appended duplicate_source_key last.
+        assert ALL_CHECKS[-4:] == (
             "invalid_link",
             "invalid_decides",
             "decide_citation_missing",
+            "duplicate_source_key",
         )
 
 
@@ -849,3 +851,130 @@ class TestDecideCitationMissing:
     def test_decides_not_a_list_judges_against_empty_set(self):
         d = wiki(body="(src: s1#msg-99)", sources=[thread_src("msg-99")])
         assert [f["raw"] for f in citation_findings(d)] == ["s1#msg-99"]
+
+
+# ---------------------------------------------------------------------------
+# D10: duplicate_source_key (msg-247 as amended by msg-249)
+# ---------------------------------------------------------------------------
+
+
+def dup_findings(d):
+    return [
+        {k: v for k, v in f.items() if k not in ("check", "doc_id", "path")}
+        for f in found(
+            lint([d], checks=["duplicate_source_key"]), "duplicate_source_key"
+        )
+    ]
+
+
+def ksrc(key, kind="knowledge"):
+    return {"key": key, "kind": kind, "id": f"x/{key}"}
+
+
+class TestDuplicateSourceKey:
+    def test_two_items_same_key_is_positive(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s2"), ksrc("s1")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 2]}
+        ]
+
+    def test_three_items_same_key_is_one_finding(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s1"), ksrc("s2"), ksrc("s1")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1, 3]}
+        ]
+
+    def test_each_repeated_key_in_first_occurrence_order(self):
+        d = wiki(sources=[ksrc("s2"), ksrc("s1"), ksrc("s1"), ksrc("s2")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s2", "indices": [0, 3]},
+            {"location": "sources", "key": "s1", "indices": [1, 2]},
+        ]
+
+    def test_thread_and_knowledge_sharing_a_key_is_positive(self):
+        d = wiki(
+            sources=[thread_src([good_el()], key="s1"), ksrc("s1", kind="knowledge")]
+        )
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1]}
+        ]
+
+    def test_v14_document_without_decides_is_positive(self):
+        d = wiki(
+            sources=[
+                {"key": "s1", "kind": "thread", "id": "x/T-a"},
+                {"key": "s1", "kind": "thread", "id": "x/T-b"},
+            ],
+            status="draft",
+        )
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1]}
+        ]
+
+    def test_distinct_keys_is_negative(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s2"), thread_src([good_el()], key="s3")])
+        r = lint([d], checks=["duplicate_source_key"])
+        assert r["findings"] == []
+        assert r["counts"] == {"duplicate_source_key": 0}
+
+    def test_key_form_is_not_checked(self):
+        d = wiki(sources=[ksrc("not-s-form"), ksrc("S1")])
+        assert dup_findings(d) == []
+
+    def test_comparison_is_exact_string_equality(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("S1"), ksrc("s1 ")])
+        assert dup_findings(d) == []
+
+    @pytest.mark.parametrize(
+        "sources",
+        [
+            ["s1", "s1"],  # items that are not mappings
+            [{"kind": "knowledge"}, {"kind": "knowledge"}],  # no key
+            [{"key": 1, "kind": "thread"}, {"key": 1, "kind": "thread"}],  # int
+            [{"key": None}, {"key": None}],
+        ],
+    )
+    def test_not_judged_items(self, sources):
+        assert dup_findings(wiki(sources=sources)) == []
+
+    def test_yaml_numeric_key_is_not_a_string(self):
+        fm = yaml.safe_load("sources: [{key: 1}, {key: 1}]")
+        assert dup_findings(wiki(sources=fm["sources"])) == []
+
+    def test_non_string_key_mixed_with_string_key(self):
+        d = wiki(sources=[{"key": 1}, {"key": "1"}])
+        assert dup_findings(d) == []
+
+    @pytest.mark.parametrize(
+        "d",
+        [
+            wiki(sources=[ksrc("s1"), ksrc("s1")], type="design"),
+            doc("a:w", sources=[ksrc("s1"), ksrc("s1")]),
+            wiki(sources=[ksrc("s1"), ksrc("s1")], status="archived"),
+            wiki(sources=[ksrc("s1"), ksrc("s1")], status="superseded"),
+            wiki(sources={"s1": ksrc("s1"), "s2": ksrc("s1")}),
+            wiki(sources="s1"),
+        ],
+    )
+    def test_out_of_scope_documents(self, d):
+        r = lint([d], checks=["duplicate_source_key"])
+        assert r["findings"] == []
+
+    def test_citation_check_still_merges_duplicate_key_membership(self):
+        # D10.4: decide_citation_missing is unchanged; the ambiguity is
+        # reported by duplicate_source_key instead.
+        d = wiki(
+            body="(src: s1#msg-20)",
+            sources=[
+                thread_src([good_el(msg="msg-10")], key="s1"),
+                thread_src([good_el(msg="msg-20")], key="s1"),
+            ],
+        )
+        r = lint([d], checks=["decide_citation_missing", "duplicate_source_key"])
+        assert found(r, "decide_citation_missing") == []
+        assert r["counts"] == {"decide_citation_missing": 0, "duplicate_source_key": 1}
+
+    def test_reported_last_in_findings(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s1")])
+        r = lint([d])
+        assert r["findings"][-1]["check"] == "duplicate_source_key"

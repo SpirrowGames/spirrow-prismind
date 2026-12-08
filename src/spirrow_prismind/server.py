@@ -997,8 +997,10 @@ TOOLS = [
             "each sN#msg-n in a body (src: ...) is in that item's "
             "decides[].msg or decides[].context (string elements only). Not "
             "checked: any other shape of decides (context element types or "
-            "form, the form of a msg value, ...), any other part of sources, "
-            "§6.4 (a)/(b)/(d), type values and other frontmatter rules, and "
+            "form, the form of a msg value, ...), any other part of sources "
+            "(except that, in a type: wiki document, duplicate_source_key "
+            "checks whether the string key of mapping items is repeated "
+            "within the page; the form of key is not checked), §6.4 (a)/(b)/(d), type values and other frontmatter rules, and "
             "conventions v1.5 as a whole. Zero findings do not guarantee "
             "conformance to §6.2.1 nor to the conventions as a whole."
         ),
@@ -1031,7 +1033,9 @@ TOOLS = [
                         "(type: wiki, kind: thread items with decides only); "
                         "decide_citation_missing = a body (src: sN#msg-n) "
                         "whose msg is not in that item's decides[].msg or "
-                        "decides[].context."
+                        "decides[].context; duplicate_source_key = a string "
+                        "key used by more than one mapping item of sources "
+                        "in a type: wiki page."
                     ),
                 },
                 "stale_after_days": {
