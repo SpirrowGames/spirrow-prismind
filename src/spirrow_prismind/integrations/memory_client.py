@@ -136,11 +136,11 @@ class CurrentProject:
 EMBODIMENT_VALUES = ("web_ai_chat", "terminal_coding_agent", "unknown")
 INDEPENDENCE_CLASS_VALUES = ("main-chain", "independent", "human", "machine")
 
-# Identity_names whose records must omit ``embodiment`` from response payloads
-# (ADR-2026-05-29-12 §3 "case 3" -- response-side omit). The human identity
-# does not have an operational embodiment (humans never act as the calling
-# agent on Magickit / Mindwire), so the field is structurally absent rather
-# than null. Test: the human response must NOT contain the embodiment key.
+# Identity_names of human actors. Before G1 (spirrow-prismind
+# T-adr12-g1-identity-embodiment-removal) this drove the human-only omit of
+# ``embodiment`` from identity responses (ADR-2026-05-29-12 §3 "case 3").
+# The identity record no longer has that field, so the key is absent for
+# every identity; the constant stays exported for existing importers.
 HUMAN_IDENTITY_NAMES = ("human",)
 
 
@@ -176,16 +176,15 @@ class Identity:
       lives at the client (mindwire) because Prismind does not own the role
       vocabulary (ADR-2026-05-29-10).
     - ``persona_description`` -- optional human-readable persona note.
-    - ``embodiment`` -- **DEPRECATED** by ADR-2026-05-29-12. Runtime form
-      (``web_ai_chat`` / ``terminal_coding_agent`` / ``unknown``) is now
-      self-declared per-operation on the five APIs (checkpoint / resume /
-      chatroom_post_message / chatroom_open_thread / chatroom_close_thread)
-      rather than fixed on the identity record. The field remains in the
-      schema as ``Optional[str]`` for the transition window (step (i) of
-      the staged migration; step (ii) is callsite removal, step (iii)
-      is column removal). On existing AI records the value is migrated to
-      ``None``; on the human record the field is omitted from API
-      responses entirely (response-side omit, case 3).
+    ``embodiment`` was **removed** from the identity record in G1 of
+    ADR-2026-05-29-12 step (iii) (spirrow-prismind
+    T-adr12-g1-identity-embodiment-removal). The runtime form is
+    self-declared per operation (``SessionState.embodiment`` and the
+    Magickit chatroom APIs), never stored on the identity. Persisted
+    records written before G1 may still carry an ``embodiment`` key;
+    ``from_dict`` skips it (see there). Stored data is not rewritten: a
+    stale ``"embodiment": null`` disappears on the record's next save
+    (``tests/test_session_tools.py::TestIdentityEmbodimentRemoved::test_next_save_drops_stale_null_embodiment_key``).
 
     The persisted key is ``prismind:identity:{user}:{identity_name}``.
     ``identity_name`` is the same string that ``SessionState.author`` uses,
@@ -195,7 +194,6 @@ class Identity:
     identity_name: str
     user: str
     allowed_roles: list[str] = field(default_factory=list)
-    embodiment: Optional[str] = None  # DEPRECATED -- ADR-2026-05-29-12
     independence_class: str = ""
     persona_description: str = ""
     created_at: str = ""
@@ -209,10 +207,22 @@ class Identity:
     def from_dict(cls, data: dict[str, Any]) -> "Identity":
         """Create from dictionary. Unknown keys are ignored.
 
-        ``embodiment`` is preserved as-is whether None or string; pre-ADR-12
-        records that stored ``""`` are kept as ``""`` rather than rewritten,
-        since the migration script handles the explicit null update.
+        The legacy ``embodiment`` key (removed in G1) is skipped. If its
+        value is anything other than ``None`` a warning names the
+        identity and the value's type -- never the value itself -- because
+        that value is dropped from the in-memory record and would vanish
+        from storage on the record's next upsert. Pinned by
+        ``tests/test_session_tools.py::TestIdentityEmbodimentRemoved::test_from_dict_warns_on_non_null_legacy_embodiment``
+        and ``...::test_from_dict_skips_null_legacy_embodiment_silently``.
         """
+        if "embodiment" in data and data["embodiment"] is not None:
+            logger.warning(
+                "identity %r: skipping removed field 'embodiment' with a "
+                "non-null value of type %s (ADR-2026-05-29-12 G1); the value "
+                "is not loaded",
+                data.get("identity_name", ""),
+                type(data["embodiment"]).__name__,
+            )
         roles = data.get("allowed_roles") or []
         if isinstance(roles, str):
             roles = [r.strip() for r in roles.split(",") if r.strip()]
@@ -220,7 +230,6 @@ class Identity:
             identity_name=data.get("identity_name", ""),
             user=data.get("user", ""),
             allowed_roles=list(roles),
-            embodiment=data.get("embodiment"),
             independence_class=data.get("independence_class", ""),
             persona_description=data.get("persona_description", ""),
             created_at=data.get("created_at", ""),
@@ -231,21 +240,12 @@ class Identity:
 def _identity_to_response_dict(identity: "Identity") -> dict[str, Any]:
     """Serialize an Identity record for outbound API responses.
 
-    Applies ADR-2026-05-29-12 §3 "case 3" response-side omit: for human
-    identities, the ``embodiment`` key is structurally absent from the
-    response (not ``None``). Callers can distinguish "AI with no declared
-    embodiment yet" (key present, value None) from "human, structurally
-    not applicable" (key absent). The on-disk schema is unchanged; the
-    omit happens only at the response boundary.
-
-    Pinned by a test that fails if the human response contains the
-    ``embodiment`` key, to prevent silent regression when later code
-    refactors the serialization path.
+    Since G1 the record has no ``embodiment`` field, so the payload carries
+    no ``embodiment`` key for any identity, human or AI (the former
+    human-only omit of ADR-2026-05-29-12 §3 "case 3" is now structural).
+    Kept as the single response boundary for identity payloads.
     """
-    data = identity.to_dict()
-    if identity.identity_name in HUMAN_IDENTITY_NAMES:
-        data.pop("embodiment", None)
-    return data
+    return identity.to_dict()
 
 
 # ===================

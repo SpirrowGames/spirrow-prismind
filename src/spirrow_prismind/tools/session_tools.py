@@ -1031,16 +1031,10 @@ class SessionTools:
                 identity_info = None
                 ident_raw = entry.get("identity")
                 if isinstance(ident_raw, dict):
-                    # ``embodiment`` defaults to None when the key is absent
-                    # (case 3 human-omit applied upstream at
-                    # ``_identity_to_response_dict``); the IdentityInfo
-                    # serializer (``to_dict``) re-applies the omit for the
-                    # outbound dispatch payload.
                     identity_info = IdentityInfo(
                         identity_name=ident_raw.get("identity_name", ""),
                         user=ident_raw.get("user", ""),
                         allowed_roles=list(ident_raw.get("allowed_roles") or []),
-                        embodiment=ident_raw.get("embodiment"),
                         independence_class=ident_raw.get("independence_class", ""),
                         persona_description=ident_raw.get("persona_description", ""),
                         created_at=ident_raw.get("created_at", ""),
@@ -1132,7 +1126,6 @@ class SessionTools:
                 identity_name=identity.identity_name,
                 user=identity.user,
                 allowed_roles=list(identity.allowed_roles),
-                embodiment=identity.embodiment,
                 independence_class=identity.independence_class,
                 persona_description=identity.persona_description,
                 created_at=identity.created_at,
@@ -1148,7 +1141,6 @@ class SessionTools:
         allowed_roles: Optional[list[str]] = None,
         keep_allowed_roles: bool = False,
         persona_description: Optional[str] = None,
-        embodiment: Optional[str] = None,
         user: Optional[str] = None,
     ) -> UpsertIdentityResult:
         """Create or update an identity record (cross-project actor declaration).
@@ -1177,11 +1169,11 @@ class SessionTools:
         - ``persona_description`` is optional; pass ``None`` (or omit) to
           preserve the existing value.
 
-        ``embodiment`` is **DEPRECATED** by ADR-2026-05-29-12 and is now
-        optional (default ``None``). It is no longer enum-validated at
-        upsert time; runtime self-declaration on the five APIs (Magickit-
-        side) is the new source. The field is preserved for the staged
-        migration window (step (i) of the deprecation plan).
+        ``embodiment`` is not a parameter: it was removed from the identity
+        record in G1 of ADR-2026-05-29-12 step (iii) (spirrow-prismind
+        T-adr12-g1-identity-embodiment-removal). The runtime form is
+        self-declared on session state instead. The MCP dispatch refuses a
+        non-null ``embodiment`` argument before this method is reached.
 
         Enum validation: ``independence_class`` ∈ ``INDEPENDENCE_CLASS_VALUES``.
         Empty strings and unknown values are rejected.
@@ -1196,8 +1188,6 @@ class SessionTools:
                 Mutually exclusive with ``allowed_roles``.
             persona_description: Optional human-readable persona note.
                 ``None`` preserves the existing value.
-            embodiment: DEPRECATED -- see ADR-2026-05-29-12. ``None`` is
-                the recommended default; will be removed in step (iii).
             user: Owner. Defaults to the configured user_name.
 
         Returns:
@@ -1256,7 +1246,6 @@ class SessionTools:
             identity_name=identity_name,
             user=owner,
             allowed_roles=roles,
-            embodiment=embodiment,
             independence_class=independence_class,
             persona_description=(
                 persona_description
@@ -1283,7 +1272,6 @@ class SessionTools:
             identity_name=identity.identity_name,
             user=identity.user,
             allowed_roles=list(identity.allowed_roles),
-            embodiment=identity.embodiment,
             independence_class=identity.independence_class,
             persona_description=identity.persona_description,
             created_at=identity.created_at,

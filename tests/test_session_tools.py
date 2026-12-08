@@ -826,9 +826,9 @@ class TestUpsertIdentity:
 
     Shape locked by msg-002 §1.1 / msg-005 D-5 (α) and revised by
     ADR-2026-05-29-12: ``independence_class`` is required on every upsert,
-    ``allowed_roles`` is required unless ``keep_allowed_roles=True``,
-    ``embodiment`` is **DEPRECATED** (optional, default None, no enum
-    validation; runtime self-declared at Magickit level).
+    ``allowed_roles`` is required unless ``keep_allowed_roles=True``.
+    ``embodiment`` was removed from the identity in G1
+    (T-adr12-g1-identity-embodiment-removal).
     """
 
     def _setup(self, project_tools, project):
@@ -842,11 +842,7 @@ class TestUpsertIdentity:
         )
 
     def test_upsert_identity_creates_record(self, session_tools, mock_memory_client):
-        """A fresh upsert returns created=True and persists the required fields.
-
-        ``embodiment`` defaults to None per ADR-12; it is no longer
-        declared at upsert time.
-        """
+        """A fresh upsert returns created=True and persists the required fields."""
         result = session_tools.upsert_identity(
             identity_name="Heisenberg",
             independence_class="main-chain",
@@ -861,8 +857,7 @@ class TestUpsertIdentity:
         assert result.identity.allowed_roles == ["proposer", "reviewer", "implementer"]
         assert result.identity.independence_class == "main-chain"
         assert result.identity.persona_description == "Heisenberg persona note"
-        # ADR-12: embodiment default is None on the identity record.
-        assert result.identity.embodiment is None
+        assert not hasattr(result.identity, "embodiment")
         assert result.identity.created_at
         assert result.identity.updated_at
 
@@ -871,34 +866,25 @@ class TestUpsertIdentity:
         stored = mock_memory_client.get_identity("test_user", "Heisenberg")
         assert isinstance(stored, Identity)
         assert stored.allowed_roles == ["proposer", "reviewer", "implementer"]
-        assert stored.embodiment is None
+        assert not hasattr(stored, "embodiment")
         assert stored.independence_class == "main-chain"
 
-    def test_embodiment_deprecated_accepts_any_value(self, session_tools):
-        """ADR-12: embodiment is no longer enum-validated at upsert time.
+    def test_upsert_identity_has_no_embodiment_parameter(self, session_tools):
+        """G1: ``embodiment`` is no longer an upsert parameter. The MCP
+        dispatch refuses a non-null value before reaching here
+        (tests/test_server_dispatch.py::TestUpsertIdentityDispatch)."""
+        import inspect
 
-        Any value (or None) is accepted; the field is preserved on the
-        record only for the staged migration window (step (i)). Runtime
-        self-declaration on Magickit-level APIs is the new source.
-        """
-        # None (default behavior) accepted
-        r = session_tools.upsert_identity(
-            identity_name="ident-none",
-            independence_class="main-chain",
-            allowed_roles=["proposer"],
-        )
-        assert r.success is True
-        assert r.identity.embodiment is None
-
-        # A previously-invalid value also accepted (no enum check)
-        r = session_tools.upsert_identity(
-            identity_name="ident-arbitrary",
-            independence_class="main-chain",
-            allowed_roles=["proposer"],
-            embodiment="cli_robot",
-        )
-        assert r.success is True
-        assert r.identity.embodiment == "cli_robot"
+        assert "embodiment" not in inspect.signature(
+            session_tools.upsert_identity
+        ).parameters
+        with pytest.raises(TypeError):
+            session_tools.upsert_identity(
+                identity_name="ident-arbitrary",
+                independence_class="main-chain",
+                allowed_roles=["proposer"],
+                embodiment="cli_robot",
+            )
 
     def test_independence_class_required_and_enum_validated(self, session_tools):
         """independence_class must be one of INDEPENDENCE_CLASS_VALUES."""
@@ -1031,21 +1017,38 @@ class TestUpsertIdentity:
         assert result.success is False
 
     def test_human_identity_response_omits_embodiment(self, session_tools):
-        """ADR-12 §3 case 3: human records must NOT carry the embodiment
-        key in their API response (key absent vs None semantics)."""
+        """No identity response carries the embodiment key: human (the
+        former ADR-12 §3 case 3 omit) and, since G1, AI identities too."""
         result = session_tools.upsert_identity(
             identity_name="human",
             independence_class="human",
             allowed_roles=["human"],
         )
         assert result.success is True
-        # The IdentityInfo.to_dict path serializer drops the key for human.
         serialized = result.identity.to_dict()
         assert "embodiment" not in serialized, (
             "human identity response must omit the embodiment key entirely "
             "(case 3 response-side omit); silent regression of this contract "
             "would let humans appear to carry a runtime embodiment they cannot have."
         )
+
+        ai = session_tools.upsert_identity(
+            identity_name="Heisenberg",
+            independence_class="main-chain",
+            allowed_roles=["implementer"],
+        )
+        assert ai.success is True
+        assert "embodiment" not in ai.identity.to_dict()
+
+        from spirrow_prismind.integrations.memory_client import (
+            Identity,
+            _identity_to_response_dict,
+        )
+        for name in ("human", "Heisenberg"):
+            payload = _identity_to_response_dict(
+                Identity(identity_name=name, user="u")
+            )
+            assert "embodiment" not in payload
 
     def test_list_context_authors_joins_identity(self, session_tools, project_tools):
         """list_context_authors attaches the identity record when one exists."""
@@ -1075,8 +1078,7 @@ class TestUpsertIdentity:
         ident_entry = by_author["Heisenberg"]
         assert ident_entry.identity is not None
         assert ident_entry.identity.allowed_roles == ["proposer", "reviewer", "implementer"]
-        # ADR-12: embodiment defaults to None on identity records (deprecated).
-        assert ident_entry.identity.embodiment is None
+        assert not hasattr(ident_entry.identity, "embodiment")
         assert ident_entry.identity.independence_class == "main-chain"
         assert ident_entry.identity.persona_description == "Heisenberg"
 
@@ -1193,3 +1195,87 @@ class TestUpsertIdentity:
         ).found is True
         # ...and the default-user lookup must not see another user's record.
         assert session_tools.get_identity(identity_name="Bohr").found is False
+
+
+class TestIdentityEmbodimentRemoved:
+    """G1 of ADR-2026-05-29-12 step (iii): reading pre-G1 identity records.
+
+    Stored data is not rewritten by G1, so records may still carry an
+    ``embodiment`` key. ``Identity.from_dict`` skips it; a non-null value
+    is logged as a warning naming the identity and the value's type only.
+    """
+
+    _BASE = {
+        "identity_name": "Bohr",
+        "user": "sgadmin",
+        "allowed_roles": ["proposer"],
+        "independence_class": "main-chain",
+        "persona_description": "p",
+        "created_at": "2026-01-01T00:00:00",
+        "updated_at": "2026-01-02T00:00:00",
+    }
+
+    def test_from_dict_skips_null_legacy_embodiment_silently(self, caplog):
+        import logging
+
+        from spirrow_prismind.integrations.memory_client import Identity
+
+        with caplog.at_level(logging.WARNING):
+            ident = Identity.from_dict({**self._BASE, "embodiment": None})
+        assert not hasattr(ident, "embodiment")
+        assert "embodiment" not in ident.to_dict()
+        assert ident.allowed_roles == ["proposer"]
+        assert ident.independence_class == "main-chain"
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_from_dict_without_embodiment_key_does_not_warn(self, caplog):
+        import logging
+
+        from spirrow_prismind.integrations.memory_client import Identity
+
+        with caplog.at_level(logging.WARNING):
+            ident = Identity.from_dict(dict(self._BASE))
+        assert "embodiment" not in ident.to_dict()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.parametrize(
+        "value", ["terminal_coding_agent-SECRET-MARKER", "", False, 0],
+        ids=["str", "empty-str", "false", "zero"],
+    )
+    def test_from_dict_warns_on_non_null_legacy_embodiment(self, caplog, value):
+        import logging
+
+        from spirrow_prismind.integrations.memory_client import Identity
+
+        with caplog.at_level(logging.WARNING):
+            ident = Identity.from_dict({**self._BASE, "embodiment": value})
+        assert "embodiment" not in ident.to_dict()
+        assert ident.persona_description == "p"
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert "Bohr" in msg
+        assert "embodiment" in msg
+        assert type(value).__name__ in msg
+        # The value itself is never logged.
+        assert "SECRET-MARKER" not in msg
+
+    def test_next_save_drops_stale_null_embodiment_key(self, mock_memory_client):
+        """A stored ``"embodiment": null`` disappears on the record's next
+        save; nothing else on the record changes. Uses the real
+        ``MemoryClient`` identity code over the mock store."""
+        from spirrow_prismind.integrations.memory_client import MemoryClient
+
+        key = "prismind:identity:sgadmin:Bohr"
+        mock_memory_client.set(key, {**self._BASE, "embodiment": None})
+
+        ident = MemoryClient.get_identity(mock_memory_client, "sgadmin", "Bohr")
+        assert ident is not None
+        result = MemoryClient.save_identity(mock_memory_client, ident)
+        assert result.success is True
+
+        stored = mock_memory_client.get(key).value
+        assert "embodiment" not in stored
+        for field in ("identity_name", "user", "allowed_roles",
+                      "independence_class", "persona_description", "created_at"):
+            assert stored[field] == self._BASE[field]
