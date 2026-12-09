@@ -39,6 +39,30 @@ class TestAddKnowledge:
         assert "async" in result.tags
         assert "登録しました" in result.message
 
+    def test_add_knowledge_precedent_category(
+        self, knowledge_tools, mock_rag_client, project_tools
+    ):
+        """Magickit indexes decision precedents under category ``precedent``."""
+        project_tools.setup_project(
+            project="prec_proj",
+            name="Precedent Project",
+            spreadsheet_id="sheet1",
+            root_folder_id="folder1",
+            create_sheets=False,
+            create_folders=False,
+        )
+
+        result = knowledge_tools.add_knowledge(
+            content="Q: merge the PR? A: yes, merge after CI is green.",
+            category="precedent",
+            project="prec_proj",
+            tags=["precedent", "precedent:1"],
+            source="magickit:precedent:1",
+        )
+
+        assert result.success is True
+        assert "precedent" in knowledge_tools.get_categories()
+
     def test_add_knowledge_auto_tags(self, knowledge_tools, project_tools):
         """Test add_knowledge auto-generates tags."""
         project_tools.setup_project(

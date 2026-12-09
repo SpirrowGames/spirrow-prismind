@@ -46,6 +46,9 @@ class KnowledgeTools:
         # Execution tracking
         "実装記録",
         "実装詳細",
+        # Decision precedents (Magickit). The record of truth is Magickit's
+        # SQLite ``precedents`` table; this category is only its search index.
+        "precedent",
     ]
 
     # Key for pending knowledge queue
