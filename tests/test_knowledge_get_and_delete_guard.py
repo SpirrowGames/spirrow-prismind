@@ -1,0 +1,264 @@
+"""get_knowledge, the category check on delete_knowledge, and the voxel category.
+
+Chatroom spirrow-magickit T-knowledge-category-voxel-mesh-inspection
+(msg-2417): Magickit will expose knowledge add / search / delete to the
+claude.ai connector. Its delete reads the entry first (get_knowledge), keeps
+a copy, and only then deletes with a category check, so an id alone cannot
+reach a catalog row or a machine-written record.
+"""
+
+import asyncio
+from unittest.mock import MagicMock, patch
+
+from spirrow_prismind.integrations.rag_client import RAGLookupResult
+from spirrow_prismind.server import TOOLS, PrismindServer
+
+VOXEL = "voxel-mesh-inspection"
+
+
+def _setup(project_tools, project="spirrow-voxelworld"):
+    project_tools.setup_project(
+        project=project,
+        name=project,
+        spreadsheet_id="sheet1",
+        root_folder_id="folder1",
+        create_sheets=False,
+        create_folders=False,
+    )
+
+
+class TestVoxelCategory:
+    def test_add_with_voxel_category_is_accepted(self, knowledge_tools, project_tools):
+        _setup(project_tools)
+        result = knowledge_tools.add_knowledge(
+            content="rule 3: fold below 2 degrees on bg_floor is harmless",
+            category=VOXEL,
+            project="spirrow-voxelworld",
+            tags=["fold"],
+            source="ledger:rule-3",
+        )
+        assert result.success is True
+
+    def test_voxel_category_is_listed(self, knowledge_tools):
+        assert VOXEL in knowledge_tools.get_categories()
+
+
+class TestGetKnowledge:
+    def test_found_returns_the_stored_fields(self, knowledge_tools, project_tools):
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content="rule 3 body",
+            category=VOXEL,
+            project="spirrow-voxelworld",
+            tags=["fold", "reg0"],
+            source="ledger:rule-3",
+        )
+
+        result = knowledge_tools.get_knowledge(added.knowledge_id)
+
+        assert result.success is True
+        assert result.found is True
+        entry = result.knowledge
+        assert entry.knowledge_id == added.knowledge_id
+        assert entry.content == "rule 3 body"
+        assert entry.category == VOXEL
+        assert entry.project == "spirrow-voxelworld"
+        assert entry.tags == ["fold", "reg0"]
+        assert entry.source == "ledger:rule-3"
+        assert result.doc_type == "knowledge"
+
+    def test_missing_id_is_found_false_not_a_failure(self, knowledge_tools):
+        result = knowledge_tools.get_knowledge("knowledge:nope")
+        assert result.success is True
+        assert result.found is False
+        assert result.knowledge is None
+
+    def test_unreadable_store_is_a_failure(self, knowledge_tools, mock_rag_client):
+        with patch.object(
+            mock_rag_client,
+            "lookup_document",
+            return_value=RAGLookupResult(success=False, message="boom"),
+        ):
+            result = knowledge_tools.get_knowledge("knowledge:any")
+        assert result.success is False
+        assert result.found is False
+        assert "boom" in result.message
+
+    def test_rag_unavailable_is_a_failure(self, knowledge_tools, mock_rag_client):
+        mock_rag_client._available = False
+        result = knowledge_tools.get_knowledge("knowledge:any")
+        assert result.success is False
+
+
+class TestDeleteCategoryCheck:
+    def _add(self, knowledge_tools, project_tools, category):
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content=f"entry in {category}",
+            category=category,
+            project="spirrow-voxelworld",
+        )
+        assert added.success is True
+        return added.knowledge_id
+
+    def test_mismatch_refuses_and_keeps_the_entry(
+        self, knowledge_tools, project_tools, mock_rag_client
+    ):
+        kid = self._add(knowledge_tools, project_tools, "decision")
+
+        result = knowledge_tools.delete_knowledge(
+            kid, project="spirrow-voxelworld", category=VOXEL
+        )
+
+        assert result.success is False
+        assert result.rag_deleted is False
+        assert result.category == "decision"
+        assert "カテゴリが一致しません" in result.message
+        assert mock_rag_client.get_document(kid) is not None
+
+    def test_match_deletes_and_reports_the_category(
+        self, knowledge_tools, project_tools, mock_rag_client
+    ):
+        kid = self._add(knowledge_tools, project_tools, VOXEL)
+
+        result = knowledge_tools.delete_knowledge(
+            kid, project="spirrow-voxelworld", category=VOXEL
+        )
+
+        assert result.success is True
+        assert result.rag_deleted is True
+        assert result.category == VOXEL
+        assert mock_rag_client.get_document(kid) is None
+
+    def test_entry_without_category_does_not_pass_the_check(
+        self, knowledge_tools, mock_rag_client
+    ):
+        # A row written straight to the RAG server can lack the key entirely.
+        mock_rag_client.add_document("doc_1", "raw row", {"tags": "a,b"})
+
+        result = knowledge_tools.delete_knowledge("doc_1", category=VOXEL)
+
+        assert result.success is False
+        assert mock_rag_client.get_document("doc_1") is not None
+
+    def test_without_category_behaves_as_before(
+        self, knowledge_tools, project_tools, mock_rag_client
+    ):
+        kid = self._add(knowledge_tools, project_tools, "decision")
+
+        result = knowledge_tools.delete_knowledge(kid, project="spirrow-voxelworld")
+
+        assert result.success is True
+        assert mock_rag_client.get_document(kid) is None
+
+
+def _server_with_mock_knowledge() -> tuple[PrismindServer, MagicMock]:
+    server = PrismindServer()
+    server._initialized = True
+    server._project_tools = MagicMock()
+    knowledge = MagicMock()
+    server._knowledge_tools = knowledge
+    return server, knowledge
+
+
+def _schema(name: str) -> dict:
+    for tool in TOOLS:
+        if tool.name == name:
+            return tool.inputSchema
+    raise AssertionError(f"{name} is not declared")
+
+
+class TestDispatch:
+    def test_get_knowledge_is_declared(self):
+        assert _schema("get_knowledge")["required"] == ["knowledge_id"]
+
+    def test_delete_knowledge_declares_category(self):
+        assert "category" in _schema("delete_knowledge")["properties"]
+
+    def test_delete_forwards_category(self):
+        server, knowledge = _server_with_mock_knowledge()
+        knowledge.delete_knowledge.return_value = MagicMock(
+            success=True, knowledge_id="k1", project="p", category=VOXEL,
+            rag_deleted=True, cache_cleared=False, message="ok",
+        )
+
+        out = asyncio.run(server._dispatch_tool(
+            "delete_knowledge",
+            {"knowledge_id": "k1", "project": "p", "category": VOXEL},
+        ))
+
+        assert knowledge.delete_knowledge.call_args.kwargs["category"] == VOXEL
+        assert out["category"] == VOXEL
+
+    def test_delete_with_empty_category_means_no_check(self):
+        server, knowledge = _server_with_mock_knowledge()
+        knowledge.delete_knowledge.return_value = MagicMock(
+            success=True, knowledge_id="k1", project="", category="",
+            rag_deleted=True, cache_cleared=False, message="ok",
+        )
+
+        asyncio.run(server._dispatch_tool(
+            "delete_knowledge", {"knowledge_id": "k1", "category": ""}
+        ))
+
+        assert knowledge.delete_knowledge.call_args.kwargs["category"] is None
+
+    def test_get_knowledge_response_shape(self, knowledge_tools, project_tools):
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content="body", category=VOXEL, project="spirrow-voxelworld",
+            tags=["fold"], source="ledger:rule-3",
+        )
+        server, _ = _server_with_mock_knowledge()
+        server._knowledge_tools = knowledge_tools
+
+        out = asyncio.run(server._dispatch_tool(
+            "get_knowledge", {"knowledge_id": added.knowledge_id}
+        ))
+
+        assert out["success"] is True
+        assert out["found"] is True
+        assert out["knowledge"]["category"] == VOXEL
+        assert out["knowledge"]["project"] == "spirrow-voxelworld"
+        assert out["knowledge"]["tags"] == ["fold"]
+        assert out["knowledge"]["source"] == "ledger:rule-3"
+        assert out["knowledge"]["type"] == "knowledge"
+
+    def test_get_knowledge_not_found_shape(self, knowledge_tools):
+        server, _ = _server_with_mock_knowledge()
+        server._knowledge_tools = knowledge_tools
+
+        out = asyncio.run(server._dispatch_tool(
+            "get_knowledge", {"knowledge_id": "knowledge:nope"}
+        ))
+
+        assert out == {
+            "success": True,
+            "found": False,
+            "knowledge": None,
+            "message": "知見が見つかりません: knowledge:nope",
+        }
+
+
+class TestDeleteDispatchRegression:
+    """delete_knowledge's dispatch read an undefined ``user`` (since dadae15,
+    2026-02-04), so every MCP call answered ``name 'user' is not defined``
+    and nothing was ever deleted. Measured on the live server 2026-12-10
+    with a nonexistent id."""
+
+    def test_delete_runs_through_dispatch(self, knowledge_tools, project_tools):
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content="to be deleted", category=VOXEL, project="spirrow-voxelworld"
+        )
+        server, _ = _server_with_mock_knowledge()
+        server._knowledge_tools = knowledge_tools
+
+        out = asyncio.run(server._dispatch_tool(
+            "delete_knowledge",
+            {"knowledge_id": added.knowledge_id, "category": VOXEL},
+        ))
+
+        assert "error" not in out
+        assert out["success"] is True
+        assert out["rag_deleted"] is True

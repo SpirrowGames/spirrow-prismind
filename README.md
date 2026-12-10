@@ -156,7 +156,8 @@ Calls without `thread` keep the raw author and are not resolved.
 | `add_knowledge` | Add knowledge entries |
 | `search_knowledge` | Search knowledge base |
 | `update_knowledge` | Update an existing knowledge entry |
-| `delete_knowledge` | Delete a knowledge entry |
+| `get_knowledge` | Read one knowledge entry by ID (not found vs. unreadable are distinct) |
+| `delete_knowledge` | Delete a knowledge entry (optional project / category check) |
 
 ### Progress Management
 | Tool | Description |

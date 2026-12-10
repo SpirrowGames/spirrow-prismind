@@ -72,6 +72,20 @@ class RAGOperationResult:
     message: str = ""
 
 
+@dataclass
+class RAGLookupResult:
+    """Result of reading one document by id.
+
+    ``success`` says whether the RAG server answered; ``document`` is None
+    when it answered that no such id exists. ``get_document`` folds both
+    into None, which is fine for callers that only skip, but not for one
+    that must refuse to act when it cannot tell.
+    """
+    success: bool
+    document: Optional[RAGDocument] = None
+    message: str = ""
+
+
 class RAGClient:
     """Client for RAG server operations.
 
@@ -424,6 +438,46 @@ class RAGClient:
         except httpx.HTTPError as e:
             logger.error(f"Failed to get document '{doc_id}': {e}")
             return None
+
+    def lookup_document(
+        self,
+        doc_id: str,
+        collection: Optional[str] = None,
+    ) -> RAGLookupResult:
+        """Read a document by id, telling "not found" apart from a failure.
+
+        Args:
+            doc_id: Document ID
+            collection: Collection name (uses default if None)
+
+        Returns:
+            RAGLookupResult: success=False when the server could not be
+            read; success=True with document=None when the id does not exist.
+        """
+        try:
+            collection_name = collection or self.collection_name
+            result = self._make_request(
+                "POST",
+                f"/api/v1/collections/{collection_name}/get",
+                json_data={"ids": [doc_id]},
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"Failed to look up document '{doc_id}': {e}")
+            return RAGLookupResult(success=False, message=str(e))
+
+        ids = result.get("ids", [])
+        if not ids:
+            return RAGLookupResult(success=True, document=None)
+        documents = result.get("documents", [])
+        metadatas = result.get("metadatas", [])
+        return RAGLookupResult(
+            success=True,
+            document=RAGDocument(
+                doc_id=ids[0],
+                content=documents[0] if documents else "",
+                metadata=(metadatas[0] if metadatas else None) or {},
+            ),
+        )
 
     # ===================
     # Search Operations
