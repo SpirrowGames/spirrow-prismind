@@ -70,8 +70,24 @@ class DeleteKnowledgeResult:
     success: bool
     knowledge_id: str = ""
     project: str = ""
+    category: str = ""  # the entry's category, when it was found
     rag_deleted: bool = False
     cache_cleared: bool = False
+    message: str = ""
+
+
+@dataclass
+class GetKnowledgeResult:
+    """Result of reading one knowledge entry by id.
+
+    ``success`` is False when the RAG server could not be read; ``found``
+    is meaningful only when ``success`` is True.
+    """
+
+    success: bool
+    found: bool = False
+    knowledge: Optional[KnowledgeEntry] = None
+    doc_type: str = ""  # metadata "type" ("knowledge", "catalog", ...); "" if absent
     message: str = ""
 
 

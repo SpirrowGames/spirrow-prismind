@@ -11,6 +11,7 @@ from ..integrations.lexora_rerank import LexoraReranker
 from ..models import (
     AddKnowledgeResult,
     DeleteKnowledgeResult,
+    GetKnowledgeResult,
     KnowledgeEntry,
     SearchKnowledgeResult,
     UpdateKnowledgeResult,
@@ -18,6 +19,16 @@ from ..models import (
 from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_tags(value) -> list[str]:
+    """Read stored tags: a list, a JSON list string, or a comma-separated string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [t.strip() for t in value.split(",") if t.strip()]
+    return value if isinstance(value, list) else []
 
 
 class KnowledgeTools:
@@ -31,6 +42,10 @@ class KnowledgeTools:
         "落とし穴",
         "設計パターン",
         "その他",
+        # Voxel mesh inspection precedents (spirrow-voxelworld VoxelAtlas).
+        # The record of truth is that repo's ledger; these entries are only
+        # its search index.
+        "voxel-mesh-inspection",
         # Lifecycle management categories (used by Magickit)
         "milestone",
         "velocity",
@@ -413,21 +428,12 @@ class KnowledgeTools:
             # Parse created_at
             created_at_str = meta.get("created_at", "")
 
-            # Parse tags (handle both list and JSON string)
-            doc_tags = meta.get("tags", [])
-            if isinstance(doc_tags, str):
-                try:
-                    doc_tags = json.loads(doc_tags)
-                except json.JSONDecodeError:
-                    # Try comma-separated
-                    doc_tags = [t.strip() for t in doc_tags.split(",") if t.strip()]
-
             knowledge.append(KnowledgeEntry(
                 knowledge_id=doc.doc_id,
                 content=doc.content,
                 category=meta.get("category", ""),
                 project=meta.get("project"),
-                tags=doc_tags if isinstance(doc_tags, list) else [],
+                tags=_parse_tags(meta.get("tags", [])),
                 source=meta.get("source"),
                 created_at=created_at_str,
                 relevance_score=doc.score,
@@ -685,11 +691,67 @@ class KnowledgeTools:
         """
         return self.CATEGORIES.copy()
 
+    def get_knowledge(
+        self,
+        knowledge_id: str,
+        user: Optional[str] = None,
+    ) -> GetKnowledgeResult:
+        """Read one knowledge entry by id.
+
+        "Not found" and "could not read" are different answers here
+        (``found=False`` vs ``success=False``), so a caller that must check
+        an entry before acting on it can refuse when it cannot tell.
+
+        Args:
+            knowledge_id: Knowledge entry ID
+            user: User ID (unused; kept for the common tool signature)
+
+        Returns:
+            GetKnowledgeResult
+        """
+        if not self.rag.is_available:
+            return GetKnowledgeResult(
+                success=False,
+                message="RAGサーバーに接続できません。",
+            )
+
+        lookup = self.rag.lookup_document(knowledge_id)
+        if not lookup.success:
+            return GetKnowledgeResult(
+                success=False,
+                message=f"知見を読めませんでした: {lookup.message}",
+            )
+        doc = lookup.document
+        if doc is None:
+            return GetKnowledgeResult(
+                success=True,
+                found=False,
+                message=f"知見が見つかりません: {knowledge_id}",
+            )
+
+        meta = doc.metadata or {}
+        return GetKnowledgeResult(
+            success=True,
+            found=True,
+            knowledge=KnowledgeEntry(
+                knowledge_id=doc.doc_id,
+                content=doc.content,
+                category=meta.get("category", ""),
+                project=meta.get("project"),
+                tags=_parse_tags(meta.get("tags", [])),
+                source=meta.get("source") or "",
+                created_at=meta.get("created_at", ""),
+            ),
+            doc_type=meta.get("type") or "",
+            message="知見を読みました。",
+        )
+
     def delete_knowledge(
         self,
         knowledge_id: str,
         project: Optional[str] = None,
         user: Optional[str] = None,
+        category: Optional[str] = None,
     ) -> DeleteKnowledgeResult:
         """Delete a knowledge entry.
 
@@ -697,6 +759,10 @@ class KnowledgeTools:
             knowledge_id: Knowledge entry ID
             project: Project name for verification (optional safety check)
             user: User ID
+            category: Category for verification (optional safety check).
+                When given, an entry whose category differs is not deleted.
+                Callers that pass a user-supplied id use it so the id alone
+                cannot reach a catalog row or another kind of record.
 
         Returns:
             DeleteKnowledgeResult
@@ -720,8 +786,20 @@ class KnowledgeTools:
                 message=f"知見が見つかりません: {knowledge_id}",
             )
 
-        # Get document's project from metadata
+        # Get document's project and category from metadata
         doc_project = doc.metadata.get("project", "") if doc.metadata else ""
+        doc_category = doc.metadata.get("category", "") if doc.metadata else ""
+
+        # Verify category if specified (safety check). Unlike the project
+        # check below, an entry without a category does not pass.
+        if category is not None and doc_category != category:
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                project=doc_project,
+                category=doc_category,
+                message=f"カテゴリが一致しません。知見のカテゴリ: {doc_category or '(なし)'}, 指定されたカテゴリ: {category}",
+            )
 
         # Verify project if specified (safety check)
         if project is not None and doc_project and doc_project != project:
@@ -729,6 +807,7 @@ class KnowledgeTools:
                 success=False,
                 knowledge_id=knowledge_id,
                 project=doc_project,
+                category=doc_category,
                 message=f"プロジェクトが一致しません。知見のプロジェクト: {doc_project}, 指定されたプロジェクト: {project}",
             )
 
@@ -750,6 +829,7 @@ class KnowledgeTools:
                 success=False,
                 knowledge_id=knowledge_id,
                 project=doc_project,
+                category=doc_category,
                 rag_deleted=False,
                 cache_cleared=cache_cleared,
                 message=f"知見の削除に失敗しました: {rag_result.message}",
@@ -759,6 +839,7 @@ class KnowledgeTools:
             success=True,
             knowledge_id=knowledge_id,
             project=doc_project,
+            category=doc_category,
             rag_deleted=True,
             cache_cleared=cache_cleared,
             message="知見を削除しました。",

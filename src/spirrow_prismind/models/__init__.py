@@ -18,6 +18,7 @@ from .document import (
 from .knowledge import (
     AddKnowledgeResult,
     DeleteKnowledgeResult,
+    GetKnowledgeResult,
     KnowledgeEntry,
     SearchKnowledgeResult,
     UpdateKnowledgeResult,
@@ -107,6 +108,7 @@ __all__ = [
     # Knowledge
     "AddKnowledgeResult",
     "DeleteKnowledgeResult",
+    "GetKnowledgeResult",
     "KnowledgeEntry",
     "SearchKnowledgeResult",
     "UpdateKnowledgeResult",

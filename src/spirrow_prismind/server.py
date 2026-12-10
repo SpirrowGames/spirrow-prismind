@@ -1156,6 +1156,32 @@ TOOLS = [
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
                 },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Category for verification (optional safety check). "
+                        "When given, an entry whose category differs is not "
+                        "deleted. Omitted or empty: no category check."
+                    ),
+                },
+            },
+            "required": ["knowledge_id"],
+        },
+    ),
+    Tool(
+        name="get_knowledge",
+        description=(
+            "Read one knowledge entry by ID. Tells 'not found' "
+            "(success=true, found=false) apart from 'could not read' "
+            "(success=false)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "knowledge_id": {
+                    "type": "string",
+                    "description": "ID of the knowledge entry to read",
+                },
             },
             "required": ["knowledge_id"],
         },
@@ -2666,14 +2692,38 @@ class PrismindServer:
             result = self._knowledge_tools.delete_knowledge(
                 knowledge_id=args.get("knowledge_id", ""),
                 project=args.get("project"),
-                user=user,
+                user=args.get("user"),
+                category=args.get("category") or None,
             )
             return {
                 "success": result.success,
                 "knowledge_id": result.knowledge_id,
                 "project": result.project,
+                "category": result.category,
                 "rag_deleted": result.rag_deleted,
                 "cache_cleared": result.cache_cleared,
+                "message": result.message,
+            }
+
+        elif name == "get_knowledge":
+            result = self._knowledge_tools.get_knowledge(
+                knowledge_id=args.get("knowledge_id", ""),
+                user=args.get("user"),
+            )
+            entry = result.knowledge
+            return {
+                "success": result.success,
+                "found": result.found,
+                "knowledge": None if entry is None else {
+                    "knowledge_id": entry.knowledge_id,
+                    "content": entry.content,
+                    "category": entry.category,
+                    "project": entry.project or "",
+                    "tags": entry.tags,
+                    "source": entry.source or "",
+                    "created_at": str(entry.created_at or ""),
+                    "type": result.doc_type,
+                },
                 "message": result.message,
             }
 
