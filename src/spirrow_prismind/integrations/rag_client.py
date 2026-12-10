@@ -46,6 +46,51 @@ def _new_knowledge_id() -> str:
     return f"knowledge:{stamp}-{uuid.uuid4().hex[:8]}"
 
 
+def _knowledge_where(
+    category: Optional[str], project: Optional[str]
+) -> Optional[dict[str, Any]]:
+    """Build the where clause for a knowledge search.
+
+    Each condition is its own clause, and two or more are joined with
+    ``$and``, so the dict never has more than one top-level key.
+
+    The category and the project condition used to share one dict:
+    ``{"category": ..., "$or": [project clauses]}``. ChromaDB allows exactly
+    one top-level operator, and the RAG server's translation
+    (``_build_chroma_where``) returns the ``$or`` branch alone as soon as it
+    sees ``$or``, dropping every sibling key. Since ``search_knowledge``
+    resolves the current project when none is given, nearly every search
+    sends a project, so the category filter was silently ignored: searching
+    category ``task`` in a project returned that project's ``decision`` and
+    ``catalog`` entries (measured 2026-12-10, chatroom spirrow-magickit
+    T-knowledge-category-voxel-mesh-inspection).
+
+    Args:
+        category: Category to match exactly, or None/empty for any.
+        project: Project to match; general knowledge (empty project) is
+            included too. None/empty for any.
+
+    Returns:
+        The where clause, or None when there is nothing to filter on.
+    """
+    clauses: list[dict[str, Any]] = []
+    if category:
+        clauses.append({"category": {"$eq": category}})
+    if project:
+        # Include both project-specific and general knowledge
+        clauses.append({
+            "$or": [
+                {"project": {"$eq": project}},
+                {"project": {"$eq": ""}},
+            ]
+        })
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
+
+
 @dataclass
 class RAGDocument:
     """A document stored in RAG."""
@@ -724,17 +769,7 @@ class RAGClient:
         # Note: We don't filter by type="knowledge" because older data
         # added directly to RAG server may not have the type field.
         # Instead, we exclude project_config in post-filtering.
-        where: dict[str, Any] = {}
-
-        if category:
-            where["category"] = {"$eq": category}
-
-        if project:
-            # Include both project-specific and general knowledge
-            where["$or"] = [
-                {"project": {"$eq": project}},
-                {"project": {"$eq": ""}},
-            ]
+        where = _knowledge_where(category, project)
 
         # Note: Tag filtering with AND condition is complex in ChromaDB
         # We'll filter in Python after the search
@@ -745,7 +780,7 @@ class RAGClient:
         result = self.search(
             query=query,
             n_results=n_results * multiplier,
-            where=where if where else None,
+            where=where,
         )
 
         if not result.success:
