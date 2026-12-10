@@ -452,10 +452,18 @@ class RAGClient:
 
         Returns:
             RAGLookupResult: success=False when the server could not be
-            read; success=True with document=None when the id does not exist.
+            read or its reply does not say; success=True with
+            document=None only when the reply is a well-formed empty result.
+
+        "Not found" is an answer, so it is given only when the server
+        answered it: a reply without an id list, an id other than the one
+        asked for, or a document without its text is a failure, never
+        "not found" (a caller deletes on found, and archives the text first).
         """
+        if not isinstance(doc_id, str) or not doc_id:
+            return RAGLookupResult(success=False, message="document id is empty")
+        collection_name = collection or self.collection_name
         try:
-            collection_name = collection or self.collection_name
             result = self._make_request(
                 "POST",
                 f"/api/v1/collections/{collection_name}/get",
@@ -464,18 +472,34 @@ class RAGClient:
         except httpx.HTTPError as e:
             logger.error(f"Failed to look up document '{doc_id}': {e}")
             return RAGLookupResult(success=False, message=str(e))
+        except ValueError as e:  # the body is not JSON
+            logger.error(f"Unreadable reply looking up document '{doc_id}': {e}")
+            return RAGLookupResult(success=False, message=f"reply is not JSON: {e}")
 
-        ids = result.get("ids", [])
+        ids = result.get("ids") if isinstance(result, dict) else None
+        if not isinstance(ids, list):
+            return RAGLookupResult(
+                success=False, message=f"reply has no id list: {str(result)[:200]}"
+            )
         if not ids:
             return RAGLookupResult(success=True, document=None)
-        documents = result.get("documents", [])
-        metadatas = result.get("metadatas", [])
+        if ids[0] != doc_id:
+            return RAGLookupResult(
+                success=False, message=f"asked for {doc_id!r}, reply is for {ids[0]!r}"
+            )
+        documents = result.get("documents")
+        if not isinstance(documents, list) or not documents or not isinstance(documents[0], str):
+            return RAGLookupResult(
+                success=False, message=f"reply has no text for {doc_id!r}"
+            )
+        metadatas = result.get("metadatas")
+        metadata = metadatas[0] if isinstance(metadatas, list) and metadatas else None
         return RAGLookupResult(
             success=True,
             document=RAGDocument(
-                doc_id=ids[0],
-                content=documents[0] if documents else "",
-                metadata=(metadatas[0] if metadatas else None) or {},
+                doc_id=doc_id,
+                content=documents[0],
+                metadata=metadata if isinstance(metadata, dict) else {},
             ),
         )
 
