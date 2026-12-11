@@ -148,7 +148,7 @@ Calls without `thread` keep the raw author and are not resolved.
 |------|-------------|
 | `search_catalog` | Search the document catalog |
 | `sync_catalog` | Sync catalog (Sheets → RAG) |
-| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active / invalid_link (filesystem backend). Not a full conventions v1.4 conformance check |
+| `check_document_links` | Read-only lint of document links: broken / dead / orphan / stale / unverified / superseded_active / invalid_link / invalid_decides / decide_citation_missing / duplicate_source_key (filesystem backend). On `type: wiki` `kind: thread` source items with `decides` only, it checks: `decides` is a list of mappings; `msg` exists and is a string; `context`, when present, is a list (element types not checked); the `sha` / `context` / `context_sha` key combination; `sha` / `context_sha` are exactly `sha256:` + 64 lowercase hex; each body `(src: sN#msg-n)` msg is in that item's `decides[].msg` or `decides[].context` (strings only). Other `decides` shapes, other `sources` checks (except that, in a `type: wiki` document, `duplicate_source_key` checks whether the string `key` of mapping items is repeated within the page; the form of `key` is not checked), §6.4 (a)/(b)/(d) and conventions v1.5 as a whole are not checked; zero findings do not guarantee §6.2.1 conformance |
 
 ### Knowledge Operations
 | Tool | Description |
@@ -156,7 +156,8 @@ Calls without `thread` keep the raw author and are not resolved.
 | `add_knowledge` | Add knowledge entries |
 | `search_knowledge` | Search knowledge base |
 | `update_knowledge` | Update an existing knowledge entry |
-| `delete_knowledge` | Delete a knowledge entry |
+| `get_knowledge` | Read one knowledge entry by ID (not found vs. unreadable are distinct) |
+| `delete_knowledge` | Delete a knowledge entry (optional project / category check) |
 
 ### Progress Management
 | Tool | Description |

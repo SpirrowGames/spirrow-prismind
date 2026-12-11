@@ -499,8 +499,15 @@ class TestInvalidLink:
             }
         ]
 
-    def test_last_in_all_checks(self):
-        assert ALL_CHECKS[-1] == "invalid_link"
+    def test_appended_after_the_p1_checks(self):
+        # D8 appended invalid_link; D9 appended its two checks after it;
+        # D10 appended duplicate_source_key last.
+        assert ALL_CHECKS[-4:] == (
+            "invalid_link",
+            "invalid_decides",
+            "decide_citation_missing",
+            "duplicate_source_key",
+        )
 
 
 class TestLintShape:
@@ -555,3 +562,419 @@ def test_dead_statuses_shared_with_catalog_tools():
 
     assert catalog_tools.DEAD_STATUSES is DEAD_STATUSES
     assert DEAD_STATUSES == {"archived", "superseded"}
+
+
+# ---------------------------------------------------------------------------
+# D9: conventions v1.5 decides[] (msg-233 as amended by msg-235)
+# ---------------------------------------------------------------------------
+
+FP_A = "sha256:" + "a" * 64
+FP_B = "sha256:" + "0123456789abcdef" * 4
+
+
+def wiki(doc_id="a:w", body="", sources=None, **fm):
+    fm.setdefault("type", "wiki")
+    if sources is not None:
+        fm["sources"] = sources
+    return doc(doc_id, body, **fm)
+
+
+def thread_src(decides, key="s1", **extra):
+    item = {"key": key, "kind": "thread", "decides": decides}
+    item.update(extra)
+    return item
+
+
+def good_el(msg="msg-10", context=None, sha=FP_A, context_sha=FP_B):
+    return {
+        "msg": msg,
+        "sha": sha,
+        "context": [] if context is None else context,
+        "context_sha": context_sha,
+    }
+
+
+def decides_findings(d):
+    return [
+        {k: v for k, v in f.items() if k not in ("check", "doc_id", "path")}
+        for f in found(lint([d], checks=["invalid_decides"]), "invalid_decides")
+    ]
+
+
+def citation_findings(d):
+    return [
+        {k: v for k, v in f.items() if k not in ("check", "doc_id", "path")}
+        for f in found(
+            lint([d], checks=["decide_citation_missing"]), "decide_citation_missing"
+        )
+    ]
+
+
+class TestDecidesScope:
+    """D9.2: only kind: thread items with decides, in a live wiki document."""
+
+    BAD = [{"sha": "x"}]
+
+    def test_targeted_item_is_checked(self):
+        assert decides_findings(wiki(sources=[thread_src(self.BAD)])) != []
+
+    @pytest.mark.parametrize(
+        "d",
+        [
+            wiki(sources=[thread_src(BAD)], type="design"),
+            wiki(sources=[thread_src(BAD)], status="archived"),
+            wiki(sources={"s1": thread_src(BAD)}),
+            wiki(sources=["s1"]),
+            wiki(sources=[thread_src(BAD, kind="knowledge")]),
+            wiki(sources=[{"key": "s1", "kind": "thread"}]),
+        ],
+    )
+    def test_out_of_scope_is_not_checked(self, d):
+        r = lint([d], checks=["invalid_decides", "decide_citation_missing"])
+        assert r["findings"] == []
+
+    def test_v14_wiki_document_has_zero_findings(self):
+        d = wiki(
+            body="Decided (src: s1#msg-5; k1).",
+            sources=[
+                {"key": "s1", "kind": "thread", "id": "x/T-a"},
+                {"key": "k1", "kind": "knowledge", "id": "k"},
+            ],
+            status="draft",
+        )
+        r = lint([d], checks=["invalid_decides", "decide_citation_missing"])
+        assert r["counts"] == {"invalid_decides": 0, "decide_citation_missing": 0}
+
+
+class TestInvalidDecides:
+    """D9.3: r1-r4, one finding per (reason, field)."""
+
+    def test_good_elements_are_negative(self):
+        d = wiki(
+            sources=[
+                thread_src(
+                    [
+                        good_el(),  # context: [] with its fingerprint
+                        good_el("msg-11", context=["msg-3", "msg-4"]),
+                        {"msg": "msg-12"},  # no sha, no context
+                    ]
+                )
+            ]
+        )
+        assert decides_findings(d) == []
+
+    @pytest.mark.parametrize("drop", [["context"], ["context_sha"], ["context", "context_sha"]])
+    def test_r1_sha_without_context(self, drop):
+        el = good_el()
+        for k in drop:
+            del el[k]
+        d = wiki(sources=[thread_src([el])])
+        assert decides_findings(d) == [
+            {"location": "sources[0].decides[0]", "key": "s1", "reason": "sha_without_context"}
+        ]
+
+    @pytest.mark.parametrize(
+        "el", [{"msg": "m", "context": []}, {"msg": "m", "context_sha": FP_A}]
+    )
+    def test_r2_context_without_sha(self, el):
+        d = wiki(sources=[thread_src([el])])
+        assert decides_findings(d) == [
+            {"location": "sources[0].decides[0]", "key": "s1", "reason": "context_without_sha"}
+        ]
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "sha256:" + "A" * 64,  # upper-case hex
+            "sha256:" + "a" * 63,
+            "sha256:" + "a" * 65,
+            "a" * 64,  # no prefix
+            "sha1:" + "a" * 64,
+            FP_A + "\n",  # trailing newline
+            None,
+        ],
+    )
+    def test_fingerprint_boundaries(self, bad):
+        for fld in ("sha", "context_sha"):
+            el = good_el()
+            el[fld] = bad
+            d = wiki(sources=[thread_src([el])])
+            assert decides_findings(d) == [
+                {
+                    "location": "sources[0].decides[0]",
+                    "key": "s1",
+                    "reason": "bad_fingerprint",
+                    "field": fld,
+                }
+            ]
+
+    def test_unquoted_yaml_fingerprints_are_bad(self):
+        fm = yaml.safe_load(
+            "sources:\n"
+            "  - key: s1\n"
+            "    kind: thread\n"
+            "    decides:\n"
+            "      - msg: msg-1\n"
+            "        sha: 123\n"
+            "        context: []\n"
+            "        context_sha: true\n"
+        )
+        el = fm["sources"][0]["decides"][0]
+        assert el["sha"] == 123 and el["context_sha"] is True
+        d = wiki(sources=fm["sources"])
+        assert [f.get("field") for f in decides_findings(d)] == ["sha", "context_sha"]
+
+    def test_yaml_literal_block_fingerprint_is_bad(self):
+        fm = yaml.safe_load(
+            "sha: |\n  " + FP_A + "\n"
+        )
+        assert fm["sha"] == FP_A + "\n"
+        el = good_el(sha=fm["sha"])
+        d = wiki(sources=[thread_src([el])])
+        assert [f["reason"] for f in decides_findings(d)] == ["bad_fingerprint"]
+
+    @pytest.mark.parametrize("decides", ["msg-1", {"msg": "msg-1"}, None, 3])
+    def test_r4_decides_not_a_list(self, decides):
+        d = wiki(sources=[thread_src(decides)])
+        assert decides_findings(d) == [
+            {"location": "sources[0].decides", "key": "s1", "reason": "malformed"}
+        ]
+
+    @pytest.mark.parametrize("el", ["msg-1", ["msg-1"], 7, None])
+    def test_r4_element_not_a_mapping(self, el):
+        d = wiki(sources=[thread_src([el])])
+        assert decides_findings(d) == [
+            {"location": "sources[0].decides[0]", "key": "s1", "reason": "malformed"}
+        ]
+
+    @pytest.mark.parametrize("el", [{}, {"msg": 10}, {"msg": None}])
+    def test_r4_msg_missing_or_not_string(self, el):
+        d = wiki(sources=[thread_src([el])])
+        assert decides_findings(d) == [
+            {
+                "location": "sources[0].decides[0]",
+                "key": "s1",
+                "reason": "malformed",
+                "field": "msg",
+            }
+        ]
+
+    @pytest.mark.parametrize("ctx", ["msg-1", {"a": 1}, None])
+    def test_r4_context_not_a_list(self, ctx):
+        el = good_el(context=None)
+        el["context"] = ctx
+        d = wiki(sources=[thread_src([el])])
+        assert decides_findings(d) == [
+            {
+                "location": "sources[0].decides[0]",
+                "key": "s1",
+                "reason": "malformed",
+                "field": "context",
+            }
+        ]
+
+    def test_context_element_types_are_not_checked(self):
+        d = wiki(sources=[thread_src([good_el(context=[123])])])
+        assert decides_findings(d) == []
+
+    def test_several_reasons_one_finding_each(self):
+        el = {"sha": "bad", "context_sha": FP_A}  # no msg, no context
+        d = wiki(sources=[thread_src([good_el(), el], key="s2")], body="")
+        assert decides_findings(d) == [
+            {"location": "sources[0].decides[1]", "key": "s2", "reason": "malformed", "field": "msg"},
+            {"location": "sources[0].decides[1]", "key": "s2", "reason": "sha_without_context"},
+            {"location": "sources[0].decides[1]", "key": "s2", "reason": "bad_fingerprint", "field": "sha"},
+        ]
+
+    def test_location_indexes_the_source_list(self):
+        d = wiki(
+            sources=[
+                {"key": "k1", "kind": "knowledge"},
+                thread_src([good_el(), {"msg": "m", "context": []}], key="s2"),
+            ]
+        )
+        assert [f["location"] for f in decides_findings(d)] == ["sources[1].decides[1]"]
+
+
+class TestDecideCitationMissing:
+    """D9.4: §6.4 (c) -- the cited msg is in decides[].msg or .context."""
+
+    def src(self, **kw):
+        return [thread_src([good_el("msg-10", context=["msg-3", 123])], **kw)]
+
+    def test_positive(self):
+        d = wiki(body="Done (src: s1#msg-99).", sources=self.src())
+        assert citation_findings(d) == [
+            {"location": "body", "raw": "s1#msg-99", "key": "s1", "msg": "msg-99"}
+        ]
+
+    @pytest.mark.parametrize("ref", ["s1#msg-10", "s1#msg-3"])
+    def test_negative_msg_or_context(self, ref):
+        d = wiki(body=f"Done (src: {ref}).", sources=self.src())
+        assert citation_findings(d) == []
+
+    def test_non_string_context_element_is_not_a_member(self):
+        d = wiki(body="Done (src: s1#msg-123; s1#123).", sources=self.src())
+        assert citation_findings(d) == [
+            {"location": "body", "raw": "s1#msg-123", "key": "s1", "msg": "msg-123"}
+        ]
+
+    def test_split_on_semicolon_and_dedup(self):
+        d = wiki(
+            body="A (src: s1#msg-10; s1#msg-7; k1). B (src:s1#msg-7).",
+            sources=self.src(),
+        )
+        assert [f["raw"] for f in citation_findings(d)] == ["s1#msg-7"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "`(src: s1#msg-99)`",
+            "```\n(src: s1#msg-99)\n```\n",
+            "(src: s1#msg-99",  # unclosed
+            "(src: s9#msg-99)",  # key with no item
+            "(src: k1)",  # knowledge reference
+            "(src: s1)",  # bare key
+        ],
+    )
+    def test_not_judged(self, body):
+        d = wiki(body=body, sources=self.src())
+        assert citation_findings(d) == []
+
+    def test_item_without_decides_is_not_judged(self):
+        d = wiki(
+            body="(src: s1#msg-99)",
+            sources=[{"key": "s1", "kind": "thread"}],
+        )
+        assert citation_findings(d) == []
+
+    def test_decides_not_a_list_judges_against_empty_set(self):
+        d = wiki(body="(src: s1#msg-99)", sources=[thread_src("msg-99")])
+        assert [f["raw"] for f in citation_findings(d)] == ["s1#msg-99"]
+
+
+# ---------------------------------------------------------------------------
+# D10: duplicate_source_key (msg-247 as amended by msg-249)
+# ---------------------------------------------------------------------------
+
+
+def dup_findings(d):
+    return [
+        {k: v for k, v in f.items() if k not in ("check", "doc_id", "path")}
+        for f in found(
+            lint([d], checks=["duplicate_source_key"]), "duplicate_source_key"
+        )
+    ]
+
+
+def ksrc(key, kind="knowledge"):
+    return {"key": key, "kind": kind, "id": f"x/{key}"}
+
+
+class TestDuplicateSourceKey:
+    def test_two_items_same_key_is_positive(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s2"), ksrc("s1")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 2]}
+        ]
+
+    def test_three_items_same_key_is_one_finding(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s1"), ksrc("s2"), ksrc("s1")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1, 3]}
+        ]
+
+    def test_each_repeated_key_in_first_occurrence_order(self):
+        d = wiki(sources=[ksrc("s2"), ksrc("s1"), ksrc("s1"), ksrc("s2")])
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s2", "indices": [0, 3]},
+            {"location": "sources", "key": "s1", "indices": [1, 2]},
+        ]
+
+    def test_thread_and_knowledge_sharing_a_key_is_positive(self):
+        d = wiki(
+            sources=[thread_src([good_el()], key="s1"), ksrc("s1", kind="knowledge")]
+        )
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1]}
+        ]
+
+    def test_v14_document_without_decides_is_positive(self):
+        d = wiki(
+            sources=[
+                {"key": "s1", "kind": "thread", "id": "x/T-a"},
+                {"key": "s1", "kind": "thread", "id": "x/T-b"},
+            ],
+            status="draft",
+        )
+        assert dup_findings(d) == [
+            {"location": "sources", "key": "s1", "indices": [0, 1]}
+        ]
+
+    def test_distinct_keys_is_negative(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s2"), thread_src([good_el()], key="s3")])
+        r = lint([d], checks=["duplicate_source_key"])
+        assert r["findings"] == []
+        assert r["counts"] == {"duplicate_source_key": 0}
+
+    def test_key_form_is_not_checked(self):
+        d = wiki(sources=[ksrc("not-s-form"), ksrc("S1")])
+        assert dup_findings(d) == []
+
+    def test_comparison_is_exact_string_equality(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("S1"), ksrc("s1 ")])
+        assert dup_findings(d) == []
+
+    @pytest.mark.parametrize(
+        "sources",
+        [
+            ["s1", "s1"],  # items that are not mappings
+            [{"kind": "knowledge"}, {"kind": "knowledge"}],  # no key
+            [{"key": 1, "kind": "thread"}, {"key": 1, "kind": "thread"}],  # int
+            [{"key": None}, {"key": None}],
+        ],
+    )
+    def test_not_judged_items(self, sources):
+        assert dup_findings(wiki(sources=sources)) == []
+
+    def test_yaml_numeric_key_is_not_a_string(self):
+        fm = yaml.safe_load("sources: [{key: 1}, {key: 1}]")
+        assert dup_findings(wiki(sources=fm["sources"])) == []
+
+    def test_non_string_key_mixed_with_string_key(self):
+        d = wiki(sources=[{"key": 1}, {"key": "1"}])
+        assert dup_findings(d) == []
+
+    @pytest.mark.parametrize(
+        "d",
+        [
+            wiki(sources=[ksrc("s1"), ksrc("s1")], type="design"),
+            doc("a:w", sources=[ksrc("s1"), ksrc("s1")]),
+            wiki(sources=[ksrc("s1"), ksrc("s1")], status="archived"),
+            wiki(sources=[ksrc("s1"), ksrc("s1")], status="superseded"),
+            wiki(sources={"s1": ksrc("s1"), "s2": ksrc("s1")}),
+            wiki(sources="s1"),
+        ],
+    )
+    def test_out_of_scope_documents(self, d):
+        r = lint([d], checks=["duplicate_source_key"])
+        assert r["findings"] == []
+
+    def test_citation_check_still_merges_duplicate_key_membership(self):
+        # D10.4: decide_citation_missing is unchanged; the ambiguity is
+        # reported by duplicate_source_key instead.
+        d = wiki(
+            body="(src: s1#msg-20)",
+            sources=[
+                thread_src([good_el(msg="msg-10")], key="s1"),
+                thread_src([good_el(msg="msg-20")], key="s1"),
+            ],
+        )
+        r = lint([d], checks=["decide_citation_missing", "duplicate_source_key"])
+        assert found(r, "decide_citation_missing") == []
+        assert r["counts"] == {"decide_citation_missing": 0, "duplicate_source_key": 1}
+
+    def test_reported_last_in_findings(self):
+        d = wiki(sources=[ksrc("s1"), ksrc("s1")])
+        r = lint([d])
+        assert r["findings"][-1]["check"] == "duplicate_source_key"

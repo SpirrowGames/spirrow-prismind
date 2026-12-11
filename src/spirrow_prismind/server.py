@@ -450,9 +450,9 @@ TOOLS = [
             "independence_class is required on every upsert (re-declared, not preserved) -- "
             "this is the '書き忘れ不能' guarantee. allowed_roles is required unless "
             "keep_allowed_roles=True. persona_description defaults to preserve-on-omit. "
-            "embodiment is DEPRECATED (ADR-2026-05-29-12); runtime self-declared via the "
-            "five APIs on Magickit (checkpoint/resume/chatroom_*). Pass omit or null; "
-            "the field is preserved in the schema only for the staged migration window."
+            "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
+            "step (iii) G1); the runtime form is self-declared on session state. A "
+            "non-null embodiment argument is refused and nothing is written."
         ),
         inputSchema={
             "type": "object",
@@ -479,11 +479,6 @@ TOOLS = [
                 "persona_description": {
                     "type": "string",
                     "description": "Optional human-readable persona note. Omit to preserve the existing value.",
-                },
-                "embodiment": {
-                    "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
-                    "description": "DEPRECATED (ADR-2026-05-29-12). Pass null or omit. Runtime form is now self-declared on the five APIs at Magickit level.",
                 },
                 "user": {
                     "type": "string",
@@ -1002,9 +997,23 @@ TOOLS = [
             "the catalog are a cache: another project's backlinks stay as of "
             "that project's last sync, while this tool is always current. "
             "It checks link syntax (conventions v1.4 §3.3), link relations "
-            "and freshness only: zero findings do not mean the documents "
-            "conform to conventions v1.4 as a whole (type values, sources, "
-            "citation format and other frontmatter rules are not checked)."
+            "and freshness. On the kind: thread source items of a type: wiki "
+            "document that carry decides, and only there, it checks exactly "
+            "(invalid_decides / decide_citation_missing): decides is a list "
+            "and each element a mapping; each element's msg exists and is a "
+            "string; context, when present, is a list (element types are not "
+            "checked); the key combination (an element with sha has context "
+            "and context_sha, one without sha has neither); sha and "
+            "context_sha are exactly sha256: plus 64 lowercase hex digits; "
+            "each sN#msg-n in a body (src: ...) is in that item's "
+            "decides[].msg or decides[].context (string elements only). Not "
+            "checked: any other shape of decides (context element types or "
+            "form, the form of a msg value, ...), any other part of sources "
+            "(except that, in a type: wiki document, duplicate_source_key "
+            "checks whether the string key of mapping items is repeated "
+            "within the page; the form of key is not checked), §6.4 (a)/(b)/(d), type values and other frontmatter rules, and "
+            "conventions v1.5 as a whole. Zero findings do not guarantee "
+            "conformance to §6.2.1 nor to the conventions as a whole."
         ),
         inputSchema={
             "type": "object",
@@ -1030,7 +1039,14 @@ TOOLS = [
                         "superseded_active = listed in some supersedes but "
                         "still live; invalid_link = [[...]] in the body, or a "
                         "related/supersedes value, that is not a bare "
-                        "conventions v1.4 id."
+                        "conventions v1.4 id; invalid_decides = a decides[] "
+                        "structure, key-combination or fingerprint error "
+                        "(type: wiki, kind: thread items with decides only); "
+                        "decide_citation_missing = a body (src: sN#msg-n) "
+                        "whose msg is not in that item's decides[].msg or "
+                        "decides[].context; duplicate_source_key = a string "
+                        "key used by more than one mapping item of sources "
+                        "in a type: wiki page."
                     ),
                 },
                 "stale_after_days": {
@@ -1155,6 +1171,32 @@ TOOLS = [
                 "project": {
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
+                },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Category for verification (optional safety check). "
+                        "When given, an entry whose category differs is not "
+                        "deleted. Omitted or empty: no category check."
+                    ),
+                },
+            },
+            "required": ["knowledge_id"],
+        },
+    ),
+    Tool(
+        name="get_knowledge",
+        description=(
+            "Read one knowledge entry by ID. Tells 'not found' "
+            "(success=true, found=false) apart from 'could not read' "
+            "(success=false)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "knowledge_id": {
+                    "type": "string",
+                    "description": "ID of the knowledge entry to read",
                 },
             },
             "required": ["knowledge_id"],
@@ -2228,13 +2270,32 @@ class PrismindServer:
             }
 
         elif name == "upsert_identity":
+            # ``embodiment`` was removed from the identity in G1
+            # (spirrow-prismind T-adr12-g1-identity-embodiment-removal). The
+            # low-level Server does not reject undeclared arguments, so a
+            # non-null value would otherwise be dropped silently. Refuse it
+            # before any write; absent and explicit null stay accepted (the
+            # old description told callers to "pass null or omit"). Identity
+            # test, not truthiness: False / 0 / "" are refused too. Pinned by
+            # tests/test_server_dispatch.py::TestUpsertIdentityDispatch::test_upsert_identity_refuses_non_null_embodiment
+            # and ::test_upsert_identity_accepts_absent_or_null_embodiment.
+            if args.get("embodiment") is not None:
+                return {
+                    "success": False,
+                    "identity": None,
+                    "created": False,
+                    "message": (
+                        "embodiment は identity から撤去済みです "
+                        "(ADR-2026-05-29-12 step (iii) G1)。null を渡すか省略してください。"
+                        "実行時の形態は session 側で自己申告します。"
+                    ),
+                }
             result = self._session_tools.upsert_identity(
                 identity_name=args["identity_name"],
                 independence_class=args.get("independence_class", ""),
                 allowed_roles=args.get("allowed_roles"),
                 keep_allowed_roles=args.get("keep_allowed_roles", False),
                 persona_description=args.get("persona_description"),
-                embodiment=args.get("embodiment"),
                 user=args.get("user"),
             )
             return {
@@ -2655,14 +2716,38 @@ class PrismindServer:
             result = self._knowledge_tools.delete_knowledge(
                 knowledge_id=args.get("knowledge_id", ""),
                 project=args.get("project"),
-                user=user,
+                user=args.get("user"),
+                category=args.get("category") or None,
             )
             return {
                 "success": result.success,
                 "knowledge_id": result.knowledge_id,
                 "project": result.project,
+                "category": result.category,
                 "rag_deleted": result.rag_deleted,
                 "cache_cleared": result.cache_cleared,
+                "message": result.message,
+            }
+
+        elif name == "get_knowledge":
+            result = self._knowledge_tools.get_knowledge(
+                knowledge_id=args.get("knowledge_id", ""),
+                user=args.get("user"),
+            )
+            entry = result.knowledge
+            return {
+                "success": result.success,
+                "found": result.found,
+                "knowledge": None if entry is None else {
+                    "knowledge_id": entry.knowledge_id,
+                    "content": entry.content,
+                    "category": entry.category,
+                    "project": entry.project or "",
+                    "tags": entry.tags,
+                    "source": entry.source or "",
+                    "created_at": str(entry.created_at or ""),
+                    "type": result.doc_type,
+                },
                 "message": result.message,
             }
 

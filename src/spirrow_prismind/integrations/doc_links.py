@@ -16,7 +16,9 @@ replaced the listed ones, and it is kept apart from ``links``.
 
 Design: thread T-llm-wiki-links-and-lint, msg-167 (D1-D7) as amended by
 msg-169 and msg-171; the ``invalid_link`` check and the draft-wiki rule for
-``unverified`` are D8 (msg-186, msg-188).
+``unverified`` are D8 (msg-186, msg-188); ``invalid_decides`` and
+``decide_citation_missing`` are D9 (msg-233 as amended by msg-235);
+``duplicate_source_key`` is D10 (msg-247 as amended by msg-249).
 
 The graph is built from the lenient extraction above. Conventions v1.4
 §3.3 is stricter (``[[<id>]]`` only, id ``[a-z0-9-]+:[a-z0-9-]+``, bare ids
@@ -24,10 +26,30 @@ in frontmatter); writing that does not meet it is reported by
 ``invalid_link`` while its edge stays in the graph, so backlinks and
 broken_link do not lose ids the store itself issues.
 
-This lint covers link syntax, link relations and freshness only. Zero
-findings do not mean a document conforms to conventions v1.4 as a whole:
-``type`` values, ``sources``, the ``(src: ...)`` citation format and other
-frontmatter requirements are not checked.
+This lint covers link syntax, link relations and freshness, plus a fixed
+list of ``decides[]`` checks (D9.6, msg-235). Only on the ``kind: thread``
+source items of a ``type: wiki`` document that carry ``decides``, it checks
+exactly:
+
+- ``decides`` is a list, and each element is a mapping;
+- each element's ``msg`` exists and is a string;
+- ``context``, when present, is a list (its elements' types are not
+  checked);
+- the key combination: an element with ``sha`` has ``context`` and
+  ``context_sha``, and one without ``sha`` has neither;
+- ``sha`` and ``context_sha`` are exactly ``sha256:`` followed by 64
+  lowercase hex digits;
+- each ``sN#msg-n`` in a body ``(src: ...)`` is in that item's
+  ``decides[].msg`` or ``decides[].context`` (string elements only).
+
+It does not check any other shape of ``decides`` (the type or form of
+``context`` elements, the form of a ``msg`` value, ...), any other part of
+``sources`` (except that, in a ``type: wiki`` document, it checks with
+``duplicate_source_key`` whether the string ``key`` of mapping items is
+repeated within the page; the form of ``key`` is not checked), §6.4
+(a)/(b)/(d), or conformance to conventions v1.5 as a whole. Zero findings do not guarantee conformance to §6.2.1, nor to the
+conventions as a whole (``type`` values and other frontmatter requirements
+are not checked either).
 """
 
 from __future__ import annotations
@@ -55,6 +77,9 @@ ALL_CHECKS: tuple[str, ...] = (
     "unverified",
     "superseded_active",
     "invalid_link",
+    "invalid_decides",
+    "decide_citation_missing",
+    "duplicate_source_key",
 )
 
 DEFAULT_STALE_AFTER_DAYS = 180
@@ -90,6 +115,17 @@ STRICT_DOC_ID_RE = re.compile(r"^[a-z0-9-]+:[a-z0-9-]+$")
 
 # Frontmatter fields whose shape invalid_link checks (D8.1).
 STRICT_REF_FIELDS: tuple[str, ...] = ("related", "supersedes")
+
+# Conventions v1.5 §6.5 fingerprint (``sha`` / ``context_sha`` in
+# ``decides[]``). Always apply with fullmatch, for the same reason as
+# STRICT_DOC_ID_RE (tests/test_doc_links.py::TestInvalidDecides::
+# test_fingerprint_boundaries).
+FINGERPRINT_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+# A body citation ``(src: s1#msg-1108; s2)`` (conventions v1.4 §6.4) and the
+# one reference form decide_citation_missing judges, ``s<N>#msg-<n>``.
+_SRC_CITATION_RE = re.compile(r"\(src:([^()\n]*)\)")
+_THREAD_MSG_REF_RE = re.compile(r"(s[0-9]+)#(msg-[0-9]+)")
 
 
 # ----------------------------------------------------------------------
@@ -379,6 +415,188 @@ def invalid_frontmatter_refs(frontmatter: dict[str, Any]) -> list[tuple[str, str
 
 
 # ----------------------------------------------------------------------
+# Conventions v1.5 decides[] (invalid_decides / decide_citation_missing)
+# ----------------------------------------------------------------------
+
+
+def _is_wiki(frontmatter: dict[str, Any]) -> bool:
+    return _doc_type(frontmatter).strip().lower() == "wiki"
+
+
+def decides_items(frontmatter: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """``(index, item)`` for the source items D9 looks at (D9.2).
+
+    Only in a ``type: wiki`` document whose ``sources`` is a list: each
+    item that is a mapping with ``kind: thread`` and a ``decides`` key.
+    Anything else -- including every v1.4 document, which has no
+    ``decides`` -- yields nothing.
+    Pinned by tests/test_doc_links.py::TestDecidesScope.
+    """
+    if not _is_wiki(frontmatter):
+        return []
+    sources = frontmatter.get("sources")
+    if not isinstance(sources, list):
+        return []
+    return [
+        (i, item)
+        for i, item in enumerate(sources)
+        if isinstance(item, dict)
+        and item.get("kind") == "thread"
+        and "decides" in item
+    ]
+
+
+def _item_key(item: dict[str, Any]) -> Optional[str]:
+    key = item.get("key")
+    return None if key is None else _render(key)
+
+
+def invalid_decides(frontmatter: dict[str, Any]) -> list[dict[str, Any]]:
+    """Structural findings in ``decides[]`` (D9.3, r1-r4).
+
+    Each finding is ``{location, key, reason}``, plus ``field`` where the
+    reason concerns one key. ``decides`` that is not a list is one
+    ``malformed`` finding at ``sources[i].decides``; an element that is not
+    a mapping is one ``malformed`` finding and nothing else is checked on
+    it. Otherwise each applicable (reason, field) is one finding:
+    ``malformed`` for ``msg`` (missing or not a string) and ``context``
+    (present but not a list); ``sha_without_context`` /
+    ``context_without_sha`` for the key combination; ``bad_fingerprint``
+    for ``sha`` / ``context_sha`` not matching :data:`FINGERPRINT_RE`.
+    Pinned by tests/test_doc_links.py::TestInvalidDecides.
+    """
+    out: list[dict[str, Any]] = []
+    for i, item in decides_items(frontmatter):
+        key = _item_key(item)
+        decides = item.get("decides")
+        if not isinstance(decides, list):
+            out.append(
+                {"location": f"sources[{i}].decides", "key": key, "reason": "malformed"}
+            )
+            continue
+        for j, el in enumerate(decides):
+            loc = f"sources[{i}].decides[{j}]"
+
+            def add(reason: str, fld: Optional[str] = None) -> None:
+                f: dict[str, Any] = {"location": loc, "key": key, "reason": reason}
+                if fld is not None:
+                    f["field"] = fld
+                out.append(f)
+
+            if not isinstance(el, dict):
+                add("malformed")
+                continue
+            if not isinstance(el.get("msg"), str):
+                add("malformed", "msg")
+            if "context" in el and not isinstance(el["context"], list):
+                add("malformed", "context")
+            has_sha = "sha" in el
+            has_ctx = "context" in el or "context_sha" in el
+            if has_sha and not ("context" in el and "context_sha" in el):
+                add("sha_without_context")
+            if not has_sha and has_ctx:
+                add("context_without_sha")
+            for fld in ("sha", "context_sha"):
+                if fld in el:
+                    v = el[fld]
+                    if not (isinstance(v, str) and FINGERPRINT_RE.fullmatch(v)):
+                        add("bad_fingerprint", fld)
+    return out
+
+
+def body_thread_citations(body: str) -> list[tuple[str, str, str]]:
+    """``(raw, key, msg)`` for each ``sN#msg-n`` in a body ``(src: ...)``.
+
+    Outside code fences and inline code only. References are split on
+    ``;`` and stripped; a reference that is not exactly ``s<N>#msg-<n>``
+    (a bare key, a knowledge reference) is not returned, nor is a
+    ``(src:`` without its closing parenthesis on the same line. First-seen
+    order, each raw text once.
+    Pinned by tests/test_doc_links.py::TestDecideCitationMissing.
+    """
+    text = _strip_inline_code(_strip_fences(body or ""))
+    seen: dict[str, tuple[str, str, str]] = {}
+    for m in _SRC_CITATION_RE.finditer(text):
+        for part in m.group(1).split(";"):
+            raw = part.strip()
+            ref = _THREAD_MSG_REF_RE.fullmatch(raw)
+            if ref:
+                seen.setdefault(raw, (raw, ref.group(1), ref.group(2)))
+    return list(seen.values())
+
+
+def missing_decide_citations(
+    frontmatter: dict[str, Any], body: str
+) -> list[dict[str, Any]]:
+    """§6.4 (c) findings: a cited msg not in its item's ``decides`` (D9.4).
+
+    A citation is judged only when its key exactly equals the ``key`` of an
+    item :func:`decides_items` returns. The msg must be a string equal to
+    some ``decides[].msg`` or some string element of ``decides[].context``;
+    non-string values (``context: [123]``) never join that set. Each finding
+    is ``{location: "body", raw, key, msg}``.
+    Pinned by tests/test_doc_links.py::TestDecideCitationMissing.
+    """
+    members: dict[str, set[str]] = {}
+    for _, item in decides_items(frontmatter):
+        key = item.get("key")
+        if not isinstance(key, str):
+            continue
+        bucket = members.setdefault(key, set())
+        decides = item.get("decides")
+        if not isinstance(decides, list):
+            continue
+        for el in decides:
+            if not isinstance(el, dict):
+                continue
+            if isinstance(el.get("msg"), str):
+                bucket.add(el["msg"])
+            ctx = el.get("context")
+            if isinstance(ctx, list):
+                bucket.update(c for c in ctx if isinstance(c, str))
+    out: list[dict[str, Any]] = []
+    for raw, key, msg in body_thread_citations(body):
+        if key in members and msg not in members[key]:
+            out.append({"location": "body", "raw": raw, "key": key, "msg": msg})
+    return out
+
+
+def duplicate_source_keys(frontmatter: dict[str, Any]) -> list[dict[str, Any]]:
+    """Source ``key`` values repeated within one wiki page (D10, msg-247).
+
+    Only in a ``type: wiki`` document whose ``sources`` is a list. Compared
+    are the items that are mappings with a string ``key``, by exact string
+    equality, whatever their ``kind`` and whether or not they carry
+    ``decides`` (so v1.4 pages are covered too). Items that are not
+    mappings, have no ``key``, or have a non-string ``key`` are skipped;
+    the form of ``key`` (``s[0-9]+``) is not checked.
+
+    One finding per repeated key, ``{location: "sources", key, indices}``,
+    with every index where the key occurs in ascending order, listed in
+    order of each key's first occurrence.
+    Pinned by tests/test_doc_links.py::TestDuplicateSourceKey.
+    """
+    if not _is_wiki(frontmatter):
+        return []
+    sources = frontmatter.get("sources")
+    if not isinstance(sources, list):
+        return []
+    seen: dict[str, list[int]] = {}
+    for i, item in enumerate(sources):
+        if not isinstance(item, dict):
+            continue
+        key = item.get("key")
+        if not isinstance(key, str):
+            continue
+        seen.setdefault(key, []).append(i)
+    return [
+        {"location": "sources", "key": key, "indices": indices}
+        for key, indices in seen.items()
+        if len(indices) > 1
+    ]
+
+
+# ----------------------------------------------------------------------
 # Graph
 # ----------------------------------------------------------------------
 
@@ -574,6 +792,18 @@ def lint_documents(
                 add("invalid_link", doc, location="body", raw=raw)
             for key, raw in invalid_frontmatter_refs(fm):
                 add("invalid_link", doc, location=key, raw=raw)
+
+        if "invalid_decides" in checks:
+            for extra in invalid_decides(fm):
+                add("invalid_decides", doc, **extra)
+
+        if "decide_citation_missing" in checks:
+            for extra in missing_decide_citations(fm, doc.body or ""):
+                add("decide_citation_missing", doc, **extra)
+
+        if "duplicate_source_key" in checks:
+            for extra in duplicate_source_keys(fm):
+                add("duplicate_source_key", doc, **extra)
 
     order = {c: i for i, c in enumerate(ALL_CHECKS)}
     findings.sort(
