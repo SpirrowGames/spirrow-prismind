@@ -732,6 +732,16 @@ class FilesystemDocumentStore(DocumentStore):
             if target.exists():
                 current = target
             elif source_is_canonical and source.exists():
+                # The id resolved to canonical, but the walk that resolved it
+                # may have run while a move of the working copy was between
+                # paths and missed it. Under this lock any move from this
+                # path is finished, so walk again: if a working copy exists
+                # elsewhere, writing here would duplicate it (pinned by
+                # tests/test_filesystem_document_store.py::
+                # TestConditionalWrite::
+                # test_write_resolved_to_canonical_during_move_is_not_found).
+                if self._index(refresh=True).get(doc_id) != source:
+                    raise DocumentNotFound(doc_id)
                 current = source
             else:
                 raise DocumentNotFound(doc_id)

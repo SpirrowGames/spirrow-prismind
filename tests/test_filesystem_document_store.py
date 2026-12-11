@@ -1092,7 +1092,9 @@ class TestConditionalWrite:
         results = _run_threads(2, act)
         # The move always succeeds. The write either ran before the move, or
         # resolved the moved path after it (both "ok"), or resolved the old
-        # path and found it gone (DocumentNotFound) -- never anything else.
+        # path -- or, mid-move, the canonical document -- and found the
+        # working copy gone from there (DocumentNotFound). Never anything
+        # else.
         assert results[0] == ("ok", DESIGN_ID), results
         assert results[1][0] in {"ok", "DocumentNotFound"}, results
         copies = [
@@ -1105,6 +1107,32 @@ class TestConditionalWrite:
             assert body == "edit\n"
         else:
             assert body != "edit\n"
+
+    @pytest.mark.parametrize("conditional", [True, False])
+    def test_write_resolved_to_canonical_during_move_is_not_found(
+        self, store, root, monkeypatch, conditional
+    ):
+        """PR #39 CI (3.12): the id resolved to canonical mid-move.
+
+        Simulate the walk that missed the working copy: resolution returns
+        the canonical path, but by the time the lock is held the move has
+        finished. The write must neither duplicate the moved copy nor
+        report a revision mismatch against the canonical bytes.
+        """
+        rev = _working_copy(store, root)
+        store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        canonical = _canonical_design(root)
+        monkeypatch.setattr(store, "_resolve_path", lambda doc_id: canonical)
+        with pytest.raises(DocumentNotFound):
+            if conditional:
+                store.write(DESIGN_ID, "edit\n", expected_revision=rev)
+            else:
+                store.write(DESIGN_ID, "edit\n")
+        monkeypatch.undo()
+        copies = list((root / "_work").rglob("docs-infrastructure-design.md"))
+        assert len(copies) == 1, copies
+        assert copies[0].parent.name == "moved"
+        assert store.read(DESIGN_ID).body == "v0\n"
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
     def test_write_keeps_restricted_mode(self, store, root):
