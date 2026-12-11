@@ -1288,3 +1288,107 @@ class TestMoveAcrossMounts:
         assert dest.read_text(encoding="utf-8") == "someone else's\n"
         assert source.exists()
         assert _tmp_files(dest.parent) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+class TestTempFilePermissions:
+    """A mode-preserving temp file is never more open than the final mode.
+
+    Gate round 2 (PR #39): the temp file used to be created 0o666 less the
+    umask and chmod-ed only after the content was written, so a 0o600
+    document's bytes sat briefly in a 0o644 file. These tests record the
+    temp file's mode at the moment ``os.open`` returns and at the first
+    ``os.write``, under an explicit umask.
+    """
+
+    @pytest.fixture
+    def umask(self):
+        saved = os.umask(0o022)
+        try:
+            yield lambda value: os.umask(value)
+        finally:
+            os.umask(saved)
+
+    @staticmethod
+    def _record(monkeypatch):
+        """Record (mode at creation, mode at first write) for each temp fd."""
+        from spirrow_prismind.integrations import doc_lock
+
+        seen = {}
+        real_open, real_write = os.open, os.write
+
+        def fake_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            if os.fspath(path).endswith(".tmp"):
+                seen[fd] = [stat.S_IMODE(os.fstat(fd).st_mode), None]
+            return fd
+
+        def fake_write(fd, data):
+            if fd in seen and seen[fd][1] is None:
+                seen[fd][1] = stat.S_IMODE(os.fstat(fd).st_mode)
+            return real_write(fd, data)
+
+        monkeypatch.setattr(doc_lock.os, "open", fake_open)
+        monkeypatch.setattr(doc_lock.os, "write", fake_write)
+        return seen
+
+    @pytest.mark.parametrize(
+        "umask_value, mode",
+        [(0o022, 0o600), (0o022, 0o640), (0o077, 0o644), (0o027, 0o664)],
+    )
+    def test_write_temp_is_final_before_first_write(
+        self, tmp_path, monkeypatch, umask, umask_value, mode
+    ):
+        from spirrow_prismind.integrations.doc_lock import write_temp
+
+        umask(umask_value)
+        seen = self._record(monkeypatch)
+        tmp = write_temp(tmp_path, "doc.md", b"secret\n", mode)
+        (at_create, at_first_write), = seen.values()
+        # At creation: no bit outside the final mode (the umask only removes).
+        assert at_create & ~mode == 0
+        # Under umask 022 a 0o600 file is created 0o600 outright.
+        if (umask_value, mode) == (0o022, 0o600):
+            assert at_create == 0o600
+        # Before the first byte: exactly the final mode.
+        assert at_first_write == mode
+        assert stat.S_IMODE(tmp.stat().st_mode) == mode
+
+    def test_restricted_update_never_writes_into_open_file(
+        self, store, root, monkeypatch, umask
+    ):
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o600)
+        seen = self._record(monkeypatch)
+        store.write(DESIGN_ID, "v1\n", expected_revision=rev)
+        assert seen
+        for at_create, at_first_write in seen.values():
+            assert at_create == 0o600
+            assert at_first_write == 0o600
+
+    def test_restricted_archive_never_writes_into_open_file(
+        self, store, root, monkeypatch, umask
+    ):
+        _working_copy(store, root)
+        os.chmod(_working_design(root), 0o600)
+        seen = self._record(monkeypatch)
+        store.delete(DESIGN_ID)
+        assert seen
+        for at_create, at_first_write in seen.values():
+            assert at_create == 0o600
+            assert at_first_write == 0o600
+
+    def test_restricted_exdev_copy_never_writes_into_open_file(
+        self, store, root, monkeypatch, umask
+    ):
+        _working_copy(store, root)
+        source = _working_design(root)
+        os.chmod(source, 0o600)
+        TestMoveAcrossMounts._exdev_for(monkeypatch, source)
+        seen = self._record(monkeypatch)
+        store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert seen
+        for at_create, at_first_write in seen.values():
+            assert at_create == 0o600
+            assert at_first_write == 0o600

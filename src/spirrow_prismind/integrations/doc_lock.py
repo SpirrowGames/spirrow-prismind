@@ -169,17 +169,30 @@ def write_temp(
     replaced) so that ``os.replace`` keeps the replaced file's permission
     bits -- a 0o600 document stays 0o600 (pinned by ``tests/
     test_filesystem_document_store.py::TestConditionalWrite::
-    test_write_keeps_restricted_mode``). ``mode`` is applied on POSIX
-    only; on Windows it is ignored.
+    test_write_keeps_restricted_mode``).
+
+    With ``mode`` given, the temp file is created with ``mode`` as its
+    creation mode, so the umask can only take bits away from it: at no
+    point is it more open than ``mode``. Any bits the umask removed are put
+    back with ``os.fchmod`` on the open descriptor before the first byte is
+    written, so the content is only ever written into a file whose
+    permissions are already the final ones (pinned by ``tests/
+    test_filesystem_document_store.py::TestTempFilePermissions``). ``mode``
+    is applied on POSIX only; on Windows it is ignored.
     """
     tmp = directory / f".{target_name}.{secrets.token_hex(8)}.tmp"
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
     # not be the bytes the caller passed.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o666)
+    posix_mode = mode is not None and not _IS_WINDOWS
+    fd = os.open(str(tmp), flags, (mode & 0o777) if posix_mode else 0o666)
     try:
         try:
+            if posix_mode:
+                # Before any write: restore bits the umask took away (and
+                # setuid/setgid/sticky, which os.open's mode does not set).
+                os.fchmod(fd, mode)
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
@@ -187,8 +200,6 @@ def write_temp(
             os.fsync(fd)
         finally:
             os.close(fd)
-        if mode is not None and not _IS_WINDOWS:
-            os.chmod(tmp, mode)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
