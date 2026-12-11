@@ -1248,6 +1248,31 @@ class KnowledgeEntry:
 
 ---
 
+## 条件付き書き込み（filesystem store, R3）
+
+出どころは spirrow-prismind/T-prismind-conditional-write-and-sources-index（設計は msg-216・msg-218・msg-220・msg-222・msg-224）です。実装は `integrations/filesystem_document_store.py` と `integrations/doc_lock.py` にあります。
+
+- **revision**：`"sha256:" + hex(sha256(ファイルの生バイト列))` です。frontmatter と本文の両方を含みます。`get_document` / `read` / `scan` は、ファイルを 1 回だけ読んだバイト列から本文・frontmatter・revision を作ります。Google store の revision は常に `None` で、`expected_revision` と `frontmatter` の指定は何も書かずに断ります（`ConditionalWriteUnsupported`）。
+- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `<tempdir>/spirrow-prismind-locks/` に置きます。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
+- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの `.<name>.<rand>.tmp` に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。1 時間より古い同じ文書の tmp は、次に lock を取った書き込みが消します。
+- **新規作成**：書き切った tmp を上書き禁止の `os.link` で公開します。名前が埋まっていれば `DocumentAlreadyExists` を投げます。同じ相対パスの canonical 文書がある場合も同じです。
+- **移動**：移動元と移動先の lock をキーの昇順で取り、上書き禁止で移します。条件付きの更新と移動を同時には指定できません（`update_document` の側で断ります）。
+
+保証の範囲（msg-222、保証 1 は msg-224 の文）：
+
+1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと `os.replace` 直前の読み直しのどちらでも）が `expected_revision` と違えば、`RevisionMismatch` で失敗し、何も書きません。同じ revision をもとにした更新が競合したときは、先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が保たれていれば、後の更新は失敗します。先の更新が同じバイト列を書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合（ABA）は、ハッシュが同じなので後の更新も成功します。
+2. 無条件の更新：`expected_revision` の無い更新は、lock の順番に従って実行され、先の更新を上書きしえます。条件付き更新が先に終わっていた場合も、その後に来た無条件の更新は成功しえます。
+3. lock を取らない直接の保存（外部のエディタなど）：比べる対象は保存したという操作ではなく、観測したバイト列です。
+   - lock の中の最初の読み取りか、`os.replace` の直前の読み直しで、`expected_revision` と違うバイト列が見えれば conflict になり、何も書きません。
+   - 同じバイト列で保存し直した場合と、いったん変えてから元のバイト列に戻した場合は、内容のハッシュでは見分けられないので、conflict にはなりません。
+   - 直前の読み直しから `os.replace` までの間に保存された版は、上書きされえます。
+4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです（上書き禁止の link で公開します）。
+5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・frontmatter・revision は 1 回だけ読んだバイト列から作ります。外部のエディタがファイルをその場で書き換えている最中の読み取りは、この保証の外です。
+
+MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。
+
+---
+
 ## 今後のTODO
 
 - [x] Prismindのツール設計

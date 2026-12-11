@@ -283,3 +283,35 @@ class TestMoveDeleteFolders:
         """Drive is not walked; the Google catalog syncs from Sheets."""
         with pytest.raises(DocumentStoreError):
             store.scan("proj")
+
+
+class TestConditionalWriteRefused:
+    """R3: Google has no revision or frontmatter; refuse before any API call."""
+
+    def test_expected_revision_is_refused_without_writing(self, store, docs, drive):
+        from spirrow_prismind.integrations.document_store import (
+            ConditionalWriteUnsupported,
+        )
+
+        with pytest.raises(ConditionalWriteUnsupported):
+            store.write("native", "body", expected_revision="sha256:00")
+        docs.replace_all_text.assert_not_called()
+        docs.append_text.assert_not_called()
+        drive.update_file_content.assert_not_called()
+        drive.get_file_info.assert_not_called()
+
+    def test_frontmatter_is_refused_without_writing(self, store, docs, drive):
+        from spirrow_prismind.integrations.document_store import (
+            ConditionalWriteUnsupported,
+        )
+
+        with pytest.raises(ConditionalWriteUnsupported):
+            store.write("native", None, frontmatter={"title": "x"})
+        docs.replace_all_text.assert_not_called()
+        drive.update_file_content.assert_not_called()
+
+    def test_read_has_no_revision(self, store, docs):
+        docs.get_document.return_value = MockDocContent(
+            doc_id="d", title="t", body_text="b", url="u"
+        )
+        assert store.read("d").revision is None

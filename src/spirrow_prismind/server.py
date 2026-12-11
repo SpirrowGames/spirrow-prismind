@@ -746,6 +746,22 @@ TOOLS = [
                     "type": "string",
                     "description": "Project ID (uses current project if omitted)",
                 },
+                "expected_revision": {
+                    "type": "string",
+                    "description": (
+                        "Conditional write: the revision from get_document. "
+                        "If the document's revision differs, nothing is "
+                        "written and conflict=true is returned. Cannot be "
+                        "combined with doc_type (a move)."
+                    ),
+                },
+                "frontmatter": {
+                    "type": "object",
+                    "description": (
+                        "Replace the document's frontmatter wholesale "
+                        "(filesystem store). The id cannot be changed."
+                    ),
+                },
             },
             "required": ["doc_id"],
         },
@@ -2421,6 +2437,7 @@ class PrismindServer:
                     "content": result.document.content,
                     "source": result.document.source,
                     "metadata": result.document.metadata,
+                    "revision": result.document.revision,
                 }
             
             if result.candidates:
@@ -2449,6 +2466,8 @@ class PrismindServer:
                 "source": result.source,
                 "catalog_registered": result.catalog_registered,
                 "message": result.message,
+                "revision": result.revision,
+                "already_exists": result.already_exists,
             }
         
         elif name == "update_document":
@@ -2467,12 +2486,17 @@ class PrismindServer:
                 append=args.get("append", False),
                 metadata=metadata if metadata else None,
                 project=args.get("project"),
+                expected_revision=args.get("expected_revision"),
+                frontmatter=args.get("frontmatter"),
             )
             return {
                 "success": result.success,
                 "doc_id": result.doc_id,
                 "updated_fields": result.updated_fields,
                 "message": result.message,
+                "revision": result.revision,
+                "conflict": result.conflict,
+                "current_revision": result.current_revision,
             }
 
         elif name == "delete_document":

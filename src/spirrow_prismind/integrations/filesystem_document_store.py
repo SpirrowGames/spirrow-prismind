@@ -49,7 +49,10 @@ filesystem -- so a single lowercase guess finds one file out of thirteen.
 The first entry is where new documents are written.
 """
 
+import contextlib
+import errno
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -63,10 +66,21 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 
 import yaml
 
+from .doc_lock import (
+    doc_lock,
+    mode_of,
+    read_bytes,
+    replace_file,
+    revision_of,
+    sweep_stale_temps,
+    write_temp,
+)
 from .document_store import (
+    DocumentAlreadyExists,
     DocumentNotFound,
     DocumentStore,
     DocumentStoreError,
+    RevisionMismatch,
     StoredDoc,
     slugify,
 )
@@ -82,6 +96,10 @@ MARKDOWN_MIME = "text/markdown"
 
 WORKING = "working"
 CANONICAL = "canonical"
+
+# A temp file left by a writer that stopped before publishing is removed by
+# the next locked write of the same document once it is older than this.
+STALE_TEMP_SECONDS = 3600.0
 
 # The registry's own repository. It is the one place real infra values belong,
 # so it is neither substituted on write nor reported by the §3.1 check.
@@ -131,6 +149,17 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
 
     return loaded, text[match.end():]
+
+
+def decode_text(raw: bytes) -> str:
+    """Bytes on disk -> text, with the newline handling ``read_text`` had.
+
+    ``Path.read_text`` translated CRLF and lone CR to LF; decoding the
+    bytes by hand has to do the same so frontmatter parsing and bodies are
+    unchanged now that reads go through one ``read_bytes`` call.
+    """
+    text = raw.decode("utf-8")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def render_frontmatter(frontmatter: dict[str, Any], body: str) -> str:
@@ -417,7 +446,7 @@ class FilesystemDocumentStore(DocumentStore):
                     continue
                 seen.add(path)
                 try:
-                    text = path.read_text(encoding="utf-8")
+                    text = decode_text(read_bytes(path))
                 except OSError as e:
                     logger.warning(f"Could not read '{path}': {e}")
                     continue
@@ -460,7 +489,14 @@ class FilesystemDocumentStore(DocumentStore):
                 return repo
         raise DocumentStoreError(f"Path '{path}' is not inside any known repo")
 
-    def _to_stored(self, repo: str, path: Path, *, resolve: bool = False) -> StoredDoc:
+    def _to_stored(
+        self,
+        repo: str,
+        path: Path,
+        *,
+        resolve: bool = False,
+        raw: Optional[bytes] = None,
+    ) -> StoredDoc:
         """Read one file into a StoredDoc.
 
         ``resolve`` fills infra placeholders in with their real values. It is
@@ -468,8 +504,18 @@ class FilesystemDocumentStore(DocumentStore):
         check both have to see what is actually committed, and a resolved scan
         would put real host names into the vector index and make every correct
         placeholder look like a violation.
+
+        The file is read once; body, frontmatter and ``revision`` all come
+        from those same bytes, so a write landing mid-read cannot pair an old
+        body with a new revision (pinned by ``tests/
+        test_filesystem_document_store.py::TestConditionalWrite::
+        test_read_builds_body_and_revision_from_one_snapshot``). ``raw`` lets
+        a writer build the result from the bytes it just published instead.
         """
-        text = path.read_text(encoding="utf-8")
+        if raw is None:
+            raw = read_bytes(path)
+        revision = revision_of(raw)
+        text = decode_text(raw)
         if resolve:
             text = self.registry.resolve(text)
         frontmatter, body = parse_frontmatter(text)
@@ -488,6 +534,7 @@ class FilesystemDocumentStore(DocumentStore):
             mime_type=MARKDOWN_MIME,
             path=relative,
             frontmatter=frontmatter,
+            revision=revision,
         )
 
     def _for_disk(self, repo: str, body: str) -> str:
@@ -545,6 +592,16 @@ class FilesystemDocumentStore(DocumentStore):
         content: str,
         frontmatter: Optional[dict[str, Any]] = None,
     ) -> StoredDoc:
+        """Create a working-tier document only if the name is free.
+
+        The whole document is written to a temp file first and published with
+        ``os.link``, which refuses to overwrite. A reader therefore sees the
+        name either absent or complete, never empty or half-written, and of
+        several concurrent creates of one name exactly one succeeds; the
+        others get :class:`DocumentAlreadyExists` (pinned by ``tests/
+        test_filesystem_document_store.py::TestConditionalCreate``). A
+        canonical document at the same relative path also counts as taken.
+        """
         repo = self._repo_for_project(project_id)
 
         target_dir = self._docs_dir(repo, WORKING)
@@ -553,58 +610,232 @@ class FilesystemDocumentStore(DocumentStore):
         target_dir.mkdir(parents=True, exist_ok=True)
 
         path = target_dir / f"{slugify(name)}.md"
-        if path.exists():
-            raise DocumentStoreError(f"Document already exists: {path}")
+        relative = path.relative_to(self._docs_dir(repo, WORKING))
+        canonical_twin = self._docs_dir(repo, CANONICAL) / relative
 
         frontmatter = dict(frontmatter or {})
         frontmatter.setdefault("title", name)
         if "id" not in frontmatter:
             product = str(frontmatter.get("product") or repo)
-            relative = path.relative_to(self._docs_dir(repo, WORKING))
             frontmatter["id"] = (
                 f"{product}:{'/'.join(relative.with_suffix('').parts)}"
             )
 
-        path.write_text(
-            render_frontmatter(frontmatter, self._for_disk(repo, content)),
-            encoding="utf-8",
-        )
-        self._index_cache = None
+        data = render_frontmatter(
+            frontmatter, self._for_disk(repo, content)
+        ).encode("utf-8")
 
-        return self._to_stored(repo, path, resolve=True)
+        with doc_lock(path):
+            if path.exists() or canonical_twin.exists():
+                raise DocumentAlreadyExists(str(path))
+            tmp = write_temp(path.parent, path.name, data)
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise DocumentAlreadyExists(str(path)) from None
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+            self._index_cache = None
+
+        return self._to_stored(repo, path, resolve=True, raw=data)
 
     def read(self, doc_id: str) -> StoredDoc:
         path = self._resolve_path(doc_id)
         return self._to_stored(self._repo_of_path(path), path, resolve=True)
 
-    def write(self, doc_id: str, content: str, *, append: bool = False) -> None:
+    def write(
+        self,
+        doc_id: str,
+        content: Optional[str],
+        *,
+        append: bool = False,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict[str, Any]] = None,
+    ) -> str:
         """Write to the working tier, copying from canonical if needed.
 
         Editing a published document copies it into the working tier first
         and applies the edit there, so the canonical clone stays clean and
-        the change can be reviewed as a pull request later.
+        the change can be reviewed as a pull request later. The lock key is
+        the working path being written; the bytes compared are the working
+        copy if one exists by the time the lock is held, else the canonical
+        document.
+
+        ``content=None`` keeps the body. ``frontmatter`` replaces the
+        frontmatter wholesale; a mapping that carries ``id`` at all must carry
+        the document's own id (``id: None`` is refused too), and a mapping
+        without ``id`` keeps the current one (pinned by ``tests/
+        test_filesystem_document_store.py::TestFrontmatterWrite::
+        test_null_id_is_refused``). The replaced file's permission bits are
+        kept on POSIX (``::TestConditionalWrite::
+        test_write_keeps_restricted_mode``). A document that
+        disappeared before the lock was taken (moved or deleted) is not
+        recreated: :class:`DocumentNotFound`.
+
+        Order inside the lock: read the target once -> compare -> write a
+        temp file in the same directory and fsync -> read the target again
+        and compare -> ``os.replace``. Every failure check comes before
+        ``os.replace``; a failing write removes its temp file and leaves the
+        document untouched (pinned by ``tests/
+        test_filesystem_document_store.py::TestConditionalWrite::
+        test_mismatch_leaves_bytes_untouched`` and ``::
+        test_publish_failure_leaves_bytes_untouched``).
+
+        Guarantees (thread T-prismind-conditional-write-and-sources-index,
+        msg-222 and msg-224):
+
+        1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと
+           ``os.replace`` 直前の読み直しのどちらでも）が
+           ``expected_revision`` と違えば、``RevisionMismatch`` で失敗し、
+           何も書きません。同じ revision をもとにした更新が競合したときは、
+           先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が
+           保たれていれば、後の更新は失敗します。先の更新が同じバイト列を
+           書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合
+           （ABA）は、ハッシュが同じなので後の更新も成功します。
+        2. 無条件の更新：``expected_revision`` の無い更新は、lock の順番に
+           従って実行され、先の更新を上書きしえます。条件付き更新が先に
+           終わっていた場合も、その後に来た無条件の更新は成功しえます。
+        3. lock を取らない直接の保存（外部のエディタなど）：比べる対象は
+           保存したという操作ではなく、観測したバイト列です。lock の中の
+           最初の読み取りか、``os.replace`` の直前の読み直しで、
+           ``expected_revision`` と違うバイト列が見えれば conflict になり、
+           何も書きません。同じバイト列で保存し直した場合と、いったん変えて
+           から元のバイト列に戻した場合は、内容のハッシュでは見分けられない
+           ので、conflict にはなりません。直前の読み直しから
+           ``os.replace`` までの間に保存された版は、上書きされえます。
+        4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです
+           （上書き禁止の link で公開します。:meth:`create`）。
+        5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの
+           書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・
+           frontmatter・revision は 1 回だけ読んだバイト列から作ります。
+           外部のエディタがファイルをその場で書き換えている最中の読み取りは、
+           この保証の外です。
+
+        Returns:
+            The revision of the bytes published.
         """
-        path = self._resolve_path(doc_id)
-        repo = self._repo_of_path(path)
+        source = self._resolve_path(doc_id)
+        repo = self._repo_of_path(source)
+        source_is_canonical = self._tier_of(source) == CANONICAL
+        target = self._working_twin(repo, source) if source_is_canonical else source
 
-        frontmatter, body = parse_frontmatter(
-            path.read_text(encoding="utf-8")
-        )
-        if self._tier_of(path) == CANONICAL:
-            path = self._working_twin(repo, path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            logger.info(
-                f"'{doc_id}' is canonical; editing a working copy at {path}"
-            )
-            self._index_cache = None
+        if frontmatter is not None and "id" in frontmatter:
+            new_id = frontmatter["id"]
+            if new_id is None or str(new_id) != doc_id:
+                raise DocumentStoreError(
+                    f"Refusing to change the id of '{doc_id}' to '{new_id}' "
+                    "through a frontmatter write"
+                )
 
-        new_body = (body + content) if append else content
-        path.write_text(
-            render_frontmatter(frontmatter, self._for_disk(repo, new_body)),
-            encoding="utf-8",
-        )
+        with doc_lock(target):
+            if target.exists():
+                current = target
+            elif source_is_canonical and source.exists():
+                # The id resolved to canonical, but the walk that resolved it
+                # may have run while a move of the working copy was between
+                # paths and missed it. Under this lock any move from this
+                # path is finished, so walk again: if a working copy exists
+                # elsewhere, writing here would duplicate it (pinned by
+                # tests/test_filesystem_document_store.py::
+                # TestConditionalWrite::
+                # test_write_resolved_to_canonical_during_move_is_not_found).
+                if self._index(refresh=True).get(doc_id) != source:
+                    raise DocumentNotFound(doc_id)
+                current = source
+            else:
+                raise DocumentNotFound(doc_id)
+
+            try:
+                current_raw = read_bytes(current)
+            except FileNotFoundError:
+                raise DocumentNotFound(doc_id) from None
+            current_revision = revision_of(current_raw)
+            if (
+                expected_revision is not None
+                and current_revision != expected_revision
+            ):
+                raise RevisionMismatch(doc_id, expected_revision, current_revision)
+
+            current_fm, current_body = parse_frontmatter(decode_text(current_raw))
+            if frontmatter is None:
+                new_fm = current_fm
+            else:
+                new_fm = dict(frontmatter)
+                if "id" not in new_fm and current_fm.get("id") is not None:
+                    new_fm = {"id": current_fm["id"], **new_fm}
+            if content is None:
+                new_body = current_body
+            else:
+                new_body = self._for_disk(
+                    repo, (current_body + content) if append else content
+                )
+            data = render_frontmatter(new_fm, new_body).encode("utf-8")
+
+            if source_is_canonical and current is source:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                logger.info(
+                    f"'{doc_id}' is canonical; editing a working copy at {target}"
+                )
+
+            # A working copy made from canonical is a new file and gets the
+            # default mode, as before; replacing a file keeps its mode.
+            mode = mode_of(current) if current is target else None
+            tmp = write_temp(target.parent, target.name, data, mode)
+            try:
+                self._recheck(
+                    doc_id, target, current, current_raw, expected_revision
+                )
+                replace_file(tmp, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
+
+            if current is not target:
+                self._index_cache = None
+            sweep_stale_temps(target.parent, target.name, STALE_TEMP_SECONDS)
+
+        return revision_of(data)
+
+    def _recheck(
+        self,
+        doc_id: str,
+        target: Path,
+        current: Path,
+        current_raw: bytes,
+        expected_revision: Optional[str],
+    ) -> None:
+        """Last look before ``os.replace``, still inside the lock.
+
+        The document must still be there; for a conditional write its bytes
+        must still match, and a working copy must not have appeared over a
+        canonical document read a moment ago.
+        """
+        if current is not target and target.exists():
+            if expected_revision is not None:
+                try:
+                    seen = revision_of(read_bytes(target))
+                except FileNotFoundError:
+                    seen = None
+                raise RevisionMismatch(doc_id, expected_revision, seen)
+            return
+        try:
+            again = read_bytes(current)
+        except FileNotFoundError:
+            raise DocumentNotFound(doc_id) from None
+        if expected_revision is not None and again != current_raw:
+            raise RevisionMismatch(doc_id, expected_revision, revision_of(again))
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
+        """Move a working-tier document, without overwriting the destination.
+
+        Source and destination are locked together (in a fixed order, so
+        two moves cannot deadlock), and a write that read the source before
+        the move finds it gone and fails instead of recreating it at the old
+        path (pinned by ``tests/test_filesystem_document_store.py::
+        TestConditionalWrite::test_write_after_move_does_not_recreate``).
+        """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
             raise DocumentStoreError(
@@ -621,18 +852,73 @@ class FilesystemDocumentStore(DocumentStore):
         destination = target_dir / path.name
         if destination == path:
             return doc_id
-        if destination.exists():
-            raise DocumentStoreError(
-                f"Cannot move '{doc_id}': '{destination}' already exists"
-            )
 
-        path.rename(destination)
-        self._index_cache = None
+        with doc_lock(path, destination):
+            if not path.exists():
+                raise DocumentNotFound(doc_id)
+            if destination.exists():
+                raise DocumentStoreError(
+                    f"Cannot move '{doc_id}': '{destination}' already exists"
+                )
+            try:
+                # link refuses to overwrite on every platform; rename would
+                # silently replace on POSIX.
+                os.link(path, destination)
+            except FileExistsError:
+                raise DocumentStoreError(
+                    f"Cannot move '{doc_id}': '{destination}' already exists"
+                ) from None
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                # Across a mount boundary (two bind mounts of one filesystem)
+                # no hard link is possible; copy instead.
+                self._move_by_copy(doc_id, path, destination)
+                self._index_cache = None
+                return doc_id
+            path.unlink()
+            self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
 
+    def _move_by_copy(self, doc_id: str, path: Path, destination: Path) -> None:
+        """The ``EXDEV`` fallback of :meth:`move`, under the move's locks.
+
+        A complete copy (same bytes, same permission bits) is written to a
+        temp file beside the destination and published with ``os.link``,
+        which refuses to overwrite; only then is the source removed. If
+        publishing fails, the temp file is removed and the source is left as
+        it was; if removing the source fails, the published copy is removed
+        again (pinned by ``tests/test_filesystem_document_store.py::
+        TestMoveAcrossMounts``).
+        """
+        try:
+            raw = read_bytes(path)
+        except FileNotFoundError:
+            raise DocumentNotFound(doc_id) from None
+        tmp = write_temp(destination.parent, destination.name, raw, mode_of(path))
+        try:
+            os.link(tmp, destination)
+        except FileExistsError:
+            raise DocumentStoreError(
+                f"Cannot move '{doc_id}': '{destination}' already exists"
+            ) from None
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        try:
+            path.unlink()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                destination.unlink()
+            raise
+
     def delete(self, doc_id: str, *, permanent: bool = False) -> None:
-        """Archive by default (design §6.3), unlink only when asked."""
+        """Archive by default (design §6.3), unlink only when asked.
+
+        Archiving is a frontmatter write and goes through the same lock and
+        atomic replace as :meth:`write`.
+        """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
             raise DocumentStoreError(
@@ -641,17 +927,29 @@ class FilesystemDocumentStore(DocumentStore):
             )
 
         if permanent:
-            path.unlink()
-            self._index_cache = None
+            with doc_lock(path):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    raise DocumentNotFound(doc_id) from None
+                self._index_cache = None
             return
 
-        frontmatter, body = parse_frontmatter(
-            path.read_text(encoding="utf-8")
-        )
-        frontmatter["status"] = "archived"
-        path.write_text(
-            render_frontmatter(frontmatter, body), encoding="utf-8"
-        )
+        with doc_lock(path):
+            try:
+                raw = read_bytes(path)
+            except FileNotFoundError:
+                raise DocumentNotFound(doc_id) from None
+            frontmatter, body = parse_frontmatter(decode_text(raw))
+            frontmatter["status"] = "archived"
+            data = render_frontmatter(frontmatter, body).encode("utf-8")
+            tmp = write_temp(path.parent, path.name, data, mode_of(path))
+            try:
+                replace_file(tmp, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
 
     def scan(self, project_id: Optional[str] = None) -> list[StoredDoc]:
         """Every document in both tiers, working shadowing canonical."""
