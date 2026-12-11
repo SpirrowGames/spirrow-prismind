@@ -173,11 +173,15 @@ def write_temp(
 
     With ``mode`` given, the temp file is created with ``mode`` as its
     creation mode, so the umask can only take bits away from it: at no
-    point is it more open than ``mode``. Any bits the umask removed are put
-    back with ``os.fchmod`` on the open descriptor before the first byte is
-    written, so the content is only ever written into a file whose
-    permissions are already the final ones (pinned by ``tests/
-    test_filesystem_document_store.py::TestTempFilePermissions``). ``mode``
+    point is it more open than ``mode``. Any permission bits the umask
+    removed are put back with ``os.fchmod`` on the open descriptor before
+    the first byte is written, so the content is only ever written into a
+    file whose rwx bits are already the final ones (pinned by ``tests/
+    test_filesystem_document_store.py::TestTempFilePermissions``). The full
+    ``mode``, setuid/setgid/sticky included, is applied again through the
+    descriptor after the last write and before fsync (pinned by ``tests/
+    test_filesystem_document_store.py::TestTempFilePermissions::
+    test_setuid_bit_survives_the_write``). ``mode``
     is applied on POSIX only; on Windows it is ignored.
     """
     tmp = directory / f".{target_name}.{secrets.token_hex(8)}.tmp"
@@ -190,13 +194,19 @@ def write_temp(
     try:
         try:
             if posix_mode:
-                # Before any write: restore bits the umask took away (and
-                # setuid/setgid/sticky, which os.open's mode does not set).
-                os.fchmod(fd, mode)
+                # Before any write: restore the permission bits the umask
+                # took away, so the content only ever lands in a file whose
+                # rwx bits are already the final ones.
+                os.fchmod(fd, mode & 0o777)
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
                 view = view[written:]
+            if posix_mode:
+                # After the last write: the full mode, setuid/setgid/sticky
+                # included. A write by a process without CAP_FSETID may
+                # clear setuid/setgid, so they are applied only now.
+                os.fchmod(fd, mode)
             os.fsync(fd)
         finally:
             os.close(fd)

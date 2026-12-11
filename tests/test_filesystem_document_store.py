@@ -1392,3 +1392,31 @@ class TestTempFilePermissions:
         for at_create, at_first_write in seen.values():
             assert at_create == 0o600
             assert at_first_write == 0o600
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs an unprivileged POSIX writer (no CAP_FSETID)",
+    )
+    def test_setuid_bit_survives_the_write(self, tmp_path, monkeypatch, umask):
+        """Gate round 3: a write may clear setuid; the full mode comes after it."""
+        from spirrow_prismind.integrations.doc_lock import write_temp
+
+        seen = self._record(monkeypatch)
+        tmp = write_temp(tmp_path, "doc.md", b"secret\n" * 1024, 0o4600)
+        (at_create, at_first_write), = seen.values()
+        assert at_create & ~0o600 == 0
+        assert at_first_write & 0o777 == 0o600
+        assert stat.S_IMODE(tmp.stat().st_mode) == 0o4600
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs an unprivileged POSIX writer (no CAP_FSETID)",
+    )
+    def test_setuid_document_keeps_mode_through_update(
+        self, store, root, monkeypatch, umask
+    ):
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o4600)
+        store.write(DESIGN_ID, "v1\n", expected_revision=rev)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o4600
