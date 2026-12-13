@@ -29,7 +29,11 @@ from ..models import (
     UpdateSummaryResult,
     UpsertIdentityResult,
 )
-from ..integrations.memory_client import validate_session_partition
+from ..integrations.memory_client import (
+    EmbodimentValueError,  # noqa: F401  re-exported for callers of these tools
+    validate_embodiment,
+    validate_session_partition,
+)
 from ..partition_resolver import resolve_partition
 from ..models.session import (
     THREAD_STATE_FOUND,
@@ -340,6 +344,9 @@ class SessionTools:
             EndSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
+        # Before any store access; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -447,6 +454,9 @@ class SessionTools:
             SaveSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
+        # Before any store access; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -536,6 +546,9 @@ class SessionTools:
             SaveSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
+        # Before any store access; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
