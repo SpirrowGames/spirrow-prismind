@@ -1374,11 +1374,20 @@ class TestSecondMove:
                 ),
             ),
         ]
-        for p in procs:
-            p.start()
-        outcomes = dict(queue.get(timeout=120) for _ in procs)
-        for p in procs:
-            p.join(timeout=60)
+        try:
+            for p in procs:
+                p.start()
+            outcomes = dict(queue.get(timeout=120) for _ in procs)
+            for p in procs:
+                p.join(timeout=60)
+            assert [p.exitcode for p in procs] == [0, 0]
+        finally:
+            # A worker that died before the barrier strands its peer; do
+            # not leave it running past the test.
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=10)
         assert outcomes["move"] == "ok", outcomes
         assert outcomes["write"] in {"ok", "notfound"}, outcomes
         copies = self._copies(root)

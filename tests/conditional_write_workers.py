@@ -71,3 +71,17 @@ def write_worker(root, doc_id, expected, barrier, results):
         results.put(("write", "notfound"))
     except Exception as e:  # pragma: no cover - reported to the parent
         results.put(("write", f"error: {e!r}"))
+
+
+def hold_id_lock_worker(doc_id, path, held, release):
+    """Hold ``doc_lock(path)`` and ``id_lock(doc_id)`` until ``release``.
+
+    Used by ``tests/test_doc_lock.py`` to show the id lock excludes another
+    process whose path locks are disjoint from this one's.
+    """
+    from spirrow_prismind.integrations.doc_lock import doc_lock, id_lock
+
+    with doc_lock(path), id_lock(doc_id):
+        held.set()
+        if not release.wait(60):  # pragma: no cover - parent gave up
+            raise SystemExit(2)

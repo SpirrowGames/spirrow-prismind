@@ -32,9 +32,11 @@ never takes a path lock while holding an id lock. Both kinds are taken in
 that one order by every caller, so they cannot deadlock each other.
 
 Deployment note: the path key changed from ``abspath`` to the form above
-with the id lock (msg-314), so the lock file names changed too. A process
-of the old version and one of the new version do not exclude each other;
-replace every process together.
+and the id lock is new (msg-314). For a path whose spelling is already
+resolved the old and new keys are the same, but for an aliased spelling
+they differ, and an old process never takes the id lock. Mixed old and
+new processes therefore cannot guarantee mutual exclusion; replace every
+process together.
 
 The lock only excludes writers that take it. An editor saving the file
 directly does not; what the store guarantees against such writers is stated
@@ -104,8 +106,17 @@ def _path_key(path: PathLike) -> str:
     folder) is resolved as far as it exists, by the same rule on every
     side, so every caller still derives the same key.
     """
-    absolute = os.path.abspath(os.fspath(path))
-    parent, name = os.path.split(absolute)
+    # No lexical normalisation before realpath: ``abspath`` would collapse
+    # ``alias/..`` before the symlink ``alias`` is resolved, so one entry
+    # spelled through a symlink and ``..`` would get a second key (PR #48
+    # gate round 1; pinned by tests/test_doc_lock.py::
+    # test_path_key_resolves_a_symlink_before_parent_traversal).
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    parent, name = os.path.split(raw)
+    if name in ("", os.curdir, os.pardir):
+        return os.path.normcase(os.path.realpath(raw))
     return os.path.normcase(os.path.join(os.path.realpath(parent), name))
 
 
