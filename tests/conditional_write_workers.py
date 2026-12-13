@@ -8,6 +8,7 @@ call and reports what happened.
 
 from spirrow_prismind.integrations.document_store import (
     DocumentAlreadyExists,
+    DocumentNotFound,
     RevisionMismatch,
 )
 from spirrow_prismind.integrations.filesystem_document_store import (
@@ -48,3 +49,25 @@ def update_worker(root, doc_id, expected, barrier, results, index):
         results.put(("mismatch", index))
     except Exception as e:  # pragma: no cover - reported to the parent
         results.put(("error", f"{index}: {e!r}"))
+
+
+def move_worker(root, doc_id, folder_path, barrier, results):
+    store = _store(root)
+    barrier.wait()
+    try:
+        store.move(doc_id, project_id="spirrow-docs", folder_path=folder_path)
+        results.put(("move", "ok"))
+    except Exception as e:  # pragma: no cover - reported to the parent
+        results.put(("move", f"error: {e!r}"))
+
+
+def write_worker(root, doc_id, expected, barrier, results):
+    store = _store(root)
+    barrier.wait()
+    try:
+        store.write(doc_id, "edit\n", expected_revision=expected)
+        results.put(("write", "ok"))
+    except DocumentNotFound:
+        results.put(("write", "notfound"))
+    except Exception as e:  # pragma: no cover - reported to the parent
+        results.put(("write", f"error: {e!r}"))

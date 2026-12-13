@@ -10,8 +10,31 @@ index) needs the revision comparison and the write in one exclusive section
   ``msvcrt.locking`` on Windows), so separate processes -- the MCP server and
   the sync job, two servers -- do not either.
 
-Lock files live in ``<tempdir>/spirrow-prismind-locks/<sha256(path)>.lock``,
+Lock files live in ``<tempdir>/spirrow-prismind-locks/<sha256(key)>.lock``,
 never in the docs tree or a Git work tree. No dependency is added.
+
+Two kinds of key share that machinery (:func:`_hold`):
+
+- :func:`doc_lock` keys a path. The key is the path with its parent
+  directory resolved to the real path and its own name kept
+  (``normcase(join(realpath(parent), name))``), so one working tree opened
+  under two spellings -- a real path and a path through a symlinked
+  directory -- gets one lock, and a document that is itself a symlink keeps
+  the same key before and after ``os.replace`` swaps its directory entry
+  (pinned by ``tests/test_doc_lock.py``).
+- :func:`id_lock` keys a document id (``"id\\0" + doc_id``), whatever
+  repository or path it is under. A path does not identify a document
+  whose working copy is being moved; the id does (thread
+  T-prismind-conditional-write-and-sources-index, msg-312 / msg-314).
+
+Order rule: a caller takes its path locks first, then the id lock, and
+never takes a path lock while holding an id lock. Both kinds are taken in
+that one order by every caller, so they cannot deadlock each other.
+
+Deployment note: the path key changed from ``abspath`` to the form above
+with the id lock (msg-314), so the lock file names changed too. A process
+of the old version and one of the new version do not exclude each other;
+replace every process together.
 
 The lock only excludes writers that take it. An editor saving the file
 directly does not; what the store guarantees against such writers is stated
@@ -32,6 +55,7 @@ from typing import Iterator, Optional, Union
 
 __all__ = [
     "doc_lock",
+    "id_lock",
     "lock_dir",
     "mode_of",
     "read_bytes",
@@ -70,8 +94,24 @@ def lock_dir() -> Path:
     return Path(tempfile.gettempdir()) / "spirrow-prismind-locks"
 
 
-def _key(path: PathLike) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(path)))
+def _path_key(path: PathLike) -> str:
+    """The lock key of a path: real parent directory, own name kept.
+
+    Only the parent is resolved. ``realpath`` of the whole path would follow
+    a document that is itself a symlink to its target, and ``os.replace``
+    replaces the link's own directory entry -- the key would change under
+    the operation. A parent that does not exist yet (a move's destination
+    folder) is resolved as far as it exists, by the same rule on every
+    side, so every caller still derives the same key.
+    """
+    absolute = os.path.abspath(os.fspath(path))
+    parent, name = os.path.split(absolute)
+    return os.path.normcase(os.path.join(os.path.realpath(parent), name))
+
+
+def _id_key(doc_id: str) -> str:
+    # "id\0" cannot begin a path key, so the two namespaces never collide.
+    return "id\0" + doc_id
 
 
 def _thread_lock(key: str) -> threading.Lock:
@@ -115,6 +155,22 @@ def _file_lock(key: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
+def _hold(keys: "set[str]") -> Iterator[None]:
+    """Take the process-local lock and the OS file lock of every key.
+
+    Keys are taken in ascending order and released in reverse through one
+    ``ExitStack``, so an exception at any point releases exactly what was
+    taken. :func:`doc_lock` and :func:`id_lock` differ only in the keys
+    they pass here.
+    """
+    with contextlib.ExitStack() as stack:
+        for key in sorted(keys):
+            stack.enter_context(_thread_lock(key))
+            stack.enter_context(_file_lock(key))
+        yield
+
+
+@contextlib.contextmanager
 def doc_lock(*paths: PathLike) -> Iterator[None]:
     """Hold the exclusive section for every path given.
 
@@ -122,11 +178,19 @@ def doc_lock(*paths: PathLike) -> Iterator[None]:
     in, so two callers locking the same pair (a ``move``'s source and
     destination) take the locks in the same order.
     """
-    keys = sorted({_key(p) for p in paths})
-    with contextlib.ExitStack() as stack:
-        for key in keys:
-            stack.enter_context(_thread_lock(key))
-            stack.enter_context(_file_lock(key))
+    with _hold({_path_key(p) for p in paths}):
+        yield
+
+
+@contextlib.contextmanager
+def id_lock(doc_id: str) -> Iterator[None]:
+    """Hold the exclusive section for one document id.
+
+    Taken by ``move`` (always) and by ``write`` when the id resolved to the
+    canonical document, each time inside that operation's path locks. See
+    the module docstring for the order rule.
+    """
+    with _hold({_id_key(doc_id)}):
         yield
 
 
