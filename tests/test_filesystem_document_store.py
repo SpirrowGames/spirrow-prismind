@@ -1385,6 +1385,8 @@ class TestSecondMove:
             # A worker that died before the barrier strands its peer; do
             # not leave it running past the test.
             for p in procs:
+                if p.pid is None:  # start() failed; keep its error
+                    continue
                 if p.is_alive():
                     p.terminate()
                 p.join(timeout=10)
