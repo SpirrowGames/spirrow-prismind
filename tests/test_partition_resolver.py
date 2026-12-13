@@ -8,7 +8,9 @@ import pytest
 from spirrow_prismind.integrations.memory_client import Identity
 from spirrow_prismind.partition_resolver import (
     EXPLICIT_ALIASES,
+    IdentityCollision,
     PartitionNotFoundError,
+    check_identity_set,
     normalize_author,
     resolve_partition,
 )
@@ -95,3 +97,57 @@ class TestResolvePartition:
         # and the sole registered bohr-main is not ambiguous.
         for spelling in ("bohr-main", "bohr_main", "BOHR MAIN"):
             assert resolve_partition(_memory("bohr-main"), USER, spelling) == "bohr-main"
+
+
+class TestCheckIdentitySet:
+    """``check_identity_set`` (T-prismind-adr11-resolver-remaining-paths PR-A)."""
+
+    def test_clean_set_has_no_collisions(self):
+        assert check_identity_set(["Bohr", "Einstein", "Heisenberg"]) == []
+
+    def test_empty_names_are_ignored(self):
+        assert check_identity_set(["", "Bohr"]) == []
+
+    def test_two_names_with_one_normal_form(self):
+        assert check_identity_set(["Bohr", " bohr ", "Einstein"]) == [
+            IdentityCollision("bohr", (" bohr ", "Bohr"), "normalized"),
+        ]
+
+    def test_live_alias_clashing_with_a_registered_identity(self):
+        assert check_identity_set(["Bohr", "bohr-main"]) == [
+            IdentityCollision("bohr-main", ("Bohr", "bohr-main"), "alias"),
+        ]
+
+    def test_dead_alias_does_not_collide(self):
+        # Bohr is not registered: the alias is dead, bohr_main stands alone.
+        assert check_identity_set(["bohr_main", "Einstein"]) == []
+
+    def test_creating_the_alias_target_later_is_caught(self):
+        # Obj-1-6: the set after creating Bohr makes the alias live.
+        before = ["bohr-main"]
+        assert check_identity_set(before) == []
+        assert [c.kind for c in check_identity_set(before + ["Bohr"])] == ["alias"]
+
+    @pytest.mark.parametrize("names", [
+        ["Bohr", "Einstein"],
+        ["Bohr", " bohr "],
+        ["Bohr", "bohr-main"],
+        ["bohr-main"],
+        ["Bohr", "bohr", "bohr_main"],
+        ["Bohr", "BOHR", "bohr-main", "Einstein", "einstein "],
+    ])
+    def test_agrees_with_resolve_partition(self, names):
+        # Obj-2-5: for every key a name or alias produces, the key is listed
+        # iff resolve_partition refuses it with collisions.
+        memory = _memory(*names)
+        listed = {c.key: c for c in check_identity_set(names)}
+        for author in set(names) | set(EXPLICIT_ALIASES):
+            key = normalize_author(author)
+            try:
+                resolve_partition(memory, USER, author)
+            except PartitionNotFoundError as e:
+                if e.collisions:
+                    assert key in listed
+                    assert list(listed[key].names) == e.collisions
+                    continue
+            assert key not in listed
