@@ -193,7 +193,10 @@ class TestDuetAppRoundTrip:
         # A record stored before run-time validation, by a direct caller,
         # may hold a value validate_embodiment now refuses. Reading it must
         # still succeed and keep the stored value as it was.
-        tools.save_session(project=PROJECT, author=AUTHOR, embodiment="duet_app")
+        tools.save_session(
+            project=PROJECT, author=AUTHOR, embodiment="duet_app",
+            blockers=["legacy-marker"],
+        )
         key = session_sets(store)[-1]
         raw = dict(store.get(key).value)
         raw["embodiment"] = value
@@ -201,8 +204,9 @@ class TestDuetAppRoundTrip:
 
         assert SessionState.from_dict(raw).embodiment == value
         assert stored_state(store).embodiment == value
+        # The saved record itself is restored, not a fresh context.
         ctx = tools.start_session(project=PROJECT, author=AUTHOR)
-        assert ctx.project == PROJECT
+        assert ctx.blockers == ["legacy-marker"]
 
 
 # --------------------------------------------------------------------------
