@@ -68,6 +68,7 @@ import yaml
 
 from .doc_lock import (
     doc_lock,
+    id_lock,
     mode_of,
     read_bytes,
     replace_file,
@@ -728,18 +729,26 @@ class FilesystemDocumentStore(DocumentStore):
                     "through a frontmatter write"
                 )
 
-        with doc_lock(target):
+        with doc_lock(target), contextlib.ExitStack() as held:
             if target.exists():
                 current = target
             elif source_is_canonical and source.exists():
                 # The id resolved to canonical, but the walk that resolved it
                 # may have run while a move of the working copy was between
-                # paths and missed it. Under this lock any move from this
-                # path is finished, so walk again: if a working copy exists
-                # elsewhere, writing here would duplicate it (pinned by
-                # tests/test_filesystem_document_store.py::
-                # TestConditionalWrite::
-                # test_write_resolved_to_canonical_during_move_is_not_found).
+                # paths and missed it. Take the id lock -- after the path
+                # lock, per the order rule in doc_lock -- and hold it until
+                # the publish: every move of this document holds it across
+                # its link and unlink, so the walk below sees each move
+                # either not started or finished, a first move from this
+                # path or a later one between two other paths alike. If a
+                # working copy exists elsewhere, writing here would
+                # duplicate it, conditional or not: a caller may pass the
+                # revision of a working copy whose bytes equal the
+                # canonical ones (pinned by tests/
+                # test_filesystem_document_store.py::TestConditionalWrite::
+                # test_write_resolved_to_canonical_during_move_is_not_found
+                # and ::TestSecondMove).
+                held.enter_context(id_lock(doc_id))
                 if self._index(refresh=True).get(doc_id) != source:
                     raise DocumentNotFound(doc_id)
                 current = source
@@ -835,6 +844,15 @@ class FilesystemDocumentStore(DocumentStore):
         the move finds it gone and fails instead of recreating it at the old
         path (pinned by ``tests/test_filesystem_document_store.py::
         TestConditionalWrite::test_write_after_move_does_not_recreate``).
+
+        Inside the path locks the move also holds the document's id lock
+        (:func:`~.doc_lock.id_lock`) across the link and the unlink, on
+        every move, the first from the canonical twin's path or a later one.
+        A write that resolved the id to the canonical document takes the
+        same lock before it walks again, so it cannot see the working copy
+        in neither place (pinned by ``tests/
+        test_filesystem_document_store.py::TestSecondMove::
+        test_rescan_excludes_the_second_move``).
         """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
@@ -853,7 +871,7 @@ class FilesystemDocumentStore(DocumentStore):
         if destination == path:
             return doc_id
 
-        with doc_lock(path, destination):
+        with doc_lock(path, destination), id_lock(doc_id):
             if not path.exists():
                 raise DocumentNotFound(doc_id)
             if destination.exists():

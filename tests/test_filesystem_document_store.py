@@ -691,6 +691,8 @@ class TestStaleIndexAfterExternalRemoval:
 # index, msg-216 / msg-218 / msg-220 / msg-222 / msg-224)
 # ----------------------------------------------------------------------
 
+import contextlib
+import itertools
 import multiprocessing
 import threading
 
@@ -1162,6 +1164,283 @@ class TestConditionalWrite:
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert dest.read_text(encoding="utf-8") == "someone else's\n"
         assert _working_design(root).exists()
+
+
+class TestSecondMove:
+    """A move of an already-moved working copy (``/moved`` -> ``/moved2``)
+    against a write that resolved the id to the canonical document.
+
+    Thread T-prismind-conditional-write-and-sources-index, msg-312 as
+    revised by msg-314 / msg-316 / msg-318 (Obj-6-1 .. Obj-8-1). The second
+    move locks neither the canonical twin's path nor anything the write
+    locks, so only the id lock keeps the write's rescan from seeing the
+    copy in neither place. ``conditional_same_bytes`` is Obj-6-1: a working
+    copy with the canonical bytes has the canonical revision, so a
+    conditional write is no safer than an unconditional one.
+    """
+
+    MODES = ["unconditional", "conditional_same_bytes"]
+
+    @staticmethod
+    def _fresh(root):
+        return FilesystemDocumentStore(
+            root=str(root), work_root=str(root / "_work"), user_name="test_user"
+        )
+
+    def _moved_once(self, root, same_bytes):
+        """Put a working copy at ``/moved``; return its revision."""
+        twin = _working_design(root)
+        if same_bytes:
+            twin.parent.mkdir(parents=True, exist_ok=True)
+            twin.write_bytes(_canonical_design(root).read_bytes())
+        else:
+            self._fresh(root).write(DESIGN_ID, "v0\n")
+        self._fresh(root).move(
+            DESIGN_ID, project_id="spirrow-docs", folder_path="moved"
+        )
+        moved = root / "_work/spirrow-docs/docs/moved" / twin.name
+        rev = revision_of(moved.read_bytes())
+        if same_bytes:
+            assert rev == revision_of(_canonical_design(root).read_bytes())
+        return rev
+
+    @staticmethod
+    def _copies(root):
+        return list((root / "_work").rglob("docs-infrastructure-design.md"))
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_rescan_excludes_the_second_move(self, root, monkeypatch, mode):
+        """Obj-6-3 / Obj-7-1 / Obj-8-1: M is observed blocked on the id lock
+        while W rescans, and W's rescan ends before M's link starts.
+
+        Only W's first resolution is forced (to canonical: the walk that
+        missed the copy). The rescan and the move run for real. A missing
+        id lock on either side fails here: on M's side M never reaches the
+        probe (sync failure), on W's side the probe takes the lock
+        (``m_not_blocked``).
+        """
+        from spirrow_prismind.integrations import doc_lock as dl
+
+        conditional = mode != "unconditional"
+        rev = self._moved_once(root, same_bytes=conditional)
+        canonical = _canonical_design(root)
+        canonical_before = canonical.read_bytes()
+        store_w, store_m = self._fresh(root), self._fresh(root)
+
+        walk_started = threading.Event()
+        m_reached = threading.Event()
+        m_blocked = threading.Event()
+        m_not_blocked = threading.Event()
+        sync_failures: list = []
+        seq = itertools.count()
+        seq_guard = threading.Lock()
+        marks: dict = {}
+
+        def mark(name):
+            with seq_guard:
+                marks.setdefault(name, next(seq))
+
+        real_index = store_w._index
+
+        def w_index(refresh=False):
+            if not refresh:
+                return real_index(refresh)
+            walk_started.set()
+            # Bounded: only detects that M never reached its probe.
+            if not m_reached.wait(5):
+                sync_failures.append("M never reached the id lock")
+            result = real_index(refresh=True)
+            mark("rescan_end")
+            return result
+
+        monkeypatch.setattr(store_w, "_index", w_index)
+        monkeypatch.setattr(store_w, "_resolve_path", lambda doc_id: canonical)
+
+        real_id_lock = fsds.id_lock
+
+        @contextlib.contextmanager
+        def probed_id_lock(doc_id):
+            if threading.current_thread().name == "M":
+                probe = dl._thread_lock(dl._id_key(doc_id))
+                if probe.acquire(blocking=False):
+                    probe.release()
+                    m_not_blocked.set()
+                else:
+                    m_blocked.set()
+                m_reached.set()
+            with real_id_lock(doc_id):
+                yield
+
+        monkeypatch.setattr(fsds, "id_lock", probed_id_lock)
+
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if threading.current_thread().name == "M":
+                mark("link_start")
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", link)
+
+        results: dict = {}
+
+        def run_w():
+            try:
+                results["W"] = ("ok", store_w.write(
+                    DESIGN_ID, "edit\n",
+                    expected_revision=rev if conditional else None,
+                ))
+            except Exception as e:  # asserted on below
+                results["W"] = (type(e).__name__, e)
+
+        def run_m():
+            if not walk_started.wait(5):
+                results["M"] = ("sync", "W never started its rescan")
+                return
+            try:
+                results["M"] = ("ok", store_m.move(
+                    DESIGN_ID, project_id="spirrow-docs", folder_path="moved2"
+                ))
+            except Exception as e:  # asserted on below
+                results["M"] = (type(e).__name__, e)
+
+        threads = [
+            threading.Thread(target=run_w, name="W"),
+            threading.Thread(target=run_m, name="M"),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert not any(t.is_alive() for t in threads), "deadlock"
+        monkeypatch.undo()
+
+        assert sync_failures == []
+        assert m_blocked.is_set() and not m_not_blocked.is_set()
+        assert marks["rescan_end"] < marks["link_start"], marks
+        assert results["W"][0] == "DocumentNotFound", results
+        assert results["M"] == ("ok", DESIGN_ID), results
+        copies = self._copies(root)
+        assert len(copies) == 1, copies
+        assert copies[0].parent.name == "moved2"
+        assert canonical.read_bytes() == canonical_before
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_second_move_racing_write_in_threads_never_duplicates(
+        self, root, mode
+    ):
+        conditional = mode != "unconditional"
+        rev = self._moved_once(root, same_bytes=conditional)
+        store = self._fresh(root)
+
+        def act(i):
+            if i == 0:
+                return store.move(
+                    DESIGN_ID, project_id="spirrow-docs", folder_path="moved2"
+                )
+            return store.write(
+                DESIGN_ID, "edit\n",
+                expected_revision=rev if conditional else None,
+            )
+
+        results = _run_threads(2, act)
+        assert results[0] == ("ok", DESIGN_ID), results
+        assert results[1][0] in {"ok", "DocumentNotFound"}, results
+        copies = self._copies(root)
+        assert len(copies) == 1, copies
+        assert copies[0].parent.name == "moved2"
+        body = self._fresh(root).read(DESIGN_ID).body
+        assert (body == "edit\n") == (results[1][0] == "ok")
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_second_move_racing_write_across_processes_never_duplicates(
+        self, root, mode
+    ):
+        conditional = mode != "unconditional"
+        rev = self._moved_once(root, same_bytes=conditional)
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        queue = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=workers.move_worker,
+                args=(str(root), DESIGN_ID, "moved2", barrier, queue),
+            ),
+            ctx.Process(
+                target=workers.write_worker,
+                args=(
+                    str(root), DESIGN_ID, rev if conditional else None,
+                    barrier, queue,
+                ),
+            ),
+        ]
+        try:
+            for p in procs:
+                p.start()
+            outcomes = dict(queue.get(timeout=120) for _ in procs)
+            for p in procs:
+                p.join(timeout=60)
+            assert [p.exitcode for p in procs] == [0, 0]
+        finally:
+            # A worker that died before the barrier strands its peer; do
+            # not leave it running past the test.
+            for p in procs:
+                if p.pid is None:  # start() failed; keep its error
+                    continue
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=10)
+        assert outcomes["move"] == "ok", outcomes
+        assert outcomes["write"] in {"ok", "notfound"}, outcomes
+        copies = self._copies(root)
+        assert len(copies) == 1, copies
+        assert copies[0].parent.name == "moved2"
+        body = self._fresh(root).read(DESIGN_ID).body
+        assert (body == "edit\n") == (outcomes["write"] == "ok")
+
+
+def _symlink_or_skip(link, target, directory=False):
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except (OSError, NotImplementedError) as e:
+        pytest.skip(f"cannot create a symlink here: {e}")
+
+
+class TestLockKeySpellings:
+    """Obj-6-2 (msg-314): one working tree opened under two spellings."""
+
+    def test_two_stores_through_two_spellings_lock_the_same_path(
+        self, tmp_path, root, monkeypatch
+    ):
+        from spirrow_prismind.integrations import doc_lock as dl
+
+        alias = tmp_path.parent / (tmp_path.name + "-alias")
+        _symlink_or_skip(alias, tmp_path, directory=True)
+        try:
+            real_store = FilesystemDocumentStore(
+                root=str(root), work_root=str(root / "_work"),
+                user_name="test_user",
+            )
+            alias_store = FilesystemDocumentStore(
+                root=str(alias), work_root=str(alias / "_work"),
+                user_name="test_user",
+            )
+            seen: list = []
+            real_doc_lock = fsds.doc_lock
+
+            def recording_doc_lock(*paths):
+                seen.append(sorted(dl._path_key(p) for p in paths))
+                return real_doc_lock(*paths)
+
+            monkeypatch.setattr(fsds, "doc_lock", recording_doc_lock)
+            real_store.write(DESIGN_ID, "real\n")
+            alias_store.write(DESIGN_ID, "alias\n")
+            assert len(seen) == 2
+            assert seen[0] == seen[1]
+            assert real_store.read(DESIGN_ID).body == "alias\n"
+        finally:
+            # Windows removes a directory symlink with rmdir, POSIX with unlink.
+            (os.rmdir if sys.platform == "win32" else os.unlink)(alias)
 
 
 class TestFrontmatterWrite:
