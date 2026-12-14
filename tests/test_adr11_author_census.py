@@ -360,12 +360,36 @@ class TestUnreadable:
         {},
     ])
     def test_session_partition_fields(self, ns, prefix, record):
+        # In the legacy namespace a non-empty thread is rejected on its own
+        # (test_legacy_record_must_not_carry_a_thread), so drop it there to
+        # keep each fixture failing only for the field it is about.
+        if ns == "legacy" and isinstance(record, dict):
+            record = {k: v for k, v in record.items() if k != "thread"}
         store = _store()
         store.set(f"{prefix}p:u:x", record)
         c = _run(store)
         assert c["complete"] is False
         assert sum(c["unreadable"][ns].values()) == 1
         assert c["sessions"][ns]["records"] == 0
+
+    @pytest.mark.parametrize("record", [
+        {"author": "Bohr"},                                   # round-2 counterexample
+        {"project": "p", "author": "Bohr"},                   # no user
+        {"user": "u", "author": "Bohr"},                      # no project
+        {"project": "", "user": "u", "author": "Bohr"},
+        {"project": "p", "user": None, "author": "Bohr"},
+        {"project": "p", "user": "u", "author": "Bohr", "updated_at": 5},
+        {"project": "p", "user": "u", "author": 7},
+    ])
+    def test_legacy_bad_record_without_thread(self, record):
+        # Isolated legacy fixtures: no thread key at all, so the only reason
+        # to reject is the missing or mistyped field itself.
+        assert "thread" not in record
+        store = _store()
+        store.set("prismind:session:p:u:x", record)
+        c = _run(store)
+        assert c["unreadable"]["legacy"]["bad_record"] == 1
+        assert c["sessions"]["legacy"]["records"] == 0
 
     @pytest.mark.parametrize("record", [
         {"project": "p", "user": "u", "author": "Bohr"},             # thread missing
