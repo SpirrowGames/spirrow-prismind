@@ -24,18 +24,35 @@ needs):
 * duplicates inside one partition (same project, user and thread, legacy
   and thread apart): (i) distinct author strings with one normalised form,
   (ii) distinct author strings the resolver sends to one identity;
-* the unresolved author strings, with record / user counts.
+* the unresolved author strings, with record / user counts;
+* unreadable records: a key that was listed but whose entry then could not
+  be read as a record (gone, empty, not JSON, not an object, or missing a
+  field the census needs) is counted per namespace and reason, never
+  dropped silently. Any such record marks the census ``complete: false``
+  and makes the command exit with status 3 after printing the report
+  (``tests/test_adr11_author_census.py::TestUnreadable``), because a census
+  of the readable subset is not a census of the store.
+
+``updated_at`` and the reference time are compared as aware datetimes; a
+naive value is read as local time. A timestamp later than the reference
+time counts as ``unknown``, not as recent
+(``tests/test_adr11_author_census.py::TestRecency``).
 
 Users are written as ``user#1``, ``user#2`` ... unless named with
-``--keep-user``. Project names, raw timestamps and session contents are
-never printed.
+``--keep-user``; a generated label never equals a kept name
+(``tests/test_adr11_author_census.py::TestOutputScope::test_pseudonym_skips_kept_name``).
+Project names, raw timestamps and session contents are never printed. In
+the Markdown report every stored string is written through ``md_name``,
+which quotes it, escapes Markdown punctuation and control characters, and
+keeps every space visible (``tests/test_adr11_author_census.py::TestMarkdownNames``).
 
 The store is only read: ``list_keys`` and ``get``, through
 ``ReadOnlyStore``, which has no other method
 (``tests/test_adr11_author_census.py::test_census_reads_through_get_and_list_keys_only``).
 It talks to the memory server backend directly, not through
 ``MemoryClient``, so the local fallback cache is neither read nor rewritten,
-and it stops with exit status 2 when the server is unreachable.
+and it stops with exit status 2 when the server is unreachable
+(``tests/test_adr11_author_census.py::test_main_exits_2_without_reading_when_server_unreachable``).
 
     python scripts/adr11_author_census.py --config config.toml --keep-user sgadmin
 """
@@ -45,10 +62,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -68,8 +87,10 @@ from spirrow_prismind.partition_resolver import (
 IDENTITY_KEY_PREFIX = "prismind:identity:"
 RECENT_DAYS = 30
 CLASSES = ("exact", "normalized", "alias", "unresolved", "collision")
+UNREADABLE_REASONS = ("missing", "empty", "not_json", "not_object", "bad_record")
 BUCKETS = ("recent", "older", "unknown")
 NAMESPACES = (("legacy", SESSION_KEY_PREFIX), ("thread", THREAD_SESSION_KEY_PREFIX))
+EXIT_INCOMPLETE = 3
 
 
 class ReadOnlyStore:
@@ -85,20 +106,30 @@ class ReadOnlyStore:
         return self._store.list_keys(prefix)
 
 
-def _decode(raw: Any) -> Optional[dict]:
+def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
+    """Return ``(record, None)`` or ``(None, reason)`` for a listed key.
+
+    ``reason`` is one of ``UNREADABLE_REASONS`` except ``bad_record``, which
+    the caller decides once it knows what kind of record it expected.
+    """
+    entry = store.get(key)
+    if entry is None:
+        return None, "missing"
+    raw = entry.value
+    if raw is None or raw == "" or raw == {}:
+        return None, "empty"
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except json.JSONDecodeError:
-            return None
-    return raw if isinstance(raw, dict) else None
+            return None, "not_json"
+    if not isinstance(raw, dict):
+        return None, "not_object"
+    return raw, None
 
 
-def _load(store: Any, key: str) -> Optional[dict]:
-    entry = store.get(key)
-    if entry is None or not entry.value:
-        return None
-    return _decode(entry.value)
+def _str_fields(data: dict, names: Iterable[str]) -> bool:
+    return all(isinstance(data.get(n, ""), str) for n in names)
 
 
 class _IdentityView:
@@ -111,16 +142,45 @@ class _IdentityView:
         return list(self._by_user.get(user, []))
 
 
-def _bucket(updated_at: str, now: datetime) -> str:
-    if not updated_at:
+def _aware(t: datetime) -> datetime:
+    """``t`` as an aware datetime; a naive ``t`` is read as local time."""
+    return t if t.tzinfo is not None else t.astimezone()
+
+
+def _bucket(updated_at: Any, now: datetime) -> str:
+    """``recent`` (0 to ``RECENT_DAYS`` days old, both ends included),
+    ``older``, or ``unknown`` (empty, unparsable, or later than ``now``)."""
+    if not updated_at or not isinstance(updated_at, str):
         return "unknown"
     try:
-        t = datetime.fromisoformat(updated_at)
+        t = _aware(datetime.fromisoformat(updated_at))
     except ValueError:
         return "unknown"
-    if t.tzinfo is not None:
-        t = t.astimezone().replace(tzinfo=None)
-    return "recent" if now - t <= timedelta(days=RECENT_DAYS) else "older"
+    age = _aware(now) - t
+    if age < timedelta(0):
+        return "unknown"
+    return "recent" if age <= timedelta(days=RECENT_DAYS) else "older"
+
+
+def _pseudonyms(users: Sequence[str], keep: set[str]) -> dict[str, str]:
+    """Map each user to itself if kept, else to the next free ``user#N``.
+
+    Kept names are reserved first, so a generated label never equals a kept
+    name and two users never share a label.
+    """
+    taken = {u for u in users if u in keep}
+    out: dict[str, str] = {}
+    n = 0
+    for u in users:
+        if u in keep:
+            out[u] = u
+            continue
+        n += 1
+        while f"user#{n}" in taken:
+            n += 1
+        out[u] = f"user#{n}"
+        taken.add(out[u])
+    return out
 
 
 def _classify(view: _IdentityView, user: str, author: str) -> tuple[str, Optional[str]]:
@@ -151,28 +211,43 @@ def run_census(
     keep_users: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Read ``store`` and return the census as a JSON-ready dict."""
-    now = now or datetime.now()
+    now = now or datetime.now(timezone.utc)
     keep = set(keep_users)
+    unreadable: dict[str, dict[str, int]] = {
+        ns: dict.fromkeys(UNREADABLE_REASONS, 0)
+        for ns in ("identity",) + tuple(ns for ns, _ in NAMESPACES)
+    }
 
     by_user: dict[str, list[Identity]] = defaultdict(list)
     for key in store.list_keys(IDENTITY_KEY_PREFIX):
-        data = _load(store, key)
-        if data is None:
+        data, reason = _load(store, key)
+        if data is not None and not (
+            _str_fields(data, ("user", "identity_name"))
+            and data.get("user") and data.get("identity_name")
+        ):
+            reason = "bad_record"
+        if reason is not None:
+            unreadable["identity"][reason] += 1
             continue
         ident = Identity.from_dict(data)
-        if ident.user and ident.identity_name:
-            by_user[ident.user].append(ident)
+        by_user[ident.user].append(ident)
     view = _IdentityView(by_user)
 
     sessions: list[tuple[str, SessionState]] = []
     for ns, prefix in NAMESPACES:
         for key in store.list_keys(prefix):
-            data = _load(store, key)
-            if data is not None:
-                sessions.append((ns, SessionState.from_dict(data)))
+            data, reason = _load(store, key)
+            if data is not None and not _str_fields(
+                data, ("project", "user", "author", "thread", "updated_at")
+            ):
+                reason = "bad_record"
+            if reason is not None:
+                unreadable[ns][reason] += 1
+                continue
+            sessions.append((ns, SessionState.from_dict(data)))
 
     users = sorted(set(by_user) | {s.user for _, s in sessions})
-    alias_of = {u: (u if u in keep else f"user#{i}") for i, u in enumerate(users, 1)}
+    alias_of = _pseudonyms(users, keep)
 
     identity_collisions = []
     for user in sorted(by_user):
@@ -230,6 +305,8 @@ def run_census(
             pairs[(ns, "resolved", tuple(sorted(g)), c)] += 1
 
     return {
+        "complete": not any(sum(r.values()) for r in unreadable.values()),
+        "unreadable": unreadable,
         "recent_days": RECENT_DAYS,
         "identities": {
             "users": len(by_user),
@@ -260,15 +337,58 @@ def run_census(
     }
 
 
+_MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")
+
+
+def md_name(s: str) -> str:
+    """One Markdown-safe, lossless-to-the-eye rendering of a stored string.
+
+    The string is double-quoted; ``"`` and ``\\`` are backslash-escaped,
+    newline / tab / CR become ``\\n`` / ``\\t`` / ``\\r``, and any other
+    control, format, separator or unassigned code point (other than an
+    ordinary space) becomes ``\\uXXXX``. Then every ASCII punctuation
+    character is backslash-escaped for Markdown (so ``|`` cannot split a
+    table cell and a backtick cannot open a code span), and every space is
+    written as ``&nbsp;`` so leading, trailing and repeated spaces survive
+    rendering. Pinned by
+    ``tests/test_adr11_author_census.py::TestMarkdownNames``.
+    """
+    out = []
+    for ch in s:
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch != " " and unicodedata.category(ch)[0] in ("C", "Z"):
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    quoted = '"' + "".join(out) + '"'
+    return _MD_PUNCT.sub(r"\\\1", quoted).replace(" ", "&nbsp;")
+
+
 def render_markdown(c: dict[str, Any]) -> str:
-    lines = [f"### identities ({c['identities']['users']} users, "
-             f"{c['identities']['identities']} identities)", "",
-             "| kind | collisions |", "|---|---|"]
+    lines: list[str] = []
+    if not c["complete"]:
+        lines += ["**INCOMPLETE: some listed records could not be read; the counts "
+                  "below cover only the readable ones.**", "",
+                  "| namespace | " + " | ".join(UNREADABLE_REASONS) + " |",
+                  "|---|" + "---|" * len(UNREADABLE_REASONS)]
+        for ns, r in c["unreadable"].items():
+            lines.append(f"| {ns} | " + " | ".join(str(r[k]) for k in UNREADABLE_REASONS) + " |")
+        lines.append("")
+    lines += [f"### identities ({c['identities']['users']} users, "
+              f"{c['identities']['identities']} identities)", "",
+              "| kind | collisions |", "|---|---|"]
     for kind, n in c["identities"]["collisions"].items():
         lines.append(f"| {kind} | {n} |")
     for d in c["identities"]["collision_detail"]:
-        lines.append(f"- {d['user']} `{d['key']}` ({d['kind']}): "
-                     + ", ".join(f"`{n}`" for n in d["names"]))
+        lines.append(f"- {md_name(d['user'])} {md_name(d['key'])} ({d['kind']}): "
+                     + ", ".join(md_name(n) for n in d["names"]))
     days = c["recent_days"]
     for ns, t in c["sessions"].items():
         lines += ["", f"### sessions: {ns} ({t['records']} records)", "",
@@ -283,14 +403,14 @@ def render_markdown(c: dict[str, Any]) -> str:
         lines.append(f"| {ns} | {d['normalized_groups']} | {d['normalized_partitions']} "
                      f"| {d['resolved_groups']} | {d['resolved_partitions']} |")
     for d in c["duplicate_detail"]:
-        target = f" -> `{d['canonical']}`" if d["canonical"] else ""
+        target = f" -> {md_name(d['canonical'])}" if d["canonical"] else ""
         lines.append(f"- {d['namespace']} ({d['rule']}): "
-                     + ", ".join(f"`{a}`" for a in d["authors"])
+                     + ", ".join(md_name(a) for a in d["authors"])
                      + f"{target} in {d['partitions']} partition(s)")
     lines += ["", "### unresolved authors", "",
               f"| namespace | author | records | users | <= {days}d |", "|---|---|---|---|---|"]
     for r in c["unresolved_authors"]:
-        lines.append(f"| {r['namespace']} | `{r['author']}` | {r['records']} "
+        lines.append(f"| {r['namespace']} | {md_name(r['author'])} | {r['records']} "
                      f"| {r['users']} | {r['recent']} |")
     return "\n".join(lines) + "\n"
 
@@ -335,6 +455,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(census, ensure_ascii=False, indent=2))
     else:
         print(render_markdown(census), end="")
+    if not census["complete"]:
+        print("census incomplete: some listed records could not be read", file=sys.stderr)
+        return EXIT_INCOMPLETE
     return 0
 
 
