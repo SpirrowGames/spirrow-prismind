@@ -40,7 +40,7 @@ time counts as ``unknown``, not as recent
 
 Users are written as ``user#1``, ``user#2`` ... unless named with
 ``--keep-user``; a generated label never equals a kept name
-(``tests/test_adr11_author_census.py::TestOutputScope::test_pseudonym_skips_kept_name``).
+(``tests/test_adr11_author_census.py::TestPseudonyms::test_pseudonym_skips_kept_name``).
 Project names, raw timestamps and session contents are never printed. In
 the Markdown report every stored string is written through ``md_name``,
 which quotes it, escapes Markdown punctuation and control characters, and
@@ -116,7 +116,7 @@ def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
     if entry is None:
         return None, "missing"
     raw = entry.value
-    if raw is None or raw == "" or raw == {}:
+    if raw is None or raw == "":
         return None, "empty"
     if isinstance(raw, str):
         try:
@@ -125,11 +125,41 @@ def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
             return None, "not_json"
     if not isinstance(raw, dict):
         return None, "not_object"
+    if not raw:  # ``{}`` stored natively or as the string "{}"
+        return None, "empty"
     return raw, None
 
 
-def _str_fields(data: dict, names: Iterable[str]) -> bool:
-    return all(isinstance(data.get(n, ""), str) for n in names)
+def _required(data: dict, names: Iterable[str]) -> bool:
+    """Every field in ``names`` is present and a non-empty string."""
+    return all(isinstance(data.get(n), str) and data.get(n) for n in names)
+
+
+def _optional(data: dict, names: Iterable[str]) -> bool:
+    """Every field in ``names`` is absent, ``None`` or a string."""
+    return all(data.get(n) is None or isinstance(data.get(n), str) for n in names)
+
+
+def _identity_ok(data: dict) -> bool:
+    return _required(data, ("user", "identity_name"))
+
+
+def _session_ok(ns: str, data: dict) -> bool:
+    """Whether a session record names its partition.
+
+    Both namespaces need ``project`` and ``user``. A thread record also
+    needs ``thread`` and ``author`` (``validate_session_partition``); a
+    legacy record must not carry a thread, and its ``author`` may be empty
+    (the default context). ``updated_at`` is optional. Pinned by
+    ``tests/test_adr11_author_census.py::TestUnreadable::test_session_partition_fields``.
+    """
+    if not _required(data, ("project", "user")):
+        return False
+    if not _optional(data, ("author", "thread", "updated_at")):
+        return False
+    if ns == "thread":
+        return _required(data, ("thread", "author"))
+    return not data.get("thread")
 
 
 class _IdentityView:
@@ -221,10 +251,7 @@ def run_census(
     by_user: dict[str, list[Identity]] = defaultdict(list)
     for key in store.list_keys(IDENTITY_KEY_PREFIX):
         data, reason = _load(store, key)
-        if data is not None and not (
-            _str_fields(data, ("user", "identity_name"))
-            and data.get("user") and data.get("identity_name")
-        ):
+        if data is not None and not _identity_ok(data):
             reason = "bad_record"
         if reason is not None:
             unreadable["identity"][reason] += 1
@@ -237,9 +264,7 @@ def run_census(
     for ns, prefix in NAMESPACES:
         for key in store.list_keys(prefix):
             data, reason = _load(store, key)
-            if data is not None and not _str_fields(
-                data, ("project", "user", "author", "thread", "updated_at")
-            ):
+            if data is not None and not _session_ok(ns, data):
                 reason = "bad_record"
             if reason is not None:
                 unreadable[ns][reason] += 1
@@ -346,7 +371,9 @@ def md_name(s: str) -> str:
     The string is double-quoted; ``"`` and ``\\`` are backslash-escaped,
     newline / tab / CR become ``\\n`` / ``\\t`` / ``\\r``, and any other
     control, format, separator or unassigned code point (other than an
-    ordinary space) becomes ``\\uXXXX``. Then every ASCII punctuation
+    ordinary space) becomes a fixed-width escape: ``\\uXXXX`` inside the
+    Basic Multilingual Plane, ``\\UXXXXXXXX`` above it, so no escape can run
+    into the character after it. Then every ASCII punctuation
     character is backslash-escaped for Markdown (so ``|`` cannot split a
     table cell and a backtick cannot open a code span), and every space is
     written as ``&nbsp;`` so leading, trailing and repeated spaces survive
@@ -364,7 +391,8 @@ def md_name(s: str) -> str:
         elif ch == "\r":
             out.append("\\r")
         elif ch != " " and unicodedata.category(ch)[0] in ("C", "Z"):
-            out.append(f"\\u{ord(ch):04x}")
+            cp = ord(ch)
+            out.append(f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}")
         else:
             out.append(ch)
     quoted = '"' + "".join(out) + '"'

@@ -344,6 +344,63 @@ class TestUnreadable:
         assert sum(c["unreadable"][other].values()) == 0
         assert c["sessions"]["legacy"]["records"] == 1
 
+    @pytest.mark.parametrize("ns,prefix", [
+        ("legacy", "prismind:session:"),
+        ("thread", "prismind:thread_session:"),
+    ])
+    @pytest.mark.parametrize("record", [
+        {"author": "Bohr", "thread": "T-1"},                          # no project / user
+        {"project": "p", "author": "Bohr", "thread": "T-1"},          # no user
+        {"user": "u", "author": "Bohr", "thread": "T-1"},             # no project
+        {"project": "", "user": "u", "author": "Bohr", "thread": "T-1"},
+        {"project": "p", "user": None, "author": "Bohr", "thread": "T-1"},
+        {"project": "p", "user": "u", "author": "Bohr", "thread": "T-1",
+         "updated_at": 5},
+        "{}",
+        {},
+    ])
+    def test_session_partition_fields(self, ns, prefix, record):
+        store = _store()
+        store.set(f"{prefix}p:u:x", record)
+        c = _run(store)
+        assert c["complete"] is False
+        assert sum(c["unreadable"][ns].values()) == 1
+        assert c["sessions"][ns]["records"] == 0
+
+    @pytest.mark.parametrize("record", [
+        {"project": "p", "user": "u", "author": "Bohr"},             # thread missing
+        {"project": "p", "user": "u", "author": "", "thread": "T-1"},  # author empty
+    ])
+    def test_thread_record_needs_thread_and_author(self, record):
+        store = _store()
+        store.set("prismind:thread_session:p:u:x", record)
+        c = _run(store)
+        assert c["unreadable"]["thread"]["bad_record"] == 1
+
+    def test_legacy_record_must_not_carry_a_thread(self):
+        store = _store()
+        store.set("prismind:session:p:u:x",
+                  {"project": "p", "user": "u", "author": "Bohr", "thread": "T-1"})
+        assert _run(store)["unreadable"]["legacy"]["bad_record"] == 1
+
+    @pytest.mark.parametrize("record", [
+        {"project": "p", "user": "u"},                                 # default context
+        {"project": "p", "user": "u", "author": "", "thread": None,
+         "updated_at": None},
+        {"project": "p", "user": "u", "author": "Bohr", "thread": ""},
+    ])
+    def test_legacy_optional_fields_may_be_absent_or_empty(self, record):
+        store = _store()
+        store.set("prismind:session:p:u:x", record)
+        c = _run(store)
+        assert c["complete"] is True
+        assert c["sessions"]["legacy"]["records"] == 1
+
+    def test_serialized_empty_identity_is_empty(self):
+        store = _store()
+        store.set(f"{IDENTITY_PREFIX}u:x", "{}")
+        assert _run(store)["unreadable"]["identity"]["empty"] == 1
+
     def test_entry_missing_after_enumeration(self):
         class _Vanishing(MockMemoryClient):
             def get(self, key):
@@ -427,6 +484,8 @@ class TestMarkdownNames:
         ("bohr_main", '\\"bohr\\_main\\"'),
         ("a b", '\\"a\\\\u00a0b\\"'),
         ("a​b", '\\"a\\\\u200bb\\"'),
+        ("\U000e0001", '\\"\\\\U000e0001\\"'),
+        ("\ue0001", '\\"\\\\ue0001\\"'),
         ('q"\\', '\\"q\\\\\\"\\\\\\\\\\"'),
         ("ボーア", '\\"ボーア\\"'),
     ])
@@ -434,7 +493,8 @@ class TestMarkdownNames:
         assert census_mod.md_name(name) == expected
 
     def test_distinct_names_render_distinctly(self):
-        names = ["Bohr", " Bohr", "Bohr ", "Bohr  x", "Bohr x", "Bohr x", "Bohr\tx"]
+        names = ["Bohr", " Bohr", "Bohr ", "Bohr  x", "Bohr x", "Bohr x", "Bohr\tx",
+                 "\U000e0001", "\ue0001"]
         assert len({census_mod.md_name(n) for n in names}) == len(names)
 
     @staticmethod
@@ -537,8 +597,11 @@ class _McpDouble(_FakeBackend):
 def test_main_success_over_backend(tmp_path, capsys, protocol, used, unused, fmt):
     import json as _json
 
+    # No timestamp: the bucket is "unknown" whatever the real clock says
+    # (main() uses the live clock; TestRecency covers bucket selection).
     seed = _store(identities=[("u", "Bohr")],
-                  sessions=[dict(project="p", user="u", author="bohr_main")])
+                  sessions=[dict(project="p", user="u", author="bohr_main",
+                                 updated_at="")])
     _FakeBackend.instances = []
     _FakeBackend.storage = dict(seed._storage)
     cfg = tmp_path / "config.toml"
@@ -564,9 +627,10 @@ def test_main_success_over_backend(tmp_path, capsys, protocol, used, unused, fmt
     if fmt == "json":
         c = _json.loads(out)
         assert c["complete"] is True
-        assert sum(c["sessions"]["legacy"]["classes"]["alias"].values()) == 1
+        assert c["sessions"]["legacy"]["classes"]["alias"] == {
+            "recent": 0, "older": 0, "unknown": 1}
     else:
-        assert "| alias | 1 | 0 | 0 |" in out
+        assert "| alias | 0 | 0 | 1 |" in out
 
 
 def test_main_exits_3_on_incomplete_census_after_printing(tmp_path, capsys):
