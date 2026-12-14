@@ -30,7 +30,6 @@ from ..models import (
     UpsertIdentityResult,
 )
 from ..integrations.memory_client import (
-    EmbodimentValueError,  # noqa: F401  re-exported for callers of these tools
     validate_embodiment,
     validate_session_partition,
 )
@@ -344,7 +343,7 @@ class SessionTools:
             EndSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
-        # Before any store access; raises EmbodimentValueError (pinned by
+        # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)
         user = part.user
@@ -454,7 +453,7 @@ class SessionTools:
             SaveSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
-        # Before any store access; raises EmbodimentValueError (pinned by
+        # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)
         user = part.user
@@ -546,7 +545,7 @@ class SessionTools:
             SaveSessionResult
         """
         part = self._resolve_partition(user, author, thread, for_start=False)
-        # Before any store access; raises EmbodimentValueError (pinned by
+        # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)
         user = part.user

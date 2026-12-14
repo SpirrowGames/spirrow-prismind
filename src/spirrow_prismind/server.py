@@ -196,7 +196,7 @@ TOOLS = [
     # Session Management
     Tool(
         name="start_session",
-        description="Start a session and load saved state. Uses current project if project is not specified. Specify 'author' to restore a specific context-author/role partition. Optionally declare 'embodiment' (ADR-2026-05-29-12 self-declared runtime form) to record on the loaded SessionState.",
+        description="Start a session and load saved state. Uses current project if project is not specified. Specify 'author' to restore a specific context-author/role partition. Optionally declare 'embodiment' (ADR-2026-05-29-12 self-declared runtime form); it is validated against the allowed values but not recorded by start_session (declare it on end_session / save_session / update_session_progress to record it).",
         inputSchema={
             "type": "object",
             "properties": {
@@ -215,7 +215,7 @@ TOOLS = [
                 "embodiment": {
                     "type": ["string", "null"],
                     "enum": [*EMBODIMENT_VALUES, None],
-                    "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; recorded on SessionState if supplied.",
+                    "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; validated but not recorded by start_session.",
                 },
             },
         },

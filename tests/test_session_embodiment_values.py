@@ -188,6 +188,22 @@ class TestDuetAppRoundTrip:
         ctx = tools.start_session(project=PROJECT, author=AUTHOR, thread="T-x")
         assert ctx.thread_state == "found"
 
+    @pytest.mark.parametrize("value", UNKNOWN_VALUES, ids=UNKNOWN_IDS)
+    def test_legacy_record_with_refused_value_stays_readable(self, tools, store, value):
+        # A record stored before run-time validation, by a direct caller,
+        # may hold a value validate_embodiment now refuses. Reading it must
+        # still succeed and keep the stored value as it was.
+        tools.save_session(project=PROJECT, author=AUTHOR, embodiment="duet_app")
+        key = session_sets(store)[-1]
+        raw = dict(store.get(key).value)
+        raw["embodiment"] = value
+        store.set(key, raw)
+
+        assert SessionState.from_dict(raw).embodiment == value
+        assert stored_state(store).embodiment == value
+        ctx = tools.start_session(project=PROJECT, author=AUTHOR)
+        assert ctx.project == PROJECT
+
 
 # --------------------------------------------------------------------------
 # 3 — unknown values are refused, before any session key is written
@@ -255,3 +271,24 @@ class TestStartSessionRefusesUnknown:
         })
 
         assert resp["success"] is True
+
+    @pytest.mark.parametrize("value", [*EMBODIMENT_VALUES])
+    def test_declared_value_is_validated_but_not_recorded(self, server, tools, store, value):
+        tools.save_session(
+            project=PROJECT, author=AUTHOR, embodiment="terminal_coding_agent",
+        )
+        store.calls.clear()
+
+        resp = call(server, "start_session", {
+            "project": PROJECT, "author": AUTHOR, "embodiment": value,
+        })
+
+        assert resp["success"] is True
+        assert session_sets(store) == []
+        assert stored_state(store).embodiment == "terminal_coding_agent"
+
+    def test_schema_does_not_promise_recording(self):
+        tool = next(t for t in TOOLS if t.name == "start_session")
+        prop = tool.inputSchema["properties"]["embodiment"]["description"]
+        assert "not recorded" in prop
+        assert "not recorded" in tool.description
