@@ -25,6 +25,7 @@ from .google_drive import (
 from .google_sheets import GoogleSheetsClient
 from .memory_client import (
     EMBODIMENT_VALUES,
+    EmbodimentValueError,
     HUMAN_IDENTITY_NAMES,
     INDEPENDENCE_CLASS_VALUES,
     CurrentProject,
@@ -75,6 +76,7 @@ __all__ = [
     # Memory
     "CurrentProject",
     "EMBODIMENT_VALUES",
+    "EmbodimentValueError",
     "HUMAN_IDENTITY_NAMES",
     "INDEPENDENCE_CLASS_VALUES",
     "Identity",

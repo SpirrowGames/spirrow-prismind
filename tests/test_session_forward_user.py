@@ -13,8 +13,13 @@ Scope B (human ruling msg-338, design msg-360 / msg-362):
   non-string, ``""``, whitespace only, containing ``:``) is refused, never
   replaced by the default.
 
-Every test except U8f runs through ``PrismindServer._handle_tool_call`` so a
-missing dispatcher line fails it. The store and fixtures are the ones of
+The behavioural tests run through ``PrismindServer._handle_tool_call`` so a
+missing dispatcher line fails them. The exceptions are the method-level tests
+(``test_method_level_none_still_means_omitted``,
+``TestU4bMatchingUserKeepsTracking::test_direct_method_caller_keeps_tracking``
+and ``test_u8f_mismatch_stops_at_the_single_resolution``), which call
+``SessionTools`` directly, and the U6 schema tests, which inspect ``TOOLS``.
+The store and fixtures are the ones of
 ``tests/test_session_thread_partition.py``.
 """
 
@@ -175,6 +180,51 @@ class TestU4ExplicitUserNotSticky:
         assert tools._current_project is None
         assert tools._session_start is None
         assert not [k for op, k in store.calls if op == "set"]
+
+
+# --------------------------------------------------------------------------
+# U4b — a caller-sent user equal to the server user keeps session tracking
+# (PR #49 gate round 1, objection 2), and direct method callers are unchanged
+# --------------------------------------------------------------------------
+
+PROJECT_B = "projB"
+
+
+def _key_project(key: str) -> str:
+    if key.startswith(THREAD_PREFIX):
+        return _split_thread_key(key)["project"]
+    return key[len(LEGACY_PREFIX):].split(":")[0]
+
+
+class TestU4bMatchingUserKeepsTracking:
+    def test_matching_user_tracks_like_omission(self, server, store, tools):
+        out = call(server, "start_session", {"project": PROJECT, "user": DEFAULT_USER})
+
+        assert out["success"] is True
+        assert tools._current_user == DEFAULT_USER
+        assert tools._current_project == PROJECT
+        assert tools._session_start is not None
+        assert [k for op, k in store.calls if op == "set"], "pointer not written"
+
+    def test_a_then_b_with_matching_user_then_project_omitting_write_targets_b(
+        self, server, store, tools
+    ):
+        tools.project_tools.registered.add(PROJECT_B)
+        call(server, "start_session", {"project": PROJECT})
+        call(server, "start_session", {"project": PROJECT_B, "user": DEFAULT_USER})
+        store.calls.clear()
+
+        out = call(server, "save_session", {"summary": "s"})
+
+        assert out["success"] is True
+        written = store.session_keys("set")
+        assert written and all(_key_project(k) == PROJECT_B for k in written)
+
+    def test_direct_method_caller_keeps_tracking(self, tools, store):
+        tools.start_session(project=PROJECT, user=OTHER_USER)
+
+        assert tools._current_user == OTHER_USER
+        assert tools._current_project == PROJECT
 
 
 # --------------------------------------------------------------------------

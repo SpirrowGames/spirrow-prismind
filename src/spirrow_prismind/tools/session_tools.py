@@ -29,7 +29,10 @@ from ..models import (
     UpdateSummaryResult,
     UpsertIdentityResult,
 )
-from ..integrations.memory_client import validate_session_partition
+from ..integrations.memory_client import (
+    validate_embodiment,
+    validate_session_partition,
+)
 from ..partition_resolver import resolve_partition
 from ..models.session import (
     THREAD_STATE_FOUND,
@@ -197,6 +200,8 @@ class SessionTools:
         user: Optional[str] = None,
         author: Optional[str] = None,
         thread: Optional[str] = None,
+        *,
+        user_from_caller: bool = False,
     ) -> SessionContext:
         """Start a session and load saved state.
 
@@ -209,19 +214,29 @@ class SessionTools:
                 ``thread_state``; an unwritten thread answers ``none`` with an
                 empty state and is not filled from the author-level record.
 
-        An explicit ``user`` affects only this call: it is checked by
-        ``validate_explicit_user``, and the call neither records it as the
-        server's current user nor writes that user's current-project pointer,
-        so a later save without ``user`` still lands under the server-resolved
-        user (``tests/test_session_forward_user.py::TestU4ExplicitUserNotSticky``).
+            user_from_caller: ``True`` when ``user`` came from an MCP caller
+                (the dispatcher sets it). Direct Python callers leave it
+                ``False`` and keep the behaviour they had before F1.
+
+        With ``user_from_caller`` set, a non-``None`` ``user`` is checked by
+        ``validate_explicit_user`` before any store access. If it differs from
+        the user a start without ``user`` resolves (the configured
+        ``user_name``), the call is a read only: it neither records that user
+        as the server's current user, nor the project or start time, nor
+        writes that user's current-project pointer, so a later save without
+        ``user`` still lands under the server-resolved user
+        (``tests/test_session_forward_user.py::TestU4ExplicitUserNotSticky``).
+        A caller-sent user equal to ``user_name`` tracks the session exactly
+        as an omitted one does
+        (``tests/test_session_forward_user.py::TestU4bMatchingUserKeepsTracking``).
 
         Returns:
             SessionContext with loaded state and recommendations
         """
-        explicit_user = user is not None
-        if explicit_user:
+        if user_from_caller and user is not None:
             validate_explicit_user(user)
         part = self._resolve_partition(user, author, thread, for_start=True)
+        track = not (user_from_caller and part.user != self.user_name)
         user = part.user
         author = part.author
         threaded = bool(part.thread)
@@ -302,7 +317,7 @@ class SessionTools:
         )
         
         started_at = datetime.now()
-        if not explicit_user:
+        if track:
             # Track session
             self._session_start = started_at
             self._current_project = project
@@ -395,6 +410,9 @@ class SessionTools:
         part = self._resolve_partition(
             user, author, thread, for_start=False, require_user=require_user
         )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -509,6 +527,9 @@ class SessionTools:
         part = self._resolve_partition(
             user, author, thread, for_start=False, require_user=require_user
         )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -605,6 +626,9 @@ class SessionTools:
         part = self._resolve_partition(
             user, author, thread, for_start=False, require_user=require_user
         )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
