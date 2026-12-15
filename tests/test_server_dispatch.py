@@ -759,7 +759,9 @@ class TestCheckDocumentLinksDispatch:
 
 
 class TestFindWikiBySourceDispatch:
-    """R1: find_wiki_by_source reaches CatalogTools; MCP end to end."""
+    """R1: find_wiki_by_source reaches CatalogTools; handler-to-filesystem
+    integration through ``_handle_tool_call`` (MCP transport and
+    protocol-level request validation are not exercised)."""
 
     def test_dispatch_forwards_arguments(self):
         server, catalog = _make_server_with_mock_catalog()

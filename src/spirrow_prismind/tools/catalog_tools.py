@@ -588,7 +588,7 @@ class CatalogTools:
             **result,
             "message": (
                 f"{len(result['matches'])} 件の出典が一致しました"
-                f"（索引に入れなかった項目 {len(result['skipped'])} 件）。"
+                f"（出典に関する報告 {len(result['skipped'])} 件）。"
             ),
         }
 

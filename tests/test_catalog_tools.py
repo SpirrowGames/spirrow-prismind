@@ -823,6 +823,29 @@ class TestFindWikiBySource:
         }
         assert r["skipped"] == []
 
+    def test_message_counts_diagnostics_not_unindexed_items(
+        self, tools, tmp_path
+    ):
+        # gate round 1, objection 1: a repeated key keeps both items
+        # indexed, so the message must not call it an unindexed item.
+        (tmp_path / "root" / "spirrow-docs" / "docs" / "wiki-dup.md").write_text(
+            "---\nid: platform:wiki-dup\ntype: wiki\nsources:\n"
+            "  - {key: s1, kind: thread, project: spirrow-magickit, "
+            "thread_id: T-dup}\n"
+            "  - {key: s1, kind: thread, project: spirrow-magickit, "
+            "thread_id: T-dup2}\n---\n",
+            encoding="utf-8",
+        )
+        r = tools.find_wiki_by_source(
+            kind="thread", project="spirrow-magickit", thread_id="T-dup"
+        )
+        assert self._ids(r) == ["platform:wiki-dup"]
+        assert [s["reason"] for s in r["skipped"]] == [
+            "duplicate_key_citation_disabled"
+        ]
+        assert "出典に関する報告 1 件" in r["message"]
+        assert "索引に入れなかった" not in r["message"]
+
     def test_working_copy_shadows_canonical(self, tools):
         r = tools.find_wiki_by_source(
             kind="thread", project="spirrow-magickit", thread_id="T-old"
@@ -874,6 +897,10 @@ class TestFindWikiBySource:
                  "thread_id": "T-a", "msg_id": ""},
                 "msg_id",
             ),
+            ({"kind": "knowledge", "id": "42", "project": "spirrow-magickit",
+              "thread_id": "T-a"}, "kind: thread"),
+            ({"kind": "thread", "project": "spirrow-magickit",
+              "thread_id": "T-a", "id": "42"}, "kind: knowledge"),
         ],
     )
     def test_bad_query_is_refused_before_scanning(

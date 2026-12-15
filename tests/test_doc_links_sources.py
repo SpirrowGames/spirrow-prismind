@@ -298,6 +298,8 @@ class TestFindBySource:
             body="A. (src: s1#msg-10)\n",
         )
         assert ids(find([d], msg_id="msg-20")) == []
+        # last_msg_id itself is a scan boundary, not a citation
+        assert ids(find([d], msg_id="msg-30")) == []
 
     def test_5_without_msg_id_every_item_is_a_candidate(self):
         d = wiki("p:wiki-a", [thread_item("s1")], body="no citation here\n")
@@ -381,6 +383,17 @@ class TestFindBySource:
              "msg_id"),
             ({"kind": "thread", "project": "P", "thread_id": "T",
               "include_dead": "false"}, "include_dead"),
+            # arguments of the other kind (gate round 1, objection 2)
+            ({"kind": "thread", "project": "P", "thread_id": "T",
+              "knowledge_id": "42"}, "id"),
+            ({"kind": "thread", "project": "P", "thread_id": "T",
+              "knowledge_id": ""}, "id"),
+            ({"kind": "knowledge", "knowledge_id": "42", "project": "P"},
+             "project"),
+            ({"kind": "knowledge", "knowledge_id": "42", "thread_id": "T"},
+             "thread_id"),
+            ({"kind": "knowledge", "knowledge_id": "42", "msg_id": ""},
+             "msg_id"),
         ],
     )
     def test_bad_query_is_refused(self, query, needle):

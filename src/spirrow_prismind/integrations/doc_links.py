@@ -609,9 +609,6 @@ def duplicate_source_keys(frontmatter: dict[str, Any]) -> list[dict[str, Any]]:
 # both carry ``s1``. ``key`` joins a body ``(src: sK#msg-N)`` to its item.
 # No persistent index: it is rebuilt from the documents on every call.
 
-# §6.2: ``kind`` is a closed set.
-SOURCE_KINDS: tuple[str, ...] = ("thread", "knowledge")
-
 # The fields an item of each kind must carry, as strings, to be indexed.
 # Anything else on the item (last_msg_id, ingested, the form of key) is
 # returned as found or as None, never a reason to drop the item.
@@ -619,6 +616,10 @@ _SOURCE_MATCH_FIELDS: dict[str, tuple[str, ...]] = {
     "thread": ("key", "project", "thread_id"),
     "knowledge": ("key", "id"),
 }
+
+# §6.2: ``kind`` is a closed set. Derived from the table above so the tool's
+# enum, validation and indexing cannot drift apart.
+SOURCE_KINDS: tuple[str, ...] = tuple(_SOURCE_MATCH_FIELDS)
 
 # matched_by values, in the fixed order they are reported in.
 MATCHED_BY_ORDER: tuple[str, ...] = ("citation", "decides")
@@ -706,7 +707,8 @@ def source_refs(
             {"doc_id": doc_id, "location": "sources", "reason": "sources_not_list"}
         ]
 
-    duplicated = [d["key"] for d in duplicate_source_keys(frontmatter)]
+    # insertion-ordered for the diagnostics, constant-time for membership
+    duplicated = dict.fromkeys(d["key"] for d in duplicate_source_keys(frontmatter))
     skipped: list[dict[str, Any]] = [
         {
             "doc_id": doc_id,
@@ -803,9 +805,11 @@ def validate_source_query(
     answers.
 
     Refused: an unknown ``kind``; a missing or empty required argument
-    (thread: ``project`` and ``thread_id``; knowledge: ``id``); ``msg_id``
-    given with ``kind: knowledge``, or given as an empty or non-string
-    value (``""`` is not "omitted"); ``include_dead`` that is not a bool.
+    (thread: ``project`` and ``thread_id``; knowledge: ``id``); an argument
+    of the other kind given (not ``None``): ``id`` with a thread query,
+    ``project`` / ``thread_id`` / ``msg_id`` with a knowledge query; a
+    ``msg_id`` that is empty or not a string (``""`` is not "omitted");
+    ``include_dead`` that is not a bool.
     Pinned by tests/test_doc_links_sources.py::TestFindBySource::
     test_bad_query_is_refused.
     """
@@ -817,12 +821,19 @@ def validate_source_query(
         for name, value in (("project", project), ("thread_id", thread_id)):
             if not _non_empty_str(value):
                 raise ValueError(f"kind: thread では {name} が必須です（空でない文字列）")
+        if knowledge_id is not None:
+            raise ValueError("id は kind: knowledge のときだけ使えます")
     else:
         if not _non_empty_str(knowledge_id):
             raise ValueError("kind: knowledge では id が必須です（空でない文字列）")
+        for name, value in (
+            ("project", project),
+            ("thread_id", thread_id),
+            ("msg_id", msg_id),
+        ):
+            if value is not None:
+                raise ValueError(f"{name} は kind: thread のときだけ使えます")
     if msg_id is not None:
-        if kind != "thread":
-            raise ValueError("msg_id は kind: thread のときだけ使えます")
         if not _non_empty_str(msg_id):
             raise ValueError("msg_id は空でない文字列にしてください")
     if not isinstance(include_dead, bool):

@@ -1077,8 +1077,12 @@ TOOLS = [
             "msg-N (decides); last_msg_id alone never matches. One result "
             "per item: doc_id, status, key, kind, ingested, last_msg_id "
             "(thread; null when absent), matched_by (citation, decides in "
-            "that order; [] without msg_id and for knowledge). Items that "
-            "cannot be indexed are listed in skipped. Revisions are not "
+            "that order; [] without msg_id and for knowledge). skipped "
+            "holds source diagnostics: an item or a whole sources that could "
+            "not be indexed, and a key repeated in a page "
+            "(duplicate_key_citation_disabled, whose items stay indexed). "
+            "Arguments of the other kind are refused (id with thread; "
+            "project, thread_id, msg_id with knowledge). Revisions are not "
             "returned: re-read with get_document before a conditional write."
         ),
         inputSchema={
