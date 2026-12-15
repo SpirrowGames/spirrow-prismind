@@ -133,7 +133,48 @@ class CurrentProject:
         )
 
 
-EMBODIMENT_VALUES = ("web_ai_chat", "terminal_coding_agent", "unknown")
+# The one source of the self-declared runtime forms a SessionState may carry
+# (ADR-2026-05-29-12). The MCP inputSchema enums of the four session tools are
+# built from it (server.py, ``[*EMBODIMENT_VALUES, None]``), and mindwire's own
+# EMBODIMENT_VALUES must stay a subset of it. ``duet_app`` was added for
+# spirrow-prismind T-prismind-embodiment-duet-app (R-1 of
+# spirrow-mindwire T-noether-duet-background-identity, msg-11815 D-3).
+EMBODIMENT_VALUES = ("web_ai_chat", "terminal_coding_agent", "duet_app", "unknown")
+
+
+class EmbodimentValueError(ValueError):
+    """A session call declared an ``embodiment`` outside ``EMBODIMENT_VALUES``.
+
+    Raised by ``validate_embodiment``. ``SessionTools`` lets it propagate to a
+    direct caller; the server dispatch turns it into ``success: False`` with
+    ``error``. Pinned by
+    ``tests/test_session_embodiment_values.py::TestUnknownValuesRefused``.
+    """
+
+
+def validate_embodiment(value: Any) -> None:
+    """Reject a declared ``embodiment`` that is not one of ``EMBODIMENT_VALUES``.
+
+    ``None`` (not declared) is accepted. Any other value not in
+    ``EMBODIMENT_VALUES`` -- the empty string and case variants such as
+    ``"Duet_App"`` included -- raises ``EmbodimentValueError``. Pinned by
+    ``tests/test_session_embodiment_values.py::TestValidateEmbodiment``.
+
+    Compatibility: through an MCP SDK that validates the inputSchema nothing
+    changes, since these values never passed the schema enum. On a direct
+    call, or through an SDK that does not validate the schema, values such as
+    ``""`` or ``"Duet_App"`` that used to be stored are now refused. That is
+    intended: the public schema's constraint is now also held at run time.
+    Records already stored are not checked on read (``SessionState.from_dict``
+    does not call this), so they stay readable.
+    """
+    if value is None:
+        return
+    if not isinstance(value, str) or value not in EMBODIMENT_VALUES:
+        raise EmbodimentValueError(
+            f"embodiment must be one of {list(EMBODIMENT_VALUES)} or null; "
+            f"got {value!r}"
+        )
 INDEPENDENCE_CLASS_VALUES = ("main-chain", "independent", "human", "machine")
 
 # Identity_names of human actors. Before G1 (spirrow-prismind

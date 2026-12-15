@@ -41,6 +41,11 @@ from .tools import (
     SetupTools,
 )
 from .partition_resolver import PartitionNotFoundError
+from .integrations.memory_client import (
+    EMBODIMENT_VALUES,
+    EmbodimentValueError,
+    validate_embodiment,
+)
 from .tools.session_tools import SessionPartitionError
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
@@ -56,7 +61,11 @@ def _partition_error_response(e: Exception) -> dict:
     registered identity (``PartitionNotFoundError``, ADR-2026-05-29-11) also
     carries ``error_kind: "partition_not_found"`` and ``candidates``, plus
     ``collisions`` when the input was ambiguous. Neither carries
-    ``thread_state`` or ``partition``. Pinned by
+    ``thread_state`` or ``partition``. A declared ``embodiment`` outside
+    ``EMBODIMENT_VALUES`` (``EmbodimentValueError``) answers the same
+    ``success: False`` / ``error`` shape, pinned by
+    ``tests/test_session_embodiment_values.py::TestUnknownValuesRefused``.
+    Pinned by
     ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``
     (store untouched) and ``::TestT16UnknownAuthorRejected`` /
     ``::TestT17NormalisationCollisionRejected`` /
@@ -187,7 +196,7 @@ TOOLS = [
     # Session Management
     Tool(
         name="start_session",
-        description="Start a session and load saved state. Uses current project if project is not specified. Specify 'author' to restore a specific context-author/role partition. Optionally declare 'embodiment' (ADR-2026-05-29-12 self-declared runtime form) to record on the loaded SessionState.",
+        description="Start a session and load saved state. Uses current project if project is not specified. Specify 'author' to restore a specific context-author/role partition. Optionally declare 'embodiment' (ADR-2026-05-29-12 self-declared runtime form); it is validated against the allowed values but not recorded by start_session (declare it on end_session / save_session / update_session_progress to record it).",
         inputSchema={
             "type": "object",
             "properties": {
@@ -205,8 +214,8 @@ TOOLS = [
                 },
                 "embodiment": {
                     "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
-                    "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; recorded on SessionState if supplied.",
+                    "enum": [*EMBODIMENT_VALUES, None],
+                    "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; validated but not recorded by start_session.",
                 },
             },
         },
@@ -248,7 +257,7 @@ TOOLS = [
                 },
                 "embodiment": {
                     "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
+                    "enum": [*EMBODIMENT_VALUES, None],
                     "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional.",
                 },
             },
@@ -299,7 +308,7 @@ TOOLS = [
                 },
                 "embodiment": {
                     "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
+                    "enum": [*EMBODIMENT_VALUES, None],
                     "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional.",
                 },
             },
@@ -342,7 +351,7 @@ TOOLS = [
                 },
                 "embodiment": {
                     "type": ["string", "null"],
-                    "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
+                    "enum": [*EMBODIMENT_VALUES, None],
                     "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional.",
                 },
             },
@@ -2041,6 +2050,15 @@ class PrismindServer:
 
         # Session Management
         if name == "start_session":
+            # start_session records nothing (SessionTools.start_session takes no
+            # embodiment), but an unknown value is still refused here, before
+            # the session tools are reached, so the schema enum holds without
+            # relying on the SDK. Pinned by
+            # tests/test_session_embodiment_values.py::TestStartSessionRefusesUnknown.
+            try:
+                validate_embodiment(args.get("embodiment"))
+            except EmbodimentValueError as e:
+                return _partition_error_response(e)
             try:
                 result = self._session_tools.start_session(
                     project=args.get("project"),
@@ -2087,7 +2105,9 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except (SessionPartitionError, PartitionNotFoundError) as e:
+            except (
+                SessionPartitionError, PartitionNotFoundError, EmbodimentValueError,
+            ) as e:
                 return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,
@@ -2110,7 +2130,9 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except (SessionPartitionError, PartitionNotFoundError) as e:
+            except (
+                SessionPartitionError, PartitionNotFoundError, EmbodimentValueError,
+            ) as e:
                 return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,
@@ -2130,7 +2152,9 @@ class PrismindServer:
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
                 )
-            except (SessionPartitionError, PartitionNotFoundError) as e:
+            except (
+                SessionPartitionError, PartitionNotFoundError, EmbodimentValueError,
+            ) as e:
                 return _partition_error_response(e)
             return _with_partition(result, {
                 "success": result.success,

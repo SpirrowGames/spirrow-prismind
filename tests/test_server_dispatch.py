@@ -293,8 +293,8 @@ class TestUpsertIdentityDispatch:
 
     @pytest.mark.parametrize(
         "value",
-        ["terminal_coding_agent", "web_ai_chat", "unknown", "", False, 0, [], {}],
-        ids=["terminal", "web", "unknown", "empty-str", "false", "zero", "list", "dict"],
+        ["terminal_coding_agent", "web_ai_chat", "duet_app", "unknown", "", False, 0, [], {}],
+        ids=["terminal", "web", "duet-app", "unknown", "empty-str", "false", "zero", "list", "dict"],
     )
     def test_upsert_identity_refuses_non_null_embodiment(self, value):
         """Any non-null embodiment -- falsy ones included -- is refused and
