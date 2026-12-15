@@ -227,6 +227,34 @@ class TestU4bMatchingUserKeepsTracking:
         assert tools._current_project == PROJECT
 
 
+class TestU4cForeignReadKeepsActiveSession:
+    """A foreign-user read during an active session leaves that session as it
+    was (PR #49 gate round 2, objection 2)."""
+
+    def test_tracking_and_project_omitting_write_stay_on_a(
+        self, server, store, tools
+    ):
+        tools.project_tools.registered.add(PROJECT_B)
+        call(server, "start_session", {"project": PROJECT})
+        before = (tools._current_user, tools._current_project, tools._session_start)
+        assert before[0] == DEFAULT_USER and before[1] == PROJECT
+        assert before[2] is not None
+
+        out = call(server, "start_session", {"project": PROJECT_B, "user": OTHER_USER})
+        assert out["success"] is True
+        assert (
+            tools._current_user, tools._current_project, tools._session_start
+        ) == before
+        store.calls.clear()
+
+        saved = call(server, "save_session", {"summary": "s"})
+
+        assert saved["success"] is True
+        written = store.session_keys("set")
+        assert written == [_legacy_key(DEFAULT_USER)]
+        assert _key_project(written[0]) == PROJECT
+
+
 # --------------------------------------------------------------------------
 # U5 — identities are resolved under the explicit user only
 # --------------------------------------------------------------------------

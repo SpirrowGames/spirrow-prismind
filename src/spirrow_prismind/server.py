@@ -46,7 +46,7 @@ from .integrations.memory_client import (
     EmbodimentValueError,
     validate_embodiment,
 )
-from .tools.session_tools import SessionPartitionError
+from .tools.session_tools import SessionPartitionError, validate_explicit_user
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
@@ -95,7 +95,7 @@ def _explicit_user(args: dict) -> Any:
     if "user" not in args:
         return None
     if args["user"] is None:
-        raise SessionPartitionError("user must be a non-empty string without ':' (got None)")
+        validate_explicit_user(None)  # always raises; one diagnostic text
     return args["user"]
 
 
@@ -238,7 +238,7 @@ TOOLS = [
                 },
                 "user": {
                     "type": "string",
-                    "description": "User partition to read (omit for the server default). Affects this call only: it is not remembered for later save/end/progress calls, which always write under the server-resolved user. Must be non-empty and must not contain ':'.",
+                    "description": "User partition to read (omit for the server default). Affects this call only: it is not remembered for later save/end/progress calls, which always write under the server-resolved user. Must be a non-empty string that is not whitespace only and does not contain ':'.",
                 },
             },
         },
