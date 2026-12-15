@@ -828,12 +828,14 @@ class TestFindWikiBySource:
     ):
         # gate round 1, objection 1: a repeated key keeps both items
         # indexed, so the message must not call it an unindexed item.
+        # One match and two diagnostics, so the two counts differ (round 2).
         (tmp_path / "root" / "spirrow-docs" / "docs" / "wiki-dup.md").write_text(
             "---\nid: platform:wiki-dup\ntype: wiki\nsources:\n"
             "  - {key: s1, kind: thread, project: spirrow-magickit, "
             "thread_id: T-dup}\n"
             "  - {key: s1, kind: thread, project: spirrow-magickit, "
-            "thread_id: T-dup2}\n---\n",
+            "thread_id: T-dup2}\n"
+            "  - not-a-mapping\n---\n",
             encoding="utf-8",
         )
         r = tools.find_wiki_by_source(
@@ -841,9 +843,11 @@ class TestFindWikiBySource:
         )
         assert self._ids(r) == ["platform:wiki-dup"]
         assert [s["reason"] for s in r["skipped"]] == [
-            "duplicate_key_citation_disabled"
+            "duplicate_key_citation_disabled",
+            "not_mapping",
         ]
-        assert "出典に関する報告 1 件" in r["message"]
+        assert "1 件の出典が一致しました" in r["message"]
+        assert "出典に関する報告 2 件" in r["message"]
         assert "索引に入れなかった" not in r["message"]
 
     def test_working_copy_shadows_canonical(self, tools):
