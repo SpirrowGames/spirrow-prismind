@@ -29,7 +29,11 @@ from .integrations import (
     MemoryClient,
     RAGClient,
 )
-from .integrations.doc_links import ALL_CHECKS, DEFAULT_STALE_AFTER_DAYS
+from .integrations.doc_links import (
+    ALL_CHECKS,
+    DEFAULT_STALE_AFTER_DAYS,
+    SOURCE_KINDS,
+)
 from .integrations.lexora_rerank import LexoraReranker
 from .tools import (
     CatalogTools,
@@ -1058,6 +1062,68 @@ TOOLS = [
             },
         },
     ),
+    Tool(
+        name="find_wiki_by_source",
+        description=(
+            "Reverse lookup (filesystem backend only): the type: wiki pages "
+            "whose frontmatter sources (conventions §6.2) hold a given "
+            "source, across every repository. A working copy shadows its "
+            "canonical document, as get_document does. Nothing is cached. "
+            "kind: thread matches project + thread_id exactly (case "
+            "included); kind: knowledge matches id as a string. With msg_id "
+            "(thread only) an item matches only when that page's body cites "
+            "<key>#msg-N for it (citation; not when key is repeated in the "
+            "page) or the item's own decides[].msg / decides[].context hold "
+            "msg-N (decides); last_msg_id alone never matches. One result "
+            "per item: doc_id, status, key, kind, ingested, last_msg_id "
+            "(thread; null when absent), matched_by (citation, decides in "
+            "that order; [] without msg_id and for knowledge). skipped "
+            "holds source diagnostics: an item or a whole sources that could "
+            "not be indexed, and a key repeated in a page "
+            "(duplicate_key_citation_disabled, whose items stay indexed). "
+            "Arguments of the other kind are refused (id with thread; "
+            "project, thread_id, msg_id with knowledge). Revisions are not "
+            "returned: re-read with get_document before a conditional write."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": list(SOURCE_KINDS),
+                    "description": "Source kind (§6.2)",
+                },
+                "project": {
+                    "type": "string",
+                    "description": (
+                        "kind: thread only, required. The source's Magickit "
+                        "project id (not a Prismind project)"
+                    ),
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "kind: thread only, required",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "kind: knowledge only, required. knowledge_id",
+                },
+                "msg_id": {
+                    "type": "string",
+                    "description": (
+                        "kind: thread only, optional (e.g. msg-20). Refused "
+                        "with kind: knowledge, and when empty"
+                    ),
+                },
+                "include_dead": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include archived / superseded pages",
+                },
+            },
+            "required": ["kind"],
+        },
+    ),
     # Knowledge Operations
     Tool(
         name="add_knowledge",
@@ -2071,6 +2137,7 @@ class PrismindServer:
             "list_document_types", "register_document_type", "delete_document_type",
             "find_similar_document_type",
             "search_catalog", "sync_catalog", "check_document_links",
+            "find_wiki_by_source",
             "get_progress", "update_task_status", "add_task",
             "get_task", "delete_task", "update_task",
         ]
@@ -2652,6 +2719,16 @@ class PrismindServer:
                 stale_after_days=args.get(
                     "stale_after_days", DEFAULT_STALE_AFTER_DAYS
                 ),
+            )
+
+        elif name == "find_wiki_by_source":
+            return self._catalog_tools.find_wiki_by_source(
+                kind=args.get("kind"),
+                project=args.get("project"),
+                thread_id=args.get("thread_id"),
+                id=args.get("id"),
+                msg_id=args.get("msg_id"),
+                include_dead=args.get("include_dead", False),
             )
 
         # Knowledge Operations
