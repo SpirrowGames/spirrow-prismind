@@ -41,7 +41,7 @@ from .tools import (
     SetupTools,
 )
 from .partition_resolver import PartitionNotFoundError
-from .tools.session_tools import SessionPartitionError
+from .tools.session_tools import SessionPartitionError, validate_explicit_user
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,22 @@ def _partition_error_response(e: Exception) -> dict:
         if e.collisions:
             response["collisions"] = list(e.collisions)
     return response
+
+
+def _explicit_user(args: dict) -> Optional[str]:
+    """The caller's ``user`` argument, telling omission from explicit null.
+
+    A missing ``user`` field returns ``None`` (the server resolves the user as
+    before). A field that is present is checked by ``validate_explicit_user``
+    whatever its value, so JSON ``null``, non-strings, ``""``, whitespace only
+    and values containing ``:`` raise ``SessionPartitionError`` instead of
+    silently falling back to the default user. The MCP SDK is not relied on to
+    enforce the schema before dispatch. Pinned by
+    ``tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser``.
+    """
+    if "user" not in args:
+        return None
+    return validate_explicit_user(args["user"])
 
 
 def _with_partition(result: Any, response: dict) -> dict:
@@ -207,6 +223,10 @@ TOOLS = [
                     "type": ["string", "null"],
                     "enum": ["web_ai_chat", "terminal_coding_agent", "unknown", None],
                     "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; recorded on SessionState if supplied.",
+                },
+                "user": {
+                    "type": "string",
+                    "description": "User partition to read (omit for the server default). Affects this call only: it is not remembered for later save/end/progress calls, which always write under the server-resolved user. Must be non-empty and must not contain ':'.",
                 },
             },
         },
@@ -2044,6 +2064,7 @@ class PrismindServer:
             try:
                 result = self._session_tools.start_session(
                     project=args.get("project"),
+                    user=_explicit_user(args),
                     author=args.get("author"),
                     thread=args.get("thread"),
                 )
@@ -2078,6 +2099,7 @@ class PrismindServer:
         elif name == "end_session":
             try:
                 result = self._session_tools.end_session(
+                    require_user=_explicit_user(args),
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
@@ -2099,6 +2121,7 @@ class PrismindServer:
         elif name == "save_session":
             try:
                 result = self._session_tools.save_session(
+                    require_user=_explicit_user(args),
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
@@ -2121,6 +2144,7 @@ class PrismindServer:
         elif name == "update_session_progress":
             try:
                 result = self._session_tools.update_progress(
+                    require_user=_explicit_user(args),
                     current_phase=args.get("current_phase"),
                     current_task=args.get("current_task"),
                     completed_task=args.get("completed_task"),
@@ -2183,11 +2207,13 @@ class PrismindServer:
             }
 
         elif name == "list_context_authors":
-            # NOTE: like start/save/end_session, this dispatch does not thread
-            # the caller-supplied user — session state is keyed under
-            # Prismind's default user, so filtering by a Magickit-supplied
-            # user would never match. Threading user consistently across all
-            # session tools is a separate, backward-compat-sensitive change.
+            # NOTE: this dispatch does not thread the caller-supplied user.
+            # The session write tools always write under the server-resolved
+            # user (T-prismind-forward-caller-user, scope B: only
+            # start_session reads under a caller-supplied user), so filtering
+            # by a Magickit-supplied user would not match what was written.
+            # Deriving the user from an authenticated principal is tracked in
+            # T-prismind-session-user-from-authenticated-principal.
             result = self._session_tools.list_context_authors(
                 project=args["project"],
             )

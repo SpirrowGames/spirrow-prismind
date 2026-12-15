@@ -49,6 +49,25 @@ class SessionPartitionError(ValueError):
     """
 
 
+def validate_explicit_user(value: object) -> str:
+    """Check a ``user`` the caller stated explicitly (T-prismind-forward-caller-user).
+
+    An explicit user is never swapped for the server default, so a value that
+    cannot name a partition is refused rather than ignored: anything that is
+    not a string (JSON ``null`` included), ``""``, whitespace only, or a value
+    containing ``:`` (the session-key separator) raises
+    ``SessionPartitionError``. A valid value is returned unchanged -- no
+    trimming or case folding. Pinned by
+    ``tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser``
+    and ``::TestU8WriteToolsRefuseOnlyMismatch::test_e_invalid_user_rejected``.
+    """
+    if not isinstance(value, str) or not value.strip() or ":" in value:
+        raise SessionPartitionError(
+            f"user must be a non-empty string without ':' (got {value!r})"
+        )
+    return value
+
+
 class SessionTools:
     """Tools for managing sessions."""
 
@@ -108,6 +127,7 @@ class SessionTools:
         thread: Optional[str],
         *,
         for_start: bool,
+        require_user: Optional[str] = None,
     ) -> SessionPartition:
         """Fill in the defaults for ``(user, author, thread)`` in one place.
 
@@ -119,11 +139,28 @@ class SessionTools:
         access) for an author-less thread, a whitespace-only thread, or a
         thread containing ``:`` -- pinned by
         ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``.
+
+        ``require_user`` is a constraint, never a selector: the user is
+        resolved exactly as without it, and if ``require_user`` is set and
+        differs from that result, ``SessionPartitionError`` is raised before
+        any store access. The returned partition is the one that was compared,
+        so the caller writes under the user it checked. The write tools pass
+        ``require_user`` and never ``user`` (T-prismind-forward-caller-user,
+        msg-362) -- pinned by
+        ``tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch``.
         """
         if for_start:
             resolved_user = user or self.user_name
         else:
             resolved_user = user or self._current_user or self.user_name
+        if require_user is not None:
+            validate_explicit_user(require_user)
+            if require_user != resolved_user:
+                raise SessionPartitionError(
+                    f"user {require_user!r} does not match the server-resolved "
+                    f"user {resolved_user!r}; the write tools do not select a "
+                    "user partition from the argument"
+                )
         resolved_author = author or ""
         resolved_thread = thread or ""
         try:
@@ -172,9 +209,18 @@ class SessionTools:
                 ``thread_state``; an unwritten thread answers ``none`` with an
                 empty state and is not filled from the author-level record.
 
+        An explicit ``user`` affects only this call: it is checked by
+        ``validate_explicit_user``, and the call neither records it as the
+        server's current user nor writes that user's current-project pointer,
+        so a later save without ``user`` still lands under the server-resolved
+        user (``tests/test_session_forward_user.py::TestU4ExplicitUserNotSticky``).
+
         Returns:
             SessionContext with loaded state and recommendations
         """
+        explicit_user = user is not None
+        if explicit_user:
+            validate_explicit_user(user)
         part = self._resolve_partition(user, author, thread, for_start=True)
         user = part.user
         author = part.author
@@ -255,13 +301,15 @@ class SessionTools:
             project, user, author, part.thread
         )
         
-        # Track session
-        self._session_start = datetime.now()
-        self._current_project = project
-        self._current_user = user
-        
-        # Set as current project
-        self.memory.set_current_project(user, project)
+        started_at = datetime.now()
+        if not explicit_user:
+            # Track session
+            self._session_start = started_at
+            self._current_project = project
+            self._current_user = user
+
+            # Set as current project
+            self.memory.set_current_project(user, project)
         
         # Build context
         if session_state:
@@ -293,7 +341,7 @@ class SessionTools:
             project_name=config.name,
             user=user,
             author=author,
-            started_at=self._session_start,
+            started_at=started_at,
             current_phase=current_phase,
             current_task=current_task,
             last_completed=last_completed,
@@ -322,6 +370,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> EndSessionResult:
         """End the session and save state.
 
@@ -335,11 +385,16 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             EndSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -427,6 +482,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Save session state without ending.
 
@@ -442,11 +499,16 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -518,6 +580,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Update progress in the session.
 
@@ -531,11 +595,16 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
         user = part.user
         author = part.author
         if project is None or project == "":

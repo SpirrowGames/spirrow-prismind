@@ -1,0 +1,281 @@
+"""Forwarding the caller's ``user`` (T-prismind-forward-caller-user, F1).
+
+Scope B (human ruling msg-338, design msg-360 / msg-362):
+
+- ``start_session`` reads under the ``user`` the caller passes. The value
+  affects that one call only: it is not remembered as the server's current
+  user, and the caller's choice never redirects a later write.
+- ``end_session`` / ``save_session`` / ``update_session_progress`` keep
+  writing under the server-resolved user. A ``user`` argument on them can
+  only make the call fail: a value different from the resolved user is
+  refused before any store access.
+- A ``user`` field that is present but cannot name a partition (JSON null,
+  non-string, ``""``, whitespace only, containing ``:``) is refused, never
+  replaced by the default.
+
+Every test except U8f runs through ``PrismindServer._handle_tool_call`` so a
+missing dispatcher line fails it. The store and fixtures are the ones of
+``tests/test_session_thread_partition.py``.
+"""
+
+from unittest.mock import patch
+
+import pytest
+
+from spirrow_prismind.server import TOOLS
+from spirrow_prismind.tools.session_tools import SessionPartitionError
+from tests.test_session_thread_partition import (  # noqa: F401  (fixtures)
+    AUTHOR,
+    DEFAULT_USER,
+    LEGACY_PREFIX,
+    PROJECT,
+    THREAD_PREFIX,
+    _split_thread_key,
+    call,
+    server,
+    store,
+    tools,
+)
+
+OTHER_USER = "takahito"
+WRITE_TOOLS = ("end_session", "save_session", "update_session_progress")
+ALL_FOUR = ("start_session",) + WRITE_TOOLS
+INVALID_USERS = (None, "", "  ", "a:b", 123, ["x"])
+
+
+def _legacy_key(user: str, author: str = "") -> str:
+    return f"{LEGACY_PREFIX}{PROJECT}:{user}" + (f":{author}" if author else "")
+
+
+def _session_keys_users(store) -> set[str]:
+    users = set()
+    for _, key in store.partition_calls():
+        if key.startswith(THREAD_PREFIX):
+            users.add(_split_thread_key(key)["user"])
+        elif key.startswith(LEGACY_PREFIX):
+            users.add(key[len(LEGACY_PREFIX):].split(":")[1])
+    return users
+
+
+def _write_args(name: str) -> dict:
+    args = {"project": PROJECT}
+    if name == "update_session_progress":
+        args["current_task"] = "t"
+    else:
+        args["summary"] = "s"
+    return args
+
+
+def _tool_schema(name: str) -> dict:
+    for tool in TOOLS:
+        if tool.name == name:
+            return tool.inputSchema
+    raise AssertionError(name)
+
+
+# --------------------------------------------------------------------------
+# U1 — start_session reads under the explicit user (key and partition echo)
+# --------------------------------------------------------------------------
+
+
+class TestU1StartSessionForwardsUser:
+    def test_unthreaded_read_uses_the_explicit_user_key(self, server, store):
+        out = call(server, "start_session", {"project": PROJECT, "user": OTHER_USER})
+
+        assert out["success"] is True
+        assert _session_keys_users(store) == {OTHER_USER}
+        assert ("get", _legacy_key(OTHER_USER)) in store.calls
+
+    def test_threaded_read_key_and_partition_echo_are_the_explicit_user(
+        self, server, store
+    ):
+        store.register(AUTHOR, user=OTHER_USER)
+        store.calls.clear()
+
+        out = call(server, "start_session", {
+            "project": PROJECT, "user": OTHER_USER, "author": AUTHOR, "thread": "T1",
+        })
+
+        assert out["success"] is True
+        assert out["partition"]["user"] == OTHER_USER
+        read = store.session_keys("get")
+        assert read and all(_split_thread_key(k)["user"] == OTHER_USER for k in read)
+
+
+# --------------------------------------------------------------------------
+# U2 — omitting user changes nothing, on all four tools
+# --------------------------------------------------------------------------
+
+
+class TestU2OmittedUserUnchanged:
+    @pytest.mark.parametrize("name", ALL_FOUR)
+    def test_key_and_echo_are_the_default_user(self, server, store, name):
+        args = {"author": AUTHOR, "thread": "T1"}
+        args.update(_write_args(name) if name in WRITE_TOOLS else {"project": PROJECT})
+
+        out = call(server, name, args)
+
+        assert out["success"] is True
+        assert out["partition"]["user"] == DEFAULT_USER
+        assert _session_keys_users(store) == {DEFAULT_USER}
+
+    def test_start_session_without_user_still_sets_current_user(self, server, tools):
+        call(server, "start_session", {"project": PROJECT})
+
+        assert tools._current_user == DEFAULT_USER
+
+
+# --------------------------------------------------------------------------
+# U3 — a present but invalid user on start_session is refused
+# --------------------------------------------------------------------------
+
+
+class TestU3StartSessionRejectsInvalidUser:
+    @pytest.mark.parametrize("value", INVALID_USERS, ids=repr)
+    def test_rejected_with_zero_store_calls(self, server, store, value):
+        out = call(server, "start_session", {"project": PROJECT, "user": value})
+
+        assert out["success"] is False
+        assert "user" in out["error"]
+        assert store.calls == []
+
+    def test_absent_user_is_accepted(self, server):
+        out = call(server, "start_session", {"project": PROJECT})
+
+        assert out["success"] is True
+
+    def test_method_level_none_still_means_omitted(self, tools, store):
+        ctx = tools.start_session(project=PROJECT, user=None)
+
+        assert ctx.user == DEFAULT_USER
+
+
+# --------------------------------------------------------------------------
+# U4 — an explicit user is not sticky
+# --------------------------------------------------------------------------
+
+
+class TestU4ExplicitUserNotSticky:
+    def test_later_save_without_user_writes_under_default(self, server, store, tools):
+        call(server, "start_session", {"project": PROJECT, "user": OTHER_USER})
+        store.calls.clear()
+
+        out = call(server, "save_session", {"project": PROJECT, "summary": "s"})
+
+        assert out["success"] is True
+        assert tools._current_user is None
+        assert store.session_keys("set") == [_legacy_key(DEFAULT_USER)]
+
+    def test_explicit_read_leaves_server_state_and_pointer_untouched(
+        self, server, store, tools
+    ):
+        call(server, "start_session", {"project": PROJECT, "user": OTHER_USER})
+
+        assert tools._current_user is None
+        assert tools._current_project is None
+        assert tools._session_start is None
+        assert not [k for op, k in store.calls if op == "set"]
+
+
+# --------------------------------------------------------------------------
+# U5 — identities are resolved under the explicit user only
+# --------------------------------------------------------------------------
+
+
+class TestU5NoFallbackToDefaultIdentities:
+    def test_author_registered_only_under_default_is_not_found(self, server, store):
+        out = call(server, "start_session", {
+            "project": PROJECT, "user": OTHER_USER, "author": AUTHOR, "thread": "T1",
+        })
+
+        assert out["success"] is False
+        assert out["error_kind"] == "partition_not_found"
+        assert "partition" not in out
+        assert store.session_keys("get") == []
+
+
+# --------------------------------------------------------------------------
+# U6 — schema: only start_session declares user
+# --------------------------------------------------------------------------
+
+
+class TestU6Schema:
+    def test_start_session_declares_optional_string_user(self):
+        schema = _tool_schema("start_session")
+
+        assert schema["properties"]["user"]["type"] == "string"
+        assert "user" not in schema.get("required", [])
+
+    @pytest.mark.parametrize("name", WRITE_TOOLS)
+    def test_write_tools_do_not_declare_user(self, name):
+        assert "user" not in _tool_schema(name)["properties"]
+
+
+# --------------------------------------------------------------------------
+# U8 — the write tools refuse a user that differs from the resolved one
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", WRITE_TOOLS)
+class TestU8WriteToolsRefuseOnlyMismatch:
+    def test_a_matching_default_user_succeeds(self, server, store, name):
+        out = call(server, name, {**_write_args(name), "user": DEFAULT_USER})
+
+        assert out["success"] is True
+        assert store.session_keys("set") == [_legacy_key(DEFAULT_USER)]
+
+    def test_b_different_user_rejected_with_zero_store_calls(
+        self, server, store, name
+    ):
+        out = call(server, name, {**_write_args(name), "user": OTHER_USER})
+
+        assert out["success"] is False
+        assert store.calls == []
+
+    def test_c_matching_current_user_succeeds_under_it(
+        self, server, store, tools, name
+    ):
+        tools._current_user = "Y"
+
+        out = call(server, name, {**_write_args(name), "user": "Y"})
+
+        assert out["success"] is True
+        assert store.session_keys("set") == [_legacy_key("Y")]
+
+    def test_d_configured_default_rejected_when_current_user_differs(
+        self, server, store, tools, name
+    ):
+        tools._current_user = "Y"
+
+        out = call(server, name, {**_write_args(name), "user": DEFAULT_USER})
+
+        assert out["success"] is False
+        assert store.calls == []
+
+    @pytest.mark.parametrize("value", (None, "a:b"), ids=repr)
+    def test_e_invalid_user_rejected(self, server, store, name, value):
+        out = call(server, name, {**_write_args(name), "user": value})
+
+        assert out["success"] is False
+        assert store.calls == []
+
+
+METHODS = {
+    "end_session": "end_session",
+    "save_session": "save_session",
+    "update_session_progress": "update_progress",
+}
+
+
+@pytest.mark.parametrize("name", WRITE_TOOLS)
+def test_u8f_mismatch_stops_at_the_single_resolution(tools, store, name):
+    method = getattr(tools, METHODS[name])
+    original = tools._resolve_partition
+    with patch.object(
+        tools, "_resolve_partition", side_effect=original
+    ) as spy:
+        with pytest.raises(SessionPartitionError):
+            method(project=PROJECT, require_user=OTHER_USER)
+
+    assert spy.call_count == 1
+    assert store.calls == []
