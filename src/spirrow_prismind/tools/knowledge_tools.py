@@ -4,7 +4,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from ..integrations import MemoryClient, RAGClient
 from ..integrations.rag_client import _normalize_excludes
@@ -361,7 +361,7 @@ class KnowledgeTools:
         include_general: bool = True,
         limit: int = 5,
         user: Optional[str] = None,
-        exclude_categories: Optional[list[str]] = None,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> SearchKnowledgeResult:
         """Search for knowledge entries.
 
@@ -401,7 +401,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
-                exclude_categories=excludes,
+                excludes=excludes,
             )
 
         rerank = self.reranker if (self.reranker and self.reranker.enabled) else None
@@ -430,7 +430,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
-                exclude_categories=excludes,
+                excludes=excludes,
             )
         
         # Convert to KnowledgeEntry
@@ -539,7 +539,7 @@ class KnowledgeTools:
         tags: Optional[list[str]],
         include_general: bool,
         limit: int,
-        exclude_categories: Optional[list[str]] = None,
+        excludes: tuple[str, ...] = (),
     ) -> SearchKnowledgeResult:
         """Search knowledge from local cache only.
 
@@ -552,12 +552,12 @@ class KnowledgeTools:
             tags: Tags filter
             include_general: Include general knowledge
             limit: Maximum results
-            exclude_categories: Categories to leave out
+            excludes: Categories to leave out, already normalized by
+                ``_normalize_excludes`` in ``search_knowledge``
 
         Returns:
             SearchKnowledgeResult
         """
-        excludes = _normalize_excludes(exclude_categories)
         if not self.memory:
             return SearchKnowledgeResult(
                 success=False,

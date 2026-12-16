@@ -898,6 +898,9 @@ class RAGClient:
         # Note: We don't filter by type="knowledge" because older data
         # added directly to RAG server may not have the type field.
         # Instead, we exclude project_config in post-filtering.
+        # Normalized here as well as in KnowledgeTools: RAGClient is an
+        # entry point of its own (called directly by measurement scripts).
+        # Normalizing an already-normalized tuple returns it unchanged.
         excludes = _normalize_excludes(exclude_categories)
         where = _knowledge_where(category, project, excludes)
 

@@ -1179,13 +1179,20 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Tag filter (AND condition)",
                 },
+                # "never returned" is pinned by
+                # tests/test_rag_client_knowledge_where.py::test_post_filter_drops_excluded_even_if_server_ignores_nin
+                # and tests/test_knowledge_exclude_categories.py::TestKnowledgeToolsCachePaths.
                 "exclude_categories": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Categories to leave out, applied before the result "
-                        "count is cut. Omitted or empty excludes nothing; "
-                        "entries without a category are never excluded."
+                        "Categories to leave out. Omitted or empty excludes "
+                        "nothing; entries without a category are never "
+                        "excluded. The exclusion is sent to the RAG server "
+                        "with the search, and results are filtered again "
+                        "afterwards, so excluded categories are never "
+                        "returned; if the RAG server ignores the filter, "
+                        "fewer than `limit` results may come back."
                     ),
                 },
                 "include_general": {

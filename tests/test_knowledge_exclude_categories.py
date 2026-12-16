@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from spirrow_prismind.integrations.rag_client import RAGSearchResult
 from spirrow_prismind.server import PrismindServer, TOOLS
 from spirrow_prismind.tools.knowledge_tools import KnowledgeTools
 
@@ -131,6 +132,30 @@ class TestKnowledgeToolsCachePaths:
             query=QUERY, project="", limit=10, exclude_categories=["X", "Y"]
         )
 
+        assert result.success
+        assert _ids(result) == {"cache:a", "cache:b", "cache:c"}
+
+    def test_failed_rag_search_falls_back_to_cache_with_exclusion(
+        self, mock_rag_client, project_tools
+    ):
+        """An available RAG client whose search fails (e.g. the server
+        rejects ``$nin``) takes the second fallback call site, not the
+        unavailable-client one; it must forward the exclusion too."""
+        mock_rag_client.search_knowledge = MagicMock(
+            return_value=RAGSearchResult(success=False, message="bad where")
+        )
+        tools = KnowledgeTools(
+            rag_client=mock_rag_client,
+            project_tools=project_tools,
+            memory_client=_memory(),
+            user_name="test_user",
+        )
+
+        result = tools.search_knowledge(
+            query=QUERY, project="", limit=10, exclude_categories=["X", "Y"]
+        )
+
+        assert mock_rag_client.search_knowledge.called
         assert result.success
         assert _ids(result) == {"cache:a", "cache:b", "cache:c"}
 
