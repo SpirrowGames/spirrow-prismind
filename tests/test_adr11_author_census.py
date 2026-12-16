@@ -693,13 +693,16 @@ class TestStrictRest:
         assert (rc, out) == (2, "")
         assert why in err
 
-    @pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.ConnectError])
+    # InvalidURL is not an HTTPError and takes no request= (round 4 Obj-4-1).
+    @pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.ConnectError, httpx.InvalidURL])
     @pytest.mark.parametrize("where", ["/health", "/memory"])
     def test_transport_failure_exits_2(self, tmp_path, capsys, exc, where):
         inner = _serve(_seed())
 
         def handler(request):
             if request.url.path == where:
+                if exc is httpx.InvalidURL:
+                    raise exc("boom")
                 raise exc("boom", request=request)
             return inner(request)
 
