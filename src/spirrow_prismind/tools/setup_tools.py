@@ -78,10 +78,18 @@ SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "required": False,
         "sensitive": False,
         "default": "rest",
-        "description_ja": "Memory Serverプロトコル（rest: REST API / mcp: MCP over SSE）",
-        "benefit_ja": "MCP対応サーバーを使用する場合は 'mcp' を指定",
+        "description_ja": "Memory の保存先（file: ローカル JSON ファイル / rest: REST API / mcp: MCP over SSE）",
+        "benefit_ja": "file は memory_file_path の JSON ファイルに保存（POSIX のみ）。rest / mcp はサーバに届かないと失敗し、ローカルには落ちない",
         "validator": "choice",
-        "allowed_values": ["rest", "mcp"],
+        "allowed_values": ["rest", "mcp", "file"],
+    },
+    "services.memory_file_path": {
+        "required": False,
+        "sensitive": False,
+        "default": "",
+        "description_ja": "Memory の保存ファイル（絶対パス。memory_server_type = file のとき必須）",
+        "benefit_ja": "ファイルは事前に用意する（自動では作らない）",
+        "validator": None,
     },
     "services.rag_server_url": {
         "required": False,
@@ -402,9 +410,16 @@ class SetupTools:
         if not memory_type:
             memory_type = SETTINGS_REGISTRY["services.memory_server_type"]["default"]
 
-        memory_status = self._check_memory_service(
-            memory_url, memory_type, timeout, detailed, now
-        )
+        if memory_type == "file":
+            memory_status = self._check_memory_file(
+                self._get_nested_value(config_data, "services.memory_file_path") or "",
+                detailed,
+                now,
+            )
+        else:
+            memory_status = self._check_memory_service(
+                memory_url, memory_type, timeout, detailed, now
+            )
         services.append(memory_status)
 
         # Determine overall status
@@ -493,6 +508,34 @@ class SetupTools:
                 protocol="rest" if detailed else "",
                 last_checked=now,
             )
+
+    def _check_memory_file(self, path: str, detailed: bool, now: str) -> ServiceStatus:
+        """Report the file store: usable only if the platform has fcntl and
+        the file exists and has the store's structure. Never names a key or
+        a value."""
+        from ..integrations.memory_client import MemoryStoreError, read_store_file
+
+        def status(available: bool, message: str) -> ServiceStatus:
+            return ServiceStatus(
+                name="Memory Store (file)",
+                available=available,
+                url=path,
+                message=message,
+                protocol="file" if detailed else "",
+                last_checked=now,
+            )
+
+        if not path or not Path(path).is_absolute():
+            return status(False, "memory_file_path が絶対パスで設定されていません。")
+        try:
+            import fcntl  # noqa: F401
+        except ImportError:
+            return status(False, "file モードは POSIX（fcntl）が必要です。この環境では使えません。")
+        try:
+            data = read_store_file(Path(path))
+        except MemoryStoreError as e:
+            return status(False, f"保存ファイルを使えません: {e}")
+        return status(True, f"保存ファイルを読めました（{len(data)} キー）。")
 
     def _check_memory_service(
         self, url: str, protocol: str, timeout: float, detailed: bool, now: str
@@ -629,7 +672,23 @@ class SetupTools:
         if not memory_type:
             memory_type = SETTINGS_REGISTRY["services.memory_server_type"]["default"]
 
-        memory_info = self._get_memory_connection_info(memory_url, memory_type, timeout, now)
+        if memory_type == "file":
+            file_status = self._check_memory_file(
+                self._get_nested_value(config_data, "services.memory_file_path") or "",
+                True,
+                now,
+            )
+            memory_info = ServiceConnectionInfo(
+                name="Memory Store (file)",
+                url=file_status.url,
+                protocol="file",
+                status="connected" if file_status.available else "disconnected",
+                last_checked=now,
+            )
+        else:
+            memory_info = self._get_memory_connection_info(
+                memory_url, memory_type, timeout, now
+            )
 
         # RAG Server info
         rag_url = self._get_nested_value(config_data, "services.rag_server_url")

@@ -39,8 +39,24 @@
 
 | サービス | 用途 |
 |----------|------|
-| MCP Memory Server | セッション状態、現在のプロジェクト |
+| Memory（ファイル / REST / MCP Memory Server） | セッション状態、identity、現在のプロジェクト |
 | RAG Server | 知見検索、目録キャッシュ、プロジェクト設定 |
+
+#### Memory の保存先
+
+`services.memory_server_type` で保存先を 1 つ選ぶ。保存先の間のフォールバックは無い。
+
+| 値 | 保存先 | 注意 |
+|----|--------|------|
+| `file` | `services.memory_file_path`（絶対パス）の JSON ファイル 1 本 | POSIX 限定（`fcntl` が要る。無い環境では起動時に失敗）。ファイルは自動で作らない。無い・読めない・形が違う場合は起動時も読み込みごとにもエラー。新しい環境では `{}` を書いたファイルを先に用意する |
+| `rest` | `services.memory_server_url` の REST memory サーバ | 既定値。サーバに届かない・`/health` が 2xx でない場合、memory の操作は失敗する（ローカルファイルには落ちない）。404 は「キーが無い」の読み取りも含めて一律エラー（API 契約上の「キー無し」応答を確かめるまで） |
+| `mcp` | `services.memory_server_url` の MCP/SSE memory サーバ | 接続失敗・tool error・形の違う応答はエラー。「キーが無い」は get tool の明示の `"found": false` だけ |
+
+file モードの保証：
+- 書き込みは固定のロックファイル `<path>.lock` に `flock` を取り、ディスクから読み直して更新し、同じディレクトリの一時ファイルを fsync → `os.replace` → ディレクトリを fsync してから成功を返す。置換後のディレクトリ同期に失敗した場合は「結果不確定」のエラー（新しい値は既に見えている可能性がある。自動では再試行しない）。
+- 読み取りはロックを取らず毎回ファイルを読む。旧版か新版の、完全な JSON のどちらかを読む。メモリ上のコピーは持たず、`close()` も何も書かない。
+
+保存ファイル同士の照合（移行時など）は `scripts/memory_store_verify.py` で行う。出力は一致したかどうか・件数・ダイジェストだけで、キーや値は出さない。
 
 ---
 
@@ -50,7 +66,7 @@
 
 - **グローバル設定**: ローカルファイル（環境依存の認証情報等）
 - **プロジェクト設定**: RAGに保存（共有可能、ファイル書き換え不要）
-- **現在のプロジェクト**: MCP Memory Server（セッション状態の一部）
+- **現在のプロジェクト**: Memory（`services.memory_server_type` の保存先。セッション状態の一部）
 
 ### グローバル設定（config.toml）
 
@@ -62,7 +78,9 @@ credentials_path = "credentials.json"
 token_path = "token.json"
 
 [services]
-memory_server_url = "http://localhost:8080"
+memory_server_type = "file"          # file / rest / mcp（既定 rest）
+memory_file_path = "/absolute/path/to/memory.json"   # file のとき（絶対パス）
+memory_server_url = "http://localhost:8080"      # rest / mcp のとき
 rag_server_url = "http://localhost:8000"
 
 [log]
@@ -79,7 +97,9 @@ default_user = "default"
 |----------|------|------------|
 | `google.credentials_path` | OAuth認証用JSON | `credentials.json` |
 | `google.token_path` | トークン保存先 | `token.json` |
-| `services.memory_server_url` | MCP Memory Server URL | `http://localhost:8080` |
+| `services.memory_server_type` | Memory の保存先（`file` / `rest` / `mcp`） | `rest` |
+| `services.memory_file_path` | file モードの保存ファイル（絶対パス、POSIX のみ） | `""` |
+| `services.memory_server_url` | Memory Server URL（rest / mcp） | `http://localhost:8080` |
 | `services.rag_server_url` | RAG Server URL | `http://localhost:8000` |
 | `log.level` | ログレベル | `INFO` |
 | `log.file` | ログファイルパス | `""`（stdout） |

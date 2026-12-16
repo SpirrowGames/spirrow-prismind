@@ -786,7 +786,7 @@ class TestStrictRest:
         from spirrow_prismind.integrations import memory_client as mc
 
         storage = _seed()
-        with patch.object(mc.httpx, "get", return_value=None):
+        with patch.object(mc.httpx, "get", return_value=httpx.Response(200)):
             rb = mc.RestMemoryBackend(base_url="http://memory.test:1234/")
         rb._client = httpx.Client(transport=httpx.MockTransport(_serve(storage)))
         try:
@@ -883,19 +883,27 @@ class TestFallbackRead:
 
 class TestFallbackSource:
     def _cache(self, tmp_path, storage, extra=None):
-        """Write the cache with the real ``MemoryClient`` writer (server
-        unreachable), so a change to its format reds these tests; ``extra``
-        malformed entries are then spliced into that file."""
+        """Write the cache with the real file-store writer
+        (``FileMemoryBackend.set``; the former fallback cache has the same
+        format), so a change to its format reds these tests; ``extra``
+        malformed entries are then spliced into that file. The lock and the
+        directory fsync are stubbed so the writer also runs where ``fcntl``
+        is missing; the format is what these tests read."""
+        import threading
+
         from spirrow_prismind.integrations import memory_client as mc
 
-        with patch.object(mc.httpx, "get", side_effect=httpx.ConnectError("down")):
-            client = mc.MemoryClient(base_url="http://127.0.0.1:9", fallback_dir=str(tmp_path))
-        try:
-            for k, e in storage.items():
-                assert client.set(k, e.value).success
-        finally:
-            client._backend.close()
-        f = tmp_path / mc.MemoryClient._FALLBACK_FILE
+        f = tmp_path / ".prismind_memory_cache.json"
+        f.write_text("{}", encoding="utf-8")
+        writer = mc.FileMemoryBackend.__new__(mc.FileMemoryBackend)
+        writer.path = f
+        writer.lock_path = tmp_path / ".prismind_memory_cache.json.lock"
+        writer._thread_lock = threading.Lock()
+        writer._test_hook = None
+        writer._fcntl = SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
+        writer._fsync_dir = lambda directory: None
+        for k, e in storage.items():
+            assert writer.set(k, e.value).success
         if extra:
             raw = json.loads(f.read_text(encoding="utf-8"))
             assert set(raw) == set(storage)
