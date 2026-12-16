@@ -57,8 +57,9 @@ Two sources, chosen with ``--source`` (PR-A2, msg-448 / msg-450 / msg-452):
   opens (its URL, timeout and HTTP client) but judges every response
   itself, because the backend's own ``list_keys`` returns ``[]`` for a
   404, an HTTP error and an empty store alike. Exit status 2, with
-  nothing printed on stdout, when ``/health`` or a key listing is not a
-  2xx response, fails in transport, is not decodable JSON (a member
+  nothing printed on stdout, when ``/health`` is not a 2xx response or
+  fails in transport (its body is not read), or when a key listing is not
+  a 2xx response, fails in transport, is not decodable JSON (a member
   named twice counts as undecodable), or lists anything but unique strings
   under the requested prefix
   (``tests/test_adr11_author_census.py::TestStrictRest``). A listed key
@@ -212,7 +213,11 @@ class StrictRestStore:
         segment (``%``, ``/``, ``?``, ``#`` and the rest included; ``:`` kept,
         as ``RestMemoryBackend`` sends it), so two distinct keys never
         become one request. Pinned by
-        ``tests/test_adr11_author_census.py::TestStrictRest::test_reserved_characters_read_their_own_record``.
+        ``tests/test_adr11_author_census.py::test_reserved_characters_read_their_own_record``.
+        A key UTF-8 cannot encode (an unpaired surrogate the JSON decoder
+        accepts) raises ``UnicodeEncodeError``, which ``get`` counts as
+        ``read_error``
+        (``tests/test_adr11_author_census.py::test_unencodable_listed_key_is_read_error``).
         """
         return "/memory/" + urllib.parse.quote(key, safe=":")
 
@@ -250,7 +255,7 @@ class StrictRestStore:
 
         try:
             r = self._request(self.key_path(key))
-        except httpx.HTTPError:
+        except (httpx.HTTPError, UnicodeEncodeError):
             raise UnreadableEntry("read_error") from None
         if r.status_code == 404:
             return None
@@ -387,7 +392,7 @@ def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
         return None, "empty"
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
+            raw = json.loads(raw, object_pairs_hook=_unique_members)
         except DECODE_ERRORS:
             return None, "not_json"
     if not isinstance(raw, dict):

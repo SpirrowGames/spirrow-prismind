@@ -983,7 +983,12 @@ class TestFallbackSource:
 # --- PR #52 gate round 1 ------------------------------------------------------
 
 DEEP = b"[" * 100_000 + b"]" * 100_000
-BIG_INT = b'{"a": {"value": ' + b"1" * 5000 + b"}}"
+# One digit over the interpreter's active int/str conversion limit; the
+# big_int cases are skipped when the limit is disabled (0).
+_INT_LIMIT = sys.get_int_max_str_digits()
+DIGITS = "1" * (_INT_LIMIT + 1)
+_needs_int_limit = pytest.mark.skipif(_INT_LIMIT == 0, reason="int/str conversion limit disabled")
+BIG_INT = b'{"a": {"value": ' + DIGITS.encode() + b"}}"
 DUP_MEMBER = b'{"a": {"value": 1}, "a": {"value": 2}}'
 
 
@@ -991,14 +996,16 @@ class TestDecodeBoundaries:
     """Obj-1-2 / Obj-1-3: duplicate members, deep nesting and over-long
     integers fail through each boundary's own failure path."""
 
-    @pytest.mark.parametrize("bad", [DUP_MEMBER, DEEP, BIG_INT],
-                             ids=["duplicate", "deep", "big_int"])
+    @pytest.mark.parametrize("bad", [
+        pytest.param(DUP_MEMBER, id="duplicate"), pytest.param(DEEP, id="deep"),
+        pytest.param(BIG_INT, id="big_int", marks=_needs_int_limit)])
     def test_decode_source_raises_a_decode_error(self, bad):
         with pytest.raises(census_mod.DECODE_ERRORS):
             census_mod.decode_source(bad)
 
-    @pytest.mark.parametrize("bad", [DUP_MEMBER, DEEP, BIG_INT],
-                             ids=["duplicate", "deep", "big_int"])
+    @pytest.mark.parametrize("bad", [
+        pytest.param(DUP_MEMBER, id="duplicate"), pytest.param(DEEP, id="deep"),
+        pytest.param(BIG_INT, id="big_int", marks=_needs_int_limit)])
     def test_fallback_retries_then_stops(self, bad):
         reads = _Reads(_stable_read(bad), _stable_read(A))
         data, _ = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
@@ -1033,9 +1040,12 @@ class TestDecodeBoundaries:
         assert "not JSON" in err
 
     @pytest.mark.parametrize("body", [
-        b'{"value": {"user": "u"}, "value": {"user": "u", "identity_name": "Bohr"}}',
-        DEEP, b'{"value": ' + b"1" * 5000 + b"}",
-    ], ids=["duplicate", "deep", "big_int"])
+        pytest.param(b'{"value": {"user": "u"}, "value": {"user": "u", '
+                     b'"identity_name": "Bohr"}}', id="duplicate"),
+        pytest.param(DEEP, id="deep"),
+        pytest.param(b'{"value": ' + DIGITS.encode() + b"}", id="big_int",
+                     marks=_needs_int_limit),
+    ])
     def test_rest_get_is_read_error(self, tmp_path, capsys, body):
         storage = _seed()
         [ikey] = [k for k in storage if k.startswith(IDENTITY_PREFIX)]
@@ -1049,7 +1059,14 @@ class TestDecodeBoundaries:
         assert c["complete"] is False
         assert c["unreadable"]["identity"]["read_error"] == 1
 
-    @pytest.mark.parametrize("value", ["[" * 100_000, "1" * 5000], ids=["deep", "big_int"])
+    @pytest.mark.parametrize("value", [
+        pytest.param("[" * 100_000, id="deep"),
+        pytest.param(DIGITS, id="big_int", marks=_needs_int_limit),
+        # Round 2 Obj-2-1: a record stored as a JSON string is held to the
+        # same duplicate-member rule as one stored as an object.
+        pytest.param('{"user": "u", "identity_name": "Bohr", "identity_name": "Einstein"}',
+                     id="duplicate"),
+    ])
     def test_stored_string_value_is_not_json(self, value):
         store = _store()
         store.set(f"{IDENTITY_PREFIX}u:x", value)
@@ -1079,3 +1096,25 @@ def test_reserved_characters_read_their_own_record(tmp_path, capsys, suffix):
     gets = [p for p in seen if p.startswith("/memory/")]
     assert len(gets) == len(set(gets)) == 2
     assert all("#" not in p and "?" not in p for p in gets)
+
+
+def test_unencodable_listed_key_is_read_error(tmp_path, capsys):
+    # Round 2 Obj-2-3: the decoder accepts an escaped unpaired surrogate,
+    # which the URL encoder cannot represent; the entry is read_error.
+    storage = _seed()
+
+    def listing(prefix):
+        if prefix == IDENTITY_PREFIX:
+            keys = sorted(k for k in storage if k.startswith(prefix))
+            body = json.dumps({"keys": keys + [IDENTITY_PREFIX + "u:\ud800"]})
+            assert "\\ud800" in body
+            return httpx.Response(200, content=body.encode("ascii"))
+        return None
+
+    rc, out, _err, _ = _main_over_http(
+        tmp_path, capsys, _serve(storage, listing=listing), "--format", "json")
+    assert rc == 3
+    c = json.loads(out)
+    assert c["complete"] is False
+    assert c["unreadable"]["identity"]["read_error"] == 1
+    assert c["identities"]["identities"] == 1
