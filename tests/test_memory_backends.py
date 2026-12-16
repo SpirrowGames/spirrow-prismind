@@ -99,6 +99,22 @@ class TestFileStoreValidation:
         with pytest.raises(MemoryStoreError, match="does not exist"):
             read_store_file(tmp_path / "absent.json")
 
+    def test_lone_surrogate_is_refused(self, tmp_path):
+        for content in ('{"k": {"value": "\\ud800"}}', '{"\\udfff": {"value": 1}}'):
+            p = tmp_path / "s.json"
+            p.write_text(content, encoding="utf-8")
+            with pytest.raises(MemoryStoreError, match="surrogate"):
+                read_store_file(p)
+
+    @posix_only
+    def test_symlink_store_is_refused(self, store):
+        link = store.with_name("current.json")
+        link.symlink_to(store)
+        with pytest.raises(MemoryStoreError, match="symlink"):
+            read_store_file(link)
+        with pytest.raises(MemoryStoreError, match="symlink"):
+            MemoryClient(protocol="file", file_path=str(link))
+
     def test_empty_object_is_a_valid_store(self, tmp_path):
         assert read_store_file(_write_store(tmp_path / "s.json", {})) == {}
 
@@ -282,6 +298,77 @@ class TestFileStorePosix:
             client.set("k1", object())
         assert store.read_bytes() == before
 
+    def test_store_moved_during_write_is_not_recreated(self, store, monkeypatch):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        backend = client._backend
+        real_read = backend._read
+        moved = store.with_name("moved.json")
+
+        def read_then_move():
+            data = real_read()
+            store.rename(moved)
+            return data
+
+        monkeypatch.setattr(backend, "_read", read_then_move)
+        with pytest.raises(MemoryStoreError, match="disappeared"):
+            client.set("k1", 1)
+        assert not store.exists()
+        assert read_store_file(moved).keys() == {"k0"}
+        assert [p.name for p in store.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+    def test_symlink_swapped_in_after_open_is_refused_on_write(self, store, tmp_path):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        real = tmp_path / "real.json"
+        store.rename(real)
+        store.symlink_to(real)
+        with pytest.raises(MemoryStoreError, match="symlink"):
+            client.set("k1", 1)
+        assert store.is_symlink()
+
+    def test_lock_failure_is_a_backend_error(self, store, monkeypatch):
+        import errno
+
+        client = MemoryClient(protocol="file", file_path=str(store))
+        before = store.read_bytes()
+
+        def no_locks(fd, op):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(client._backend._fcntl, "flock", no_locks)
+        for call in (lambda: client.set("k1", 1), lambda: client.delete("k0")):
+            with pytest.raises(MemoryBackendError, match="cannot lock"):
+                call()
+        assert store.read_bytes() == before
+
+    def test_owner_and_mode_are_kept(self, store):
+        os.chmod(store, 0o640)
+        st = store.stat()
+        MemoryClient(protocol="file", file_path=str(store)).set("k1", 1)
+        after = store.stat()
+        assert (after.st_mode & 0o7777, after.st_uid, after.st_gid) == (
+            0o640, st.st_uid, st.st_gid)
+
+    def test_owner_change_failure_leaves_store_unchanged(self, store, monkeypatch):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        before = store.read_bytes()
+
+        def refuse(fd, uid, gid):
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(mc.os, "fchown", refuse)
+        with pytest.raises(MemoryBackendError) as ei:
+            client.set("k1", 1)
+        assert not isinstance(ei.value, MemoryWriteIndeterminateError)
+        assert store.read_bytes() == before
+        assert [p.name for p in store.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+    def test_surrogate_value_is_refused_and_store_kept(self, store):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        before = store.read_bytes()
+        with pytest.raises(MemoryBackendError):
+            client.set("k1", "\ud800")
+        assert store.read_bytes() == before
+
     def test_dir_sync_failure_is_indeterminate_and_visible(self, store, monkeypatch):
         client = MemoryClient(protocol="file", file_path=str(store))
 
@@ -311,10 +398,13 @@ class TestFileStorePosix:
             import os, signal, sys
             from spirrow_prismind.integrations.memory_client import MemoryClient
             c = MemoryClient(protocol="file", file_path=sys.argv[1])
-            def hook(s):
-                if s == sys.argv[2]:
+            real_replace = os.replace
+            def replace(src, dst):
+                if sys.argv[2] == "before_replace":
                     os.kill(os.getpid(), signal.SIGKILL)
-            c._backend._test_hook = hook
+                real_replace(src, dst)
+                os.kill(os.getpid(), signal.SIGKILL)
+            os.replace = replace
             c.set("k1", "new")
             """,
             str(store),
@@ -389,6 +479,30 @@ class TestRestFailClosed:
         with pytest.raises(MemoryBackendError):
             backend.get("k")
 
+    @pytest.mark.parametrize(
+        "response",
+        [httpx.Response(200, json={"success": False}),
+         httpx.Response(200, json={"error": "write refused"}),
+         httpx.Response(200, json={"success": "yes"}),
+         httpx.Response(200, json=[1])],
+    )
+    @pytest.mark.parametrize("op", ["set", "delete"])
+    def test_negative_write_ack_is_an_error(self, monkeypatch, response, op):
+        backend = _rest(monkeypatch, lambda req: response)
+        call = (lambda: backend.set("k", 1)) if op == "set" else (lambda: backend.delete("k"))
+        with pytest.raises(MemoryBackendError):
+            call()
+
+    @pytest.mark.parametrize(
+        "response",
+        [httpx.Response(204), httpx.Response(200, json={}),
+         httpx.Response(200, json={"success": True})],
+    )
+    def test_empty_or_positive_write_ack_is_success(self, monkeypatch, response):
+        backend = _rest(monkeypatch, lambda req: response)
+        assert backend.set("k", 1).success
+        assert backend.delete("k").success
+
     def test_listing_without_keys_is_an_error(self, monkeypatch):
         backend = _rest(monkeypatch, lambda req: httpx.Response(200, json={}))
         with pytest.raises(MemoryBackendError):
@@ -452,6 +566,29 @@ class TestMcpFailClosed:
         backend = _mcp(ALL_TOOLS, lambda n, a: result)
         with pytest.raises(MemoryBackendError):
             backend.get("k")
+
+    def test_found_true_needs_value(self):
+        backend = _mcp(ALL_TOOLS, lambda n, a: _text('{"found": true}'))
+        with pytest.raises(MemoryBackendError, match="no 'value'"):
+            backend.get("k")
+
+    def test_found_true_with_explicit_null_is_a_stored_null(self):
+        backend = _mcp(ALL_TOOLS, lambda n, a: _text('{"found": true, "value": null}'))
+        assert backend.get("k").value is None
+
+    @pytest.mark.parametrize(
+        "text", ['{"success": false, "error": "write refused"}', "ok", "{}", '{"success": 1}'])
+    def test_write_without_positive_ack_is_an_error(self, text):
+        backend = _mcp(ALL_TOOLS, lambda n, a: _text(text))
+        with pytest.raises(MemoryBackendError):
+            backend.set("k", 1)
+        with pytest.raises(MemoryBackendError):
+            backend.delete("k")
+
+    def test_write_with_positive_ack_is_success(self):
+        backend = _mcp(ALL_TOOLS, lambda n, a: _text('{"success": true}'))
+        assert backend.set("k", 1).success
+        assert backend.delete("k").success
 
     def test_tool_error_on_write_is_an_error(self):
         backend = _mcp(ALL_TOOLS, lambda n, a: _text("boom", is_error=True))
@@ -585,3 +722,129 @@ class TestToolDispatchSurfacesFailure:
              "allowed_roles": ["proposer"]},
         )
         assert result["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# Live availability, setup diagnostics, config and server start-up in file mode.
+# These open the store but never lock it, so a stand-in fcntl lets them run
+# on every platform.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_fcntl(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "fcntl", SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
+    )
+
+
+def _config(tmp_path: Path, store_path: str) -> Path:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[services]\n"
+        'memory_server_type = "file"\n'
+        f"memory_file_path = {json.dumps(store_path)}\n"
+        'memory_server_url = "http://memory.must-not-be-contacted"\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+class TestFileAvailabilityIsLive:
+    def test_availability_follows_the_file(self, store, fake_fcntl):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        assert client.is_available
+        assert client.storage_status()["available"] is True
+        store.write_text("[]", encoding="utf-8")
+        assert not client.is_available
+        assert client.storage_status()["available"] is False
+        assert mc.file_store_problem(str(store)) is not None
+        store.unlink()
+        assert not client.is_available
+        with pytest.raises(MemoryStoreError, match="does not exist"):
+            client.get("k0")
+
+    def test_problem_is_none_for_a_good_store(self, store, fake_fcntl):
+        assert mc.file_store_problem(str(store)) is None
+
+    def test_problem_without_fcntl(self, store, monkeypatch):
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        assert "fcntl" in mc.file_store_problem(str(store))
+
+
+class TestConfigFileMode:
+    def test_toml_loads_file_mode(self, tmp_path):
+        from spirrow_prismind.config import load_config
+
+        path = str(tmp_path / "store.json")
+        config = load_config(_config(tmp_path, path))
+        assert config.memory_type == "file"
+        assert config.memory_file_path == path
+        assert config.validate() == []
+
+    def test_relative_path_fails_validation(self, tmp_path):
+        from spirrow_prismind.config import load_config
+
+        config = load_config(_config(tmp_path, "store.json"))
+        assert any("absolute" in e for e in config.validate())
+
+
+class TestSetupDiagnosticsFileMode:
+    def _tools(self, tmp_path, store_path, monkeypatch):
+        from spirrow_prismind.tools import setup_tools as st
+
+        def no_network(*a, **k):
+            raise AssertionError("file mode must not contact a memory server")
+
+        monkeypatch.setattr(st.httpx, "get", no_network)
+        monkeypatch.setattr(st.httpx, "stream", no_network)
+        tools = st.SetupTools(str(_config(tmp_path, store_path)))
+        monkeypatch.setattr(
+            tools, "_check_rag_service",
+            lambda *a, **k: st.ServiceStatus(name="RAG", available=True))
+        monkeypatch.setattr(
+            tools, "_get_rag_connection_info",
+            lambda *a, **k: st.ServiceConnectionInfo(name="RAG", url=""))
+        return tools
+
+    def test_good_store_is_reported_available(self, tmp_path, store, fake_fcntl, monkeypatch):
+        tools = self._tools(tmp_path, str(store), monkeypatch)
+        memory = [s for s in tools.check_services_status(detailed=True).services
+                  if "Memory" in s.name]
+        assert len(memory) == 1 and memory[0].available and memory[0].protocol == "file"
+        info = tools.get_connection_info().memory_server
+        assert (info.protocol, info.status) == ("file", "connected")
+
+    def test_bad_store_is_reported_unavailable(self, tmp_path, fake_fcntl, monkeypatch):
+        tools = self._tools(tmp_path, str(tmp_path / "absent.json"), monkeypatch)
+        memory = [s for s in tools.check_services_status().services if "Memory" in s.name]
+        assert len(memory) == 1 and not memory[0].available
+        assert tools.get_connection_info().memory_server.status == "disconnected"
+
+
+class TestServerStartupFileMode:
+    def _start(self, tmp_path, store_path, monkeypatch):
+        from spirrow_prismind import server as srv
+
+        monkeypatch.setenv("PRISMIND_CONFIG", str(_config(tmp_path, store_path)))
+        monkeypatch.setattr(srv, "RAGClient", MagicMock())
+        monkeypatch.setattr(srv.PrismindServer, "_load_google_credentials", lambda self: None)
+        server = srv.PrismindServer()
+        asyncio.run(server._do_initialization())
+        return server
+
+    def test_valid_store_starts_in_file_mode(self, tmp_path, store, fake_fcntl, monkeypatch):
+        server = self._start(tmp_path, str(store), monkeypatch)
+        assert server._memory_client.storage_status() == {
+            "kind": "file", "location": str(store), "available": True}
+
+    @pytest.mark.parametrize("content", [None, "[]", "{broken"])
+    def test_missing_or_malformed_store_stops_startup(
+            self, tmp_path, fake_fcntl, monkeypatch, content):
+        p = tmp_path / "store.json"
+        if content is not None:
+            p.write_text(content, encoding="utf-8")
+        with pytest.raises(MemoryStoreError):
+            self._start(tmp_path, str(p), monkeypatch)
+        if content is None:
+            assert not p.exists()

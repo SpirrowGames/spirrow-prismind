@@ -510,32 +510,34 @@ class SetupTools:
             )
 
     def _check_memory_file(self, path: str, detailed: bool, now: str) -> ServiceStatus:
-        """Report the file store: usable only if the platform has fcntl and
-        the file exists and has the store's structure. Never names a key or
-        a value."""
-        from ..integrations.memory_client import MemoryStoreError, read_store_file
+        """Report the file store through ``file_store_problem``, the same
+        check ``FileMemoryBackend.is_available`` uses. Never names a key or a
+        value. Pinned by
+        ``tests/test_memory_backends.py::TestSetupDiagnosticsFileMode``."""
+        from ..integrations.memory_client import (
+            MemoryStoreError,
+            file_store_problem,
+            read_store_file,
+        )
 
-        def status(available: bool, message: str) -> ServiceStatus:
-            return ServiceStatus(
-                name="Memory Store (file)",
-                available=available,
-                url=path,
-                message=message,
-                protocol="file" if detailed else "",
-                last_checked=now,
-            )
-
-        if not path or not Path(path).is_absolute():
-            return status(False, "memory_file_path が絶対パスで設定されていません。")
-        try:
-            import fcntl  # noqa: F401
-        except ImportError:
-            return status(False, "file モードは POSIX（fcntl）が必要です。この環境では使えません。")
-        try:
-            data = read_store_file(Path(path))
-        except MemoryStoreError as e:
-            return status(False, f"保存ファイルを使えません: {e}")
-        return status(True, f"保存ファイルを読めました（{len(data)} キー）。")
+        problem = file_store_problem(path)
+        if problem is None:
+            try:
+                count = len(read_store_file(Path(path)))
+            except MemoryStoreError as e:
+                problem = str(e)
+        if problem is None:
+            message = f"保存ファイルを読めました（{count} キー）。"
+        else:
+            message = f"保存ファイルを使えません: {problem}"
+        return ServiceStatus(
+            name="Memory Store (file)",
+            available=problem is None,
+            url=path,
+            message=message,
+            protocol="file" if detailed else "",
+            last_checked=now,
+        )
 
     def _check_memory_service(
         self, url: str, protocol: str, timeout: float, detailed: bool, now: str

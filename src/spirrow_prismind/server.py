@@ -1608,7 +1608,8 @@ class PrismindServer:
 
         # protocol "file" raises here when the store file is missing,
         # unreadable or malformed, or the platform has no fcntl: startup
-        # stops instead of running on an empty store.
+        # stops instead of running on an empty store
+        # (tests/test_memory_backends.py::TestServerStartupFileMode::test_missing_or_malformed_store_stops_startup).
         self._memory_client = MemoryClient(
             base_url=self.config.memory_url,
             connect_timeout=3.0,

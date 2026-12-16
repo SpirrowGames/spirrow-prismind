@@ -12,9 +12,10 @@ projects_folder_id = ""
 [services]
 # Where memory (sessions, identities, current project, ...) is stored.
 #   "file" - one local JSON file at memory_file_path. POSIX only (needs
-#            fcntl); refused at start-up elsewhere. The file must exist:
-#            it is never created automatically. For a new environment,
-#            write `{}` to it first.
+#            fcntl); refused at start-up elsewhere. The file must exist as
+#            a regular file (not a symlink): it is never created
+#            automatically. For a new environment, write `{}` to it first.
+#            Stop every process using it before moving or replacing it.
 #   "rest" - a REST memory server at memory_server_url
 #   "mcp"  - an MCP/SSE memory server at memory_server_url
 # There is no fallback between them. With "rest" or "mcp", a server that

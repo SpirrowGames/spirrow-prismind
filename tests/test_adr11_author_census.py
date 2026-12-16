@@ -886,24 +886,23 @@ class TestFallbackSource:
         """Write the cache with the real file-store writer
         (``FileMemoryBackend.set``; the former fallback cache has the same
         format), so a change to its format reds these tests; ``extra``
-        malformed entries are then spliced into that file. The lock and the
-        directory fsync are stubbed so the writer also runs where ``fcntl``
-        is missing; the format is what these tests read."""
-        import threading
-
+        malformed entries are then spliced into that file. The backend is
+        built by its normal constructor; only the platform pieces (``fcntl``,
+        owner/mode calls, the directory fsync) are stubbed so the writer also
+        runs where they are missing -- the format is what these tests read."""
         from spirrow_prismind.integrations import memory_client as mc
 
         f = tmp_path / ".prismind_memory_cache.json"
         f.write_text("{}", encoding="utf-8")
-        writer = mc.FileMemoryBackend.__new__(mc.FileMemoryBackend)
-        writer.path = f
-        writer.lock_path = tmp_path / ".prismind_memory_cache.json.lock"
-        writer._thread_lock = threading.Lock()
-        writer._test_hook = None
-        writer._fcntl = SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
-        writer._fsync_dir = lambda directory: None
-        for k, e in storage.items():
-            assert writer.set(k, e.value).success
+        fake_fcntl = SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
+        with patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                patch.object(mc.os, "fchown", lambda *a: None, create=True), \
+                patch.object(mc.os, "fchmod", lambda *a: None, create=True), \
+                patch.object(mc.FileMemoryBackend, "_fsync_dir",
+                             staticmethod(lambda directory: None)):
+            writer = mc.FileMemoryBackend(str(f))
+            for k, e in storage.items():
+                assert writer.set(k, e.value).success
         if extra:
             raw = json.loads(f.read_text(encoding="utf-8"))
             assert set(raw) == set(storage)

@@ -348,6 +348,13 @@ class MemoryBackend(ABC):
         """Check if the backend is available."""
         ...
 
+    def ensure_available(self) -> None:
+        """Raise :class:`MemoryBackendError` if the backend cannot be used."""
+        if not self.is_available:
+            raise MemoryBackendError(
+                f"memory backend ({self.kind}) at {self.location} is not available"
+            )
+
     @property
     @abstractmethod
     def kind(self) -> str:
@@ -391,6 +398,32 @@ class MemoryBackend(ABC):
 # ===================
 
 
+def _has_surrogate(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _strings_ok(node: Any) -> bool:
+    """False if any key or string in ``node`` holds a lone surrogate."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _has_surrogate(item):
+                return False
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                if _has_surrogate(k):
+                    return False
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
+
+
 def validate_store_data(data: Any) -> dict[str, dict[str, Any]]:
     """Check that ``data`` is the file store's structure and return it.
 
@@ -398,9 +431,10 @@ def validate_store_data(data: Any) -> dict[str, dict[str, Any]]:
     carries ``value`` (and optionally ``created_at`` / ``updated_at``) -- the
     format of the former fallback cache, so an existing cache file is a valid
     store as is. Anything else (``null``, a list, an entry that is not an
-    object or lacks ``value``) raises :class:`MemoryStoreError`. The message
-    never quotes a key or a value. Pinned by
-    ``tests/test_memory_backends.py::TestFileStoreValidation``.
+    object or lacks ``value``) raises :class:`MemoryStoreError`, and so does
+    a key or string holding a lone surrogate (``"\\ud800"``), which JSON
+    accepts but UTF-8 cannot write back. The message never quotes a key or a
+    value. Pinned by ``tests/test_memory_backends.py::TestFileStoreValidation``.
     """
     if not isinstance(data, dict):
         raise MemoryStoreError(
@@ -415,11 +449,34 @@ def validate_store_data(data: Any) -> dict[str, dict[str, Any]]:
             f"memory store has {bad} entr{'y' if bad == 1 else 'ies'} that are "
             "not an object with a 'value' field"
         )
+    if not _strings_ok(data):
+        raise MemoryStoreError(
+            "memory store holds a string with a lone surrogate, which cannot "
+            "be written back as UTF-8"
+        )
     return data
 
 
-def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
-    """Read and validate one store file; raise :class:`MemoryStoreError`."""
+def load_store_file(path: Path) -> tuple[bytes, dict[str, dict[str, Any]]]:
+    """Read one store file; return its bytes and the validated data.
+
+    A symlink, a missing file, a read failure or an invalid structure raises
+    :class:`MemoryStoreError`.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise MemoryStoreError(f"memory store file does not exist: {path}") from None
+    except OSError as e:
+        raise MemoryStoreError(
+            f"memory store file unreadable: {path} ({type(e).__name__})"
+        ) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise MemoryStoreError(
+            f"memory store path is a symlink: {path}; configure the real file"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise MemoryStoreError(f"memory store path is not a regular file: {path}")
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -434,16 +491,52 @@ def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
         raise MemoryStoreError(
             f"memory store file is not JSON: {path} ({type(e).__name__})"
         ) from None
-    return validate_store_data(data)
+    return raw, validate_store_data(data)
+
+
+def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
+    """Read and validate one store file; raise :class:`MemoryStoreError`."""
+    return load_store_file(path)[1]
+
+
+def file_store_problem(path: str) -> Optional[str]:
+    """Why the file store at ``path`` cannot be used now, or ``None``.
+
+    The one check behind both ``FileMemoryBackend.is_available`` and the
+    setup diagnostics (``SetupTools._check_memory_file``): an absolute path,
+    a platform with ``fcntl``, and a file :func:`load_store_file` accepts.
+    Pinned by ``tests/test_memory_backends.py::TestFileAvailabilityIsLive``.
+    """
+    if not path or not Path(path).is_absolute():
+        return f"memory_file_path must be an absolute path, got {path!r}"
+    try:
+        import fcntl  # noqa: F401
+    except ImportError:
+        return (
+            "memory_server_type 'file' needs POSIX file locking (fcntl), "
+            "which this platform does not have"
+        )
+    try:
+        load_store_file(Path(path))
+    except MemoryStoreError as e:
+        return str(e)
+    return None
 
 
 class FileMemoryBackend(MemoryBackend):
     """The JSON file store, selected by ``memory_server_type = "file"``.
 
-    The file must already exist; this backend never creates it. Its absence,
-    a read failure, or a structure :func:`validate_store_data` refuses raises
-    :class:`MemoryStoreError` when the backend is opened and on every later
-    read (``tests/test_memory_backends.py::TestFileStoreValidation``).
+    The file must already exist as a regular file (not a symlink); this
+    backend never creates it. Its absence, a read failure, or a structure
+    :func:`validate_store_data` refuses raises :class:`MemoryStoreError` when
+    the backend is opened and on every later read and write
+    (``tests/test_memory_backends.py::TestFileStoreValidation``). If the file
+    disappears between a write's re-read and its replace, the write raises
+    and does not recreate it
+    (``tests/test_memory_backends.py::TestFileStorePosix::test_store_moved_during_write_is_not_recreated``).
+    That narrows, but cannot close, the window before the final rename: an
+    operator who moves or replaces the store must stop every process that
+    has it open first.
 
     Reads take no lock and read the file every time; nothing is kept in
     memory. A reader sees the old or the new complete JSON object, because
@@ -458,12 +551,18 @@ class FileMemoryBackend(MemoryBackend):
     the directory is synced. Concurrent writers in different processes keep
     each other's updates
     (``tests/test_memory_backends.py::TestFileStorePosix::test_concurrent_processes_keep_every_update``).
+    A failure to open or take the lock raises :class:`MemoryBackendError`
+    (``...::test_lock_failure_is_a_backend_error``).
 
     A write answers success only after the temporary file in the same
-    directory is written and fsynced, ``os.replace`` has put it in place and
-    the directory is fsynced. A failure before the replace raises
-    :class:`MemoryBackendError` with the store unchanged; a failed directory
-    sync after it raises :class:`MemoryWriteIndeterminateError`.
+    directory has been given the store's owner, group and permission bits,
+    written and fsynced, ``os.replace`` has put it in place and the
+    directory is fsynced. If the owner or group cannot be kept, the write
+    fails and the store is unchanged
+    (``...::test_owner_change_failure_leaves_store_unchanged``). A failure
+    before the replace raises :class:`MemoryBackendError` with the store
+    unchanged; a failed directory sync after it raises
+    :class:`MemoryWriteIndeterminateError`.
 
     POSIX only: ``fcntl`` is imported here, not at module import, so the rest
     and mcp backends load on any platform. Where ``fcntl`` is missing (Windows)
@@ -487,13 +586,16 @@ class FileMemoryBackend(MemoryBackend):
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._thread_lock = threading.Lock()
-        # Test seam: called with "before_replace" / "after_replace".
-        self._test_hook: Optional[Callable[[str], None]] = None
-        read_store_file(self.path)
+        load_store_file(self.path)
 
     @property
     def is_available(self) -> bool:
-        return True
+        """Whether the store can be used now (re-checked on every call)."""
+        return file_store_problem(str(self.path)) is None
+
+    def ensure_available(self) -> None:
+        """Each operation validates the file itself and raises the specific
+        :class:`MemoryStoreError`, so nothing is checked up front."""
 
     @property
     def kind(self) -> str:
@@ -509,6 +611,10 @@ class FileMemoryBackend(MemoryBackend):
     def _read(self) -> dict[str, dict[str, Any]]:
         return read_store_file(self.path)
 
+    def snapshot(self) -> tuple[bytes, dict[str, dict[str, Any]]]:
+        """The store's bytes and validated data from one read."""
+        return load_store_file(self.path)
+
     @contextmanager
     def _exclusive(self):
         with self._thread_lock:
@@ -520,7 +626,13 @@ class FileMemoryBackend(MemoryBackend):
                     f"({type(e).__name__})"
                 ) from None
             try:
-                self._fcntl.flock(fd, self._fcntl.LOCK_EX)
+                try:
+                    self._fcntl.flock(fd, self._fcntl.LOCK_EX)
+                except OSError as e:
+                    raise MemoryBackendError(
+                        f"cannot lock memory store lock file {self.lock_path} "
+                        f"({type(e).__name__}: {e.strerror or e})"
+                    ) from None
                 yield
             finally:
                 os.close(fd)
@@ -537,10 +649,6 @@ class FileMemoryBackend(MemoryBackend):
             self._write(data)
             return result
 
-    def _hook(self, stage: str) -> None:
-        if self._test_hook is not None:
-            self._test_hook(stage)
-
     @staticmethod
     def _fsync_dir(directory: Path) -> None:
         fd = os.open(directory, os.O_RDONLY)
@@ -555,20 +663,30 @@ class FileMemoryBackend(MemoryBackend):
         replaced = False
         try:
             payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            try:
+                st = os.lstat(self.path)
+            except FileNotFoundError:
+                raise MemoryStoreError(
+                    f"memory store file disappeared during the write: {self.path}; "
+                    "not recreated"
+                ) from None
+            if not stat.S_ISREG(st.st_mode):
+                raise MemoryStoreError(
+                    f"memory store path is no longer a regular file: {self.path}"
+                )
             fd, tmp = tempfile.mkstemp(
                 dir=directory, prefix=f".{self.path.name}.", suffix=".tmp"
             )
             with os.fdopen(fd, "wb") as f:
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            try:
-                os.chmod(tmp, stat.S_IMODE(os.stat(self.path).st_mode))
-            except FileNotFoundError:
-                pass
-            self._hook("before_replace")
             os.replace(tmp, self.path)
             replaced = True
+        except MemoryStoreError:
+            raise
         except (OSError, TypeError, ValueError) as e:
             raise MemoryBackendError(
                 f"memory store write failed before the file was replaced; the "
@@ -580,7 +698,6 @@ class FileMemoryBackend(MemoryBackend):
                     os.unlink(tmp)
                 except OSError:
                     pass
-        self._hook("after_replace")
         try:
             self._fsync_dir(directory)
         except OSError as e:
@@ -708,7 +825,13 @@ class RestMemoryBackend(MemoryBackend):
         json_data: Optional[dict] = None,
         params: Optional[dict] = None,
     ) -> Any:
-        """Make an HTTP request with retry; raise on anything but 2xx JSON."""
+        """Make an HTTP request with retry; return the parsed JSON body.
+
+        Raises on any non-2xx status, transport error or non-JSON body. An
+        empty 2xx body is returned as ``{}``: ``set`` / ``delete`` accept it
+        as an acknowledgement, ``get`` / ``list_keys`` reject it because it
+        carries no ``value`` / ``keys``.
+        """
         if not self._available:
             raise MemoryBackendError(
                 f"REST memory server at {self.base_url} is not available"
@@ -764,16 +887,33 @@ class RestMemoryBackend(MemoryBackend):
             updated_at=result.get("updated_at", ""),
         )
 
+    @staticmethod
+    def _check_write_ack(body: Any, what: str) -> None:
+        """Refuse a 2xx write answer that says it failed.
+
+        The positive acknowledgement schema of the REST API is unconfirmed,
+        so an empty body or an object without ``success`` / ``error`` is
+        accepted; a non-object body, ``"success"`` other than ``true``, or an
+        ``"error"`` field raises
+        (``tests/test_memory_backends.py::TestRestFailClosed::test_negative_write_ack_is_an_error``).
+        """
+        if not isinstance(body, dict):
+            raise MemoryBackendError(f"REST memory {what} answered a non-object body")
+        if ("success" in body and body["success"] is not True) or body.get("error"):
+            raise MemoryBackendError(f"REST memory {what} answered a failure")
+
     def set(self, key: str, value: Any) -> MemoryOperationResult:
         """Set a value."""
-        self._make_request("POST", f"/memory/{key}", json_data={"value": value})
+        body = self._make_request("POST", f"/memory/{key}", json_data={"value": value})
+        self._check_write_ack(body, "set")
         return MemoryOperationResult(
             success=True, key=key, message="Value set (rest)"
         )
 
     def delete(self, key: str) -> MemoryOperationResult:
         """Delete a key."""
-        self._make_request("DELETE", f"/memory/{key}")
+        body = self._make_request("DELETE", f"/memory/{key}")
+        self._check_write_ack(body, "delete")
         return MemoryOperationResult(
             success=True, key=key, message="Key deleted (rest)"
         )
@@ -799,7 +939,9 @@ class McpMemoryBackend(MemoryBackend):
     Fail-closed: a connection failure, a tool result with ``isError``, an
     answer that is not the expected JSON, or a server without a matching tool
     raises :class:`MemoryBackendError`. Only an explicit ``"found": false``
-    from the get tool means "key absent"
+    from the get tool means "key absent"; ``"found": true`` must come with a
+    ``value`` field. The supported write acknowledgement is a JSON object
+    with ``"success": true``; anything else from set / delete raises
     (``tests/test_memory_backends.py::TestMcpFailClosed``).
     """
 
@@ -962,6 +1104,14 @@ class McpMemoryBackend(MemoryBackend):
             )
         return data
 
+    def _check_write_ack(self, tool_name: str, arguments: dict) -> None:
+        """Call a write tool; anything but ``{"success": true}`` raises."""
+        data = self._call_tool_json(tool_name, arguments)
+        if data.get("success") is not True:
+            raise MemoryBackendError(
+                f"MCP tool '{tool_name}' did not acknowledge the write"
+            )
+
     def get(self, key: str) -> Optional[MemoryEntry]:
         """Get a value; ``None`` only for an explicit ``"found": false``."""
         tool_name = self._find_tool(("memory_get", "get", "read"), "get")
@@ -972,6 +1122,10 @@ class McpMemoryBackend(MemoryBackend):
         if found is not True:
             raise MemoryBackendError(
                 f"MCP tool '{tool_name}' answer has no boolean 'found'"
+            )
+        if "value" not in data:
+            raise MemoryBackendError(
+                f"MCP tool '{tool_name}' answer has found=true but no 'value'"
             )
         return MemoryEntry(
             key=key,
@@ -985,7 +1139,7 @@ class McpMemoryBackend(MemoryBackend):
         tool_name = self._find_tool(("memory_set", "set", "write", "store"), "set")
         if not isinstance(value, str):
             value = json.dumps(value)
-        self._call_tool(tool_name, {"key": key, "value": value})
+        self._check_write_ack(tool_name, {"key": key, "value": value})
         return MemoryOperationResult(
             success=True, key=key, message=f"Value set via MCP ({tool_name})"
         )
@@ -993,7 +1147,7 @@ class McpMemoryBackend(MemoryBackend):
     def delete(self, key: str) -> MemoryOperationResult:
         """Delete a key via MCP tool call."""
         tool_name = self._find_tool(("memory_delete", "delete", "remove"), "delete")
-        self._call_tool(tool_name, {"key": key})
+        self._check_write_ack(tool_name, {"key": key})
         return MemoryOperationResult(
             success=True, key=key, message=f"Key deleted via MCP ({tool_name})"
         )
@@ -1100,11 +1254,7 @@ class MemoryClient:
     # ===================
 
     def _require_backend(self) -> MemoryBackend:
-        if not self._backend.is_available:
-            raise MemoryBackendError(
-                f"memory backend ({self._backend.kind}) at "
-                f"{self._backend.location} is not available"
-            )
+        self._backend.ensure_available()
         return self._backend
 
     def get(self, key: str) -> Optional[MemoryEntry]:

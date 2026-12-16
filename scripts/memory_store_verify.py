@@ -8,7 +8,10 @@ pre-stop copy C0 with the post-stop file C1 or two diverged store files.
 Both files are validated with the store's own rules (missing, unreadable,
 not a JSON object, or an entry without ``value`` exits 2). Each side is
 normalised to ``{key: {value, created_at, updated_at}}`` and serialised
-with sorted keys; the two are equal exactly when those serialisations are.
+as sorted, ASCII-escaped JSON; the two are equal exactly when those
+serialisations are, so a changed type (``true`` vs ``1``, ``1`` vs ``1.0``)
+is a mismatch
+(``tests/test_memory_store_verify.py::test_type_changes_are_mismatches``).
 
 The output never contains a key or a value: only whether the two match,
 key counts, the count of keys that differ or exist on one side only, the
@@ -36,17 +39,20 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from spirrow_prismind.integrations.memory_client import (
+    FileMemoryBackend,
     MemoryBackendError,
     MemoryClient,
-    read_store_file,
+    load_store_file,
 )
 
 EXIT_MATCH = 0
 EXIT_MISMATCH = 1
 EXIT_UNREADABLE = 2
 
+Store = dict[str, dict[str, Any]]
 
-def _normalise_raw(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+
+def _normalise(data: Store) -> Store:
     return {
         k: {
             "value": e["value"],
@@ -57,52 +63,52 @@ def _normalise_raw(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]
     }
 
 
-def _read_via_client(path: str) -> dict[str, dict[str, Any]]:
+def _canonical(node: Any) -> str:
+    """Sorted, ASCII-escaped JSON: equal exactly when the JSON is equal, so
+    ``true`` vs ``1`` and ``1`` vs ``1.0`` differ (Python ``==`` would not)."""
+    return json.dumps(node, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def _read_raw(path: str) -> tuple[bytes, Store]:
+    raw, data = load_store_file(Path(path))
+    return raw, _normalise(data)
+
+
+def _read_via_client(path: str) -> tuple[bytes, Store]:
+    """Open the store with ``MemoryClient`` in file mode, as a fresh process
+    of the new code does, and take one validated snapshot from it."""
     client = MemoryClient(protocol="file", file_path=path)
     try:
-        out: dict[str, dict[str, Any]] = {}
-        for key in client.list_keys():
-            entry = client.get(key)
-            if entry is None:
-                raise MemoryBackendError("a listed key could not be read back")
-            out[key] = {
-                "value": entry.value,
-                "created_at": entry.created_at,
-                "updated_at": entry.updated_at,
-            }
-        return out
+        backend = client._backend
+        assert isinstance(backend, FileMemoryBackend)
+        raw, data = backend.snapshot()
+        return raw, _normalise(data)
     finally:
         client.close()
 
 
-def _digest(data: dict[str, dict[str, Any]]) -> str:
-    text = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _file_sha256(path: str) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
 def compare(store: str, baseline: str, raw_store: bool) -> tuple[int, dict[str, Any]]:
     try:
-        if raw_store:
-            s = _normalise_raw(read_store_file(Path(store)))
-        else:
-            s = _read_via_client(store)
-        b = _normalise_raw(read_store_file(Path(baseline)))
-        s_sha, b_sha = _file_sha256(store), _file_sha256(baseline)
-    except (MemoryBackendError, OSError) as e:
+        s_raw, s = _read_raw(store) if raw_store else _read_via_client(store)
+        b_raw, b = _read_raw(baseline)
+        s_canon = {k: _canonical(v) for k, v in s.items()}
+        b_canon = {k: _canonical(v) for k, v in b.items()}
+        s_all, b_all = _canonical(s), _canonical(b)
+    except (MemoryBackendError, OSError, ValueError) as e:
         return EXIT_UNREADABLE, {"error": f"{type(e).__name__}: {e}"}
-    both = s.keys() & b.keys()
+    s_sha = hashlib.sha256(s_raw).hexdigest()
+    b_sha = hashlib.sha256(b_raw).hexdigest()
+    both = s_canon.keys() & b_canon.keys()
     report = {
-        "match": s == b,
-        "store": {"keys": len(s), "file_sha256": s_sha, "normalised_sha256": _digest(s)},
-        "baseline": {"keys": len(b), "file_sha256": b_sha, "normalised_sha256": _digest(b)},
+        "match": s_all == b_all,
+        "store": {"keys": len(s), "file_sha256": s_sha,
+                  "normalised_sha256": hashlib.sha256(s_all.encode("ascii")).hexdigest()},
+        "baseline": {"keys": len(b), "file_sha256": b_sha,
+                     "normalised_sha256": hashlib.sha256(b_all.encode("ascii")).hexdigest()},
         "file_sha256_equal": s_sha == b_sha,
-        "keys_only_in_store": len(s.keys() - b.keys()),
-        "keys_only_in_baseline": len(b.keys() - s.keys()),
-        "keys_with_different_content": sum(1 for k in both if s[k] != b[k]),
+        "keys_only_in_store": len(s_canon.keys() - b_canon.keys()),
+        "keys_only_in_baseline": len(b_canon.keys() - s_canon.keys()),
+        "keys_with_different_content": sum(1 for k in both if s_canon[k] != b_canon[k]),
         "store_read_via": "raw" if raw_store else "MemoryClient(file)",
     }
     return (EXIT_MATCH if report["match"] else EXIT_MISMATCH), report

@@ -110,3 +110,23 @@ def test_store_read_through_memory_client(tmp_path, capsys):
     assert code == 0
     assert report["store_read_via"] == "MemoryClient(file)"
     assert report["file_sha256_equal"] is True
+
+
+@pytest.mark.parametrize("a, b", [(True, 1), (1, 1.0), (False, 0), ([1], [True])])
+def test_type_changes_are_mismatches(tmp_path, capsys, a, b):
+    sa = _store(tmp_path / "a.json", {"k": {"value": a}})
+    sb = _store(tmp_path / "b.json", {"k": {"value": b}})
+    code, report, _ = _run(capsys, "--raw-store", "--store", sa, "--baseline", sb)
+    assert code == 1
+    assert report["match"] is False
+    assert report["keys_with_different_content"] == 1
+    assert report["store"]["normalised_sha256"] != report["baseline"]["normalised_sha256"]
+
+
+def test_lone_surrogate_store_exits_2_without_traceback(tmp_path, capsys):
+    a = _store(tmp_path / "a.json", _data())
+    b = tmp_path / "b.json"
+    b.write_text('{"k": {"value": "\\ud800"}}', encoding="utf-8")
+    code, report, _ = _run(capsys, "--raw-store", "--store", a, "--baseline", str(b))
+    assert code == 2
+    assert "surrogate" in report["error"]
