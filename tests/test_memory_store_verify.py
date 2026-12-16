@@ -105,10 +105,11 @@ def test_output_never_contains_keys_or_values(tmp_path, capsys):
 @pytest.mark.skipif(not HAS_FCNTL, reason="reads through file mode, POSIX only; runs in Linux CI")
 def test_store_read_through_memory_client(tmp_path, capsys):
     a = _store(tmp_path / "a.json", _data())
+    Path(a).chmod(0o600)
     b = _store(tmp_path / "b.json", _data())
     code, report, _ = _run(capsys, "--store", a, "--baseline", b)
     assert code == 0
-    assert report["store_read_via"] == "MemoryClient(file)"
+    assert report["store_read_via"] == "FileMemoryBackend"
     assert report["file_sha256_equal"] is True
 
 
@@ -130,3 +131,17 @@ def test_lone_surrogate_store_exits_2_without_traceback(tmp_path, capsys):
     code, report, _ = _run(capsys, "--raw-store", "--store", a, "--baseline", str(b))
     assert code == 2
     assert "surrogate" in report["error"]
+
+
+DEEP = "[" * 100000 + "]" * 100000
+
+
+def test_deeply_nested_store_exits_2(tmp_path, capsys):
+    a = _store(tmp_path / "a.json", _data())
+    b = tmp_path / "b.json"
+    b.write_text('{"k": {"value": %s}}' % DEEP, encoding="utf-8")
+    for argv in (["--raw-store", "--store", a, "--baseline", str(b)],
+                 ["--raw-store", "--store", str(b), "--baseline", a]):
+        code, report, _ = _run(capsys, *argv)
+        assert code == 2
+        assert "error" in report

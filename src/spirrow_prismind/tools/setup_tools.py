@@ -510,22 +510,13 @@ class SetupTools:
             )
 
     def _check_memory_file(self, path: str, detailed: bool, now: str) -> ServiceStatus:
-        """Report the file store through ``file_store_problem``, the same
+        """Report the file store through ``check_file_store``, the same
         check ``FileMemoryBackend.is_available`` uses. Never names a key or a
         value. Pinned by
         ``tests/test_memory_backends.py::TestSetupDiagnosticsFileMode``."""
-        from ..integrations.memory_client import (
-            MemoryStoreError,
-            file_store_problem,
-            read_store_file,
-        )
+        from ..integrations.memory_client import check_file_store
 
-        problem = file_store_problem(path)
-        if problem is None:
-            try:
-                count = len(read_store_file(Path(path)))
-            except MemoryStoreError as e:
-                problem = str(e)
+        problem, count = check_file_store(path)
         if problem is None:
             message = f"保存ファイルを読めました（{count} キー）。"
         else:

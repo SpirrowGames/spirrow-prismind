@@ -487,11 +487,29 @@ def load_store_file(path: Path) -> tuple[bytes, dict[str, dict[str, Any]]]:
         ) from None
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as e:
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
         raise MemoryStoreError(
-            f"memory store file is not JSON: {path} ({type(e).__name__})"
+            f"memory store file is not JSON this reader can load: {path} "
+            f"({type(e).__name__})"
         ) from None
     return raw, validate_store_data(data)
+
+
+def check_owner_only(path: Path, st: os.stat_result) -> None:
+    """Refuse a store whose permission bits give its group or others access.
+
+    The replacement file is created owner-only and then given the store's
+    mode; with an owner-only mode the ACL mask stays empty, so a default ACL
+    the directory passes to the new file grants nobody else access. A mode
+    with group or other bits could widen that mask and expose the store.
+    Checked on POSIX only, where file mode can run at all. Pinned by
+    ``tests/test_memory_backends.py::TestFileStorePosix::test_group_or_other_access_is_refused``.
+    """
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
+        raise MemoryStoreError(
+            f"memory store file must be owner-only (mode 0600 or stricter), "
+            f"got {oct(stat.S_IMODE(st.st_mode))}: {path}"
+        )
 
 
 def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
@@ -499,35 +517,46 @@ def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
     return load_store_file(path)[1]
 
 
-def file_store_problem(path: str) -> Optional[str]:
-    """Why the file store at ``path`` cannot be used now, or ``None``.
+def check_file_store(path: str) -> tuple[Optional[str], int]:
+    """Whether the file store at ``path`` can be used now.
 
-    The one check behind both ``FileMemoryBackend.is_available`` and the
-    setup diagnostics (``SetupTools._check_memory_file``): an absolute path,
-    a platform with ``fcntl``, and a file :func:`load_store_file` accepts.
+    Returns ``(problem, key_count)``: ``problem`` is ``None`` when usable,
+    otherwise why not (``key_count`` is then 0). The one check behind both
+    ``FileMemoryBackend.is_available`` and the setup diagnostics
+    (``SetupTools._check_memory_file``): an absolute path, a platform with
+    ``fcntl``, an owner-only regular file :func:`load_store_file` accepts.
     Pinned by ``tests/test_memory_backends.py::TestFileAvailabilityIsLive``.
     """
     if not path or not Path(path).is_absolute():
-        return f"memory_file_path must be an absolute path, got {path!r}"
+        return f"memory_file_path must be an absolute path, got {path!r}", 0
     try:
         import fcntl  # noqa: F401
     except ImportError:
         return (
             "memory_server_type 'file' needs POSIX file locking (fcntl), "
             "which this platform does not have"
-        )
+        ), 0
     try:
-        load_store_file(Path(path))
+        p = Path(path)
+        _, data = load_store_file(p)
+        check_owner_only(p, os.stat(p))
     except MemoryStoreError as e:
-        return str(e)
-    return None
+        return str(e), 0
+    except OSError as e:
+        return f"memory store file unreadable: {path} ({type(e).__name__})", 0
+    return None, len(data)
+
+
+def file_store_problem(path: str) -> Optional[str]:
+    """Why the file store at ``path`` cannot be used now, or ``None``."""
+    return check_file_store(path)[0]
 
 
 class FileMemoryBackend(MemoryBackend):
     """The JSON file store, selected by ``memory_server_type = "file"``.
 
-    The file must already exist as a regular file (not a symlink); this
-    backend never creates it. Its absence, a read failure, or a structure
+    The file must already exist as an owner-only (0600 or stricter) regular
+    file, not a symlink; this backend never creates it. Its absence, a read failure, or a structure
     :func:`validate_store_data` refuses raises :class:`MemoryStoreError` when
     the backend is opened and on every later read and write
     (``tests/test_memory_backends.py::TestFileStoreValidation``). If the file
@@ -587,6 +616,7 @@ class FileMemoryBackend(MemoryBackend):
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._thread_lock = threading.Lock()
         load_store_file(self.path)
+        check_owner_only(self.path, os.stat(self.path))
 
     @property
     def is_available(self) -> bool:
@@ -674,6 +704,7 @@ class FileMemoryBackend(MemoryBackend):
                 raise MemoryStoreError(
                     f"memory store path is no longer a regular file: {self.path}"
                 )
+            check_owner_only(self.path, st)
             fd, tmp = tempfile.mkstemp(
                 dir=directory, prefix=f".{self.path.name}.", suffix=".tmp"
             )
@@ -687,7 +718,7 @@ class FileMemoryBackend(MemoryBackend):
             replaced = True
         except MemoryStoreError:
             raise
-        except (OSError, TypeError, ValueError) as e:
+        except (OSError, TypeError, ValueError, RecursionError) as e:
             raise MemoryBackendError(
                 f"memory store write failed before the file was replaced; the "
                 f"store is unchanged ({type(e).__name__}: {e})"
@@ -894,12 +925,13 @@ class RestMemoryBackend(MemoryBackend):
         The positive acknowledgement schema of the REST API is unconfirmed,
         so an empty body or an object without ``success`` / ``error`` is
         accepted; a non-object body, ``"success"`` other than ``true``, or an
-        ``"error"`` field raises
+        ``"error"`` field with any value (``""`` / ``null`` / ``{}`` included)
+        raises
         (``tests/test_memory_backends.py::TestRestFailClosed::test_negative_write_ack_is_an_error``).
         """
         if not isinstance(body, dict):
             raise MemoryBackendError(f"REST memory {what} answered a non-object body")
-        if ("success" in body and body["success"] is not True) or body.get("error"):
+        if ("success" in body and body["success"] is not True) or "error" in body:
             raise MemoryBackendError(f"REST memory {what} answered a failure")
 
     def set(self, key: str, value: Any) -> MemoryOperationResult:

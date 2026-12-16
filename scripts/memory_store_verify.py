@@ -18,7 +18,7 @@ key counts, the count of keys that differ or exist on one side only, the
 sha256 of each file's bytes and the sha256 of each normalised form
 (``tests/test_memory_store_verify.py::test_output_never_contains_keys_or_values``).
 
-``--store`` is read through ``MemoryClient`` in file mode, as a fresh
+``--store`` is read through ``FileMemoryBackend`` (file mode), as a fresh
 process of the new code reads it (POSIX only). With ``--raw-store`` it is
 read as a plain file instead, which is what comparing C0 with C1 or two
 diverged files needs.
@@ -41,7 +41,6 @@ from typing import Any, Optional, Sequence
 from spirrow_prismind.integrations.memory_client import (
     FileMemoryBackend,
     MemoryBackendError,
-    MemoryClient,
     load_store_file,
 )
 
@@ -74,27 +73,27 @@ def _read_raw(path: str) -> tuple[bytes, Store]:
     return raw, _normalise(data)
 
 
-def _read_via_client(path: str) -> tuple[bytes, Store]:
-    """Open the store with ``MemoryClient`` in file mode, as a fresh process
-    of the new code does, and take one validated snapshot from it."""
-    client = MemoryClient(protocol="file", file_path=path)
+def _read_via_backend(path: str) -> tuple[bytes, Store]:
+    """Open the store with ``FileMemoryBackend`` -- the backend
+    ``MemoryClient(protocol="file")`` builds, with the same open-time checks
+    -- as a fresh process of the new code does, and take one validated
+    snapshot from it (``FileMemoryBackend.snapshot``)."""
+    backend = FileMemoryBackend(path)
     try:
-        backend = client._backend
-        assert isinstance(backend, FileMemoryBackend)
         raw, data = backend.snapshot()
         return raw, _normalise(data)
     finally:
-        client.close()
+        backend.close()
 
 
 def compare(store: str, baseline: str, raw_store: bool) -> tuple[int, dict[str, Any]]:
     try:
-        s_raw, s = _read_raw(store) if raw_store else _read_via_client(store)
+        s_raw, s = _read_raw(store) if raw_store else _read_via_backend(store)
         b_raw, b = _read_raw(baseline)
         s_canon = {k: _canonical(v) for k, v in s.items()}
         b_canon = {k: _canonical(v) for k, v in b.items()}
         s_all, b_all = _canonical(s), _canonical(b)
-    except (MemoryBackendError, OSError, ValueError) as e:
+    except (MemoryBackendError, OSError, ValueError, RecursionError) as e:
         return EXIT_UNREADABLE, {"error": f"{type(e).__name__}: {e}"}
     s_sha = hashlib.sha256(s_raw).hexdigest()
     b_sha = hashlib.sha256(b_raw).hexdigest()
@@ -109,7 +108,7 @@ def compare(store: str, baseline: str, raw_store: bool) -> tuple[int, dict[str, 
         "keys_only_in_store": len(s_canon.keys() - b_canon.keys()),
         "keys_only_in_baseline": len(b_canon.keys() - s_canon.keys()),
         "keys_with_different_content": sum(1 for k in both if s_canon[k] != b_canon[k]),
-        "store_read_via": "raw" if raw_store else "MemoryClient(file)",
+        "store_read_via": "raw" if raw_store else "FileMemoryBackend",
     }
     return (EXIT_MATCH if report["match"] else EXIT_MISMATCH), report
 
@@ -119,7 +118,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--store", required=True, help="store file (absolute path)")
     parser.add_argument("--baseline", required=True, help="baseline copy to compare with")
     parser.add_argument("--raw-store", action="store_true",
-                        help="read --store as a plain file, not through MemoryClient")
+                        help="read --store as a plain file, not through FileMemoryBackend")
     args = parser.parse_args(argv)
     status, report = compare(args.store, args.baseline, args.raw_store)
     print(json.dumps(report, indent=2))

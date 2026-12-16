@@ -13,7 +13,8 @@ projects_folder_id = ""
 # Where memory (sessions, identities, current project, ...) is stored.
 #   "file" - one local JSON file at memory_file_path. POSIX only (needs
 #            fcntl); refused at start-up elsewhere. The file must exist as
-#            a regular file (not a symlink): it is never created
+#            an owner-only (chmod 600) regular file, not a symlink: it is
+#            never created
 #            automatically. For a new environment, write `{}` to it first.
 #            Stop every process using it before moving or replacing it.
 #   "rest" - a REST memory server at memory_server_url

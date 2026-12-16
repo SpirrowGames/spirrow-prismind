@@ -59,10 +59,15 @@ def _write_store(path: Path, data) -> Path:
 
 @pytest.fixture
 def store(tmp_path: Path) -> Path:
-    return _write_store(
+    p = _write_store(
         tmp_path / "store.json",
         {"k0": {"value": {"n": 0}, "created_at": "c", "updated_at": "u"}},
     )
+    p.chmod(0o600)
+    return p
+
+
+DEEP = "[" * 100000 + "]" * 100000
 
 
 def _run_py(code: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -114,6 +119,12 @@ class TestFileStoreValidation:
             read_store_file(link)
         with pytest.raises(MemoryStoreError, match="symlink"):
             MemoryClient(protocol="file", file_path=str(link))
+
+    def test_deeply_nested_store_is_a_store_error(self, tmp_path):
+        p = tmp_path / "s.json"
+        p.write_text('{"k": {"value": %s}}' % DEEP, encoding="utf-8")
+        with pytest.raises(MemoryStoreError):
+            read_store_file(p)
 
     def test_empty_object_is_a_valid_store(self, tmp_path):
         assert read_store_file(_write_store(tmp_path / "s.json", {})) == {}
@@ -340,13 +351,62 @@ class TestFileStorePosix:
                 call()
         assert store.read_bytes() == before
 
-    def test_owner_and_mode_are_kept(self, store):
-        os.chmod(store, 0o640)
+    @pytest.mark.parametrize("mode", [0o600, 0o400])
+    def test_owner_and_mode_are_kept(self, store, mode):
+        os.chmod(store, mode)
         st = store.stat()
-        MemoryClient(protocol="file", file_path=str(store)).set("k1", 1)
+        client = MemoryClient(protocol="file", file_path=str(store))
+        os.chmod(store, 0o600)
+        client.set("k1", 1)
+        os.chmod(store, mode)
+        client.set("k2", 2)
         after = store.stat()
         assert (after.st_mode & 0o7777, after.st_uid, after.st_gid) == (
-            0o640, st.st_uid, st.st_gid)
+            mode, st.st_uid, st.st_gid)
+
+    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660])
+    def test_group_or_other_access_is_refused(self, store, mode):
+        os.chmod(store, mode)
+        with pytest.raises(MemoryStoreError, match="owner-only"):
+            MemoryClient(protocol="file", file_path=str(store))
+        assert "owner-only" in mc.file_store_problem(str(store))
+        os.chmod(store, 0o600)
+        client = MemoryClient(protocol="file", file_path=str(store))
+        os.chmod(store, mode)
+        before = store.read_bytes()
+        assert not client.is_available
+        with pytest.raises(MemoryStoreError, match="owner-only"):
+            client.set("k1", 1)
+        assert store.read_bytes() == before
+
+    def test_default_acl_grants_nothing_to_the_replacement(self, tmp_path):
+        import shutil
+
+        if not shutil.which("setfacl"):
+            pytest.skip("setfacl is not installed")
+        d = tmp_path / "acl"
+        d.mkdir()
+        r = subprocess.run(["setfacl", "-d", "-m", "u:nobody:r", str(d)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            pytest.skip(f"filesystem does not take a default ACL: {r.stderr.strip()}")
+        p = _write_store(d / "store.json", {"k0": {"value": 0}})
+        subprocess.run(["setfacl", "-b", str(p)], check=True)
+        p.chmod(0o600)
+        MemoryClient(protocol="file", file_path=str(p)).set("k1", 1)
+        # The group bits of a file with an ACL are its ACL mask: zero means
+        # the inherited named-user entry grants nothing.
+        assert p.stat().st_mode & 0o077 == 0
+
+    def test_deeply_nested_value_is_refused_and_store_kept(self, store):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        before = store.read_bytes()
+        deep: list = []
+        for _ in range(3000):
+            deep = [deep]
+        with pytest.raises(MemoryBackendError):
+            client.set("k1", deep)
+        assert store.read_bytes() == before
 
     def test_owner_change_failure_leaves_store_unchanged(self, store, monkeypatch):
         client = MemoryClient(protocol="file", file_path=str(store))
@@ -483,6 +543,10 @@ class TestRestFailClosed:
         "response",
         [httpx.Response(200, json={"success": False}),
          httpx.Response(200, json={"error": "write refused"}),
+         httpx.Response(200, json={"error": ""}),
+         httpx.Response(200, json={"error": None}),
+         httpx.Response(200, json={"error": {}}),
+         httpx.Response(200, json={"success": True, "error": None}),
          httpx.Response(200, json={"success": "yes"}),
          httpx.Response(200, json=[1])],
     )
@@ -766,6 +830,15 @@ class TestFileAvailabilityIsLive:
 
     def test_problem_is_none_for_a_good_store(self, store, fake_fcntl):
         assert mc.file_store_problem(str(store)) is None
+        assert mc.check_file_store(str(store)) == (None, 1)
+
+    def test_deeply_nested_store_is_reported_not_raised(self, store, fake_fcntl):
+        client = MemoryClient(protocol="file", file_path=str(store))
+        store.write_text('{"k": {"value": %s}}' % DEEP, encoding="utf-8")
+        assert not client.is_available
+        assert mc.check_file_store(str(store))[0] is not None
+        with pytest.raises(MemoryStoreError):
+            client.get("k")
 
     def test_problem_without_fcntl(self, store, monkeypatch):
         monkeypatch.setitem(sys.modules, "fcntl", None)
