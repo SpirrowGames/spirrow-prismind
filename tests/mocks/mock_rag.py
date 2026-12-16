@@ -11,6 +11,7 @@ from spirrow_prismind.integrations.rag_client import (
     RAGOperationResult,
     RAGSearchResult,
     _new_knowledge_id,
+    _normalize_excludes,
 )
 
 
@@ -391,6 +392,7 @@ class MockRAGClient(RAGClient):
         project: Optional[str] = None,
         tags: Optional[list[str]] = None,
         n_results: int = 5,
+        exclude_categories: Optional[list[str]] = None,
     ) -> RAGSearchResult:
         """Search for knowledge entries."""
         where: dict[str, Any] = {"type": {"$eq": "knowledge"}}
@@ -403,6 +405,10 @@ class MockRAGClient(RAGClient):
                 {"project": {"$eq": project}},
                 {"project": {"$eq": ""}},
             ]
+
+        excludes = _normalize_excludes(exclude_categories)
+        if excludes:
+            where = {"$and": [where, {"category": {"$nin": list(excludes)}}]}
 
         result = self.search(
             query=query,

@@ -1179,6 +1179,15 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Tag filter (AND condition)",
                 },
+                "exclude_categories": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Categories to leave out, applied before the result "
+                        "count is cut. Omitted or empty excludes nothing; "
+                        "entries without a category are never excluded."
+                    ),
+                },
                 "include_general": {
                     "type": "boolean",
                     "description": "Include general (non-project) knowledge",
@@ -2755,6 +2764,7 @@ class PrismindServer:
                 tags=args.get("tags"),
                 include_general=args.get("include_general", True),
                 limit=args.get("limit", 5),
+                exclude_categories=args.get("exclude_categories"),
             )
             return {
                 "success": result.success,
