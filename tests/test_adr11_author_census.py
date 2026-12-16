@@ -894,6 +894,7 @@ class TestFallbackSource:
 
         f = tmp_path / ".prismind_memory_cache.json"
         f.write_text("{}", encoding="utf-8")
+        f.chmod(0o600)  # the file store accepts owner-only files only
         fake_fcntl = SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
         with patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
                 patch.object(mc.os, "fchown", lambda *a: None, create=True), \
