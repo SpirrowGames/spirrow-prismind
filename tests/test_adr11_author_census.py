@@ -880,9 +880,23 @@ class TestFallbackRead:
 
 class TestFallbackSource:
     def _cache(self, tmp_path, storage, extra=None):
-        raw = {k: _entry_body(e) for k, e in storage.items()} | (extra or {})
-        f = tmp_path / "cache.json"
-        f.write_bytes(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+        """Write the cache with the real ``MemoryClient`` writer (server
+        unreachable), so a change to its format reds these tests; ``extra``
+        malformed entries are then spliced into that file."""
+        from spirrow_prismind.integrations import memory_client as mc
+
+        with patch.object(mc.httpx, "get", side_effect=httpx.ConnectError("down")):
+            client = mc.MemoryClient(base_url="http://127.0.0.1:9", fallback_dir=str(tmp_path))
+        try:
+            for k, e in storage.items():
+                assert client.set(k, e.value).success
+        finally:
+            client._backend.close()
+        f = tmp_path / mc.MemoryClient._FALLBACK_FILE
+        if extra:
+            raw = json.loads(f.read_text(encoding="utf-8"))
+            assert set(raw) == set(storage)
+            f.write_text(json.dumps(raw | extra, ensure_ascii=False), encoding="utf-8")
         return f
 
     def _main(self, capsys, f, *args):
@@ -900,7 +914,7 @@ class TestFallbackSource:
         size = f.stat().st_size
         rc, out, _err = self._main(capsys, f, "--format", fmt)
         assert rc == 0
-        assert str(tmp_path) not in out and "cache.json" not in out
+        assert str(tmp_path) not in out and "cache" not in out
         if fmt == "json":
             c = json.loads(out)
             assert (c["source"], c["complete"]) == ("fallback", True)
@@ -964,3 +978,104 @@ class TestFallbackSource:
             assert (f.read_bytes(), f.stat().st_mtime_ns) == before
         finally:
             os.chmod(f, stat.S_IREAD | stat.S_IWRITE)
+
+
+# --- PR #52 gate round 1 ------------------------------------------------------
+
+DEEP = b"[" * 100_000 + b"]" * 100_000
+BIG_INT = b'{"a": {"value": ' + b"1" * 5000 + b"}}"
+DUP_MEMBER = b'{"a": {"value": 1}, "a": {"value": 2}}'
+
+
+class TestDecodeBoundaries:
+    """Obj-1-2 / Obj-1-3: duplicate members, deep nesting and over-long
+    integers fail through each boundary's own failure path."""
+
+    @pytest.mark.parametrize("bad", [DUP_MEMBER, DEEP, BIG_INT],
+                             ids=["duplicate", "deep", "big_int"])
+    def test_decode_source_raises_a_decode_error(self, bad):
+        with pytest.raises(census_mod.DECODE_ERRORS):
+            census_mod.decode_source(bad)
+
+    @pytest.mark.parametrize("bad", [DUP_MEMBER, DEEP, BIG_INT],
+                             ids=["duplicate", "deep", "big_int"])
+    def test_fallback_retries_then_stops(self, bad):
+        reads = _Reads(_stable_read(bad), _stable_read(A))
+        data, _ = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert (reads.calls, data) == (2, {"a": {"value": 1}})
+        reads = _Reads(_stable_read(bad), _stable_read(bad))
+        with pytest.raises(census_mod.SourceError, match="not JSON"):
+            census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 2
+
+    def test_fallback_duplicate_record_exits_2(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(census_mod.time, "sleep", lambda s: None)
+        f = tmp_path / "c.json"
+        f.write_bytes(b'{"prismind:identity:u:Bohr": {"value": {"user": "u", '
+                      b'"identity_name": "Bohr"}}, "prismind:identity:u:Bohr": '
+                      b'{"value": {"user": "u", "identity_name": "Einstein"}}}')
+        rc = census_mod.main(["--source", "fallback", "--fallback-file", str(f)])
+        captured = capsys.readouterr()
+        assert (rc, captured.out) == (2, "")
+        assert "duplicate" not in captured.out
+
+    @pytest.mark.parametrize("body", [
+        b'{"keys": ["prismind:identity:u:Bohr"], "keys": []}', DEEP,
+    ], ids=["duplicate_keys_member", "deep"])
+    def test_rest_listing_exits_2(self, tmp_path, capsys, body):
+        def listing(prefix):
+            if prefix == IDENTITY_PREFIX:
+                return httpx.Response(200, content=body)
+            return None
+
+        rc, out, err, _ = _main_over_http(tmp_path, capsys, _serve(_seed(), listing=listing))
+        assert (rc, out) == (2, "")
+        assert "not JSON" in err
+
+    @pytest.mark.parametrize("body", [
+        b'{"value": {"user": "u"}, "value": {"user": "u", "identity_name": "Bohr"}}',
+        DEEP, b'{"value": ' + b"1" * 5000 + b"}",
+    ], ids=["duplicate", "deep", "big_int"])
+    def test_rest_get_is_read_error(self, tmp_path, capsys, body):
+        storage = _seed()
+        [ikey] = [k for k in storage if k.startswith(IDENTITY_PREFIX)]
+        rc, out, _err, _ = _main_over_http(
+            tmp_path, capsys,
+            _serve(storage, get=lambda k: httpx.Response(200, content=body)
+                   if k == ikey else None),
+            "--format", "json")
+        assert rc == 3
+        c = json.loads(out)
+        assert c["complete"] is False
+        assert c["unreadable"]["identity"]["read_error"] == 1
+
+    @pytest.mark.parametrize("value", ["[" * 100_000, "1" * 5000], ids=["deep", "big_int"])
+    def test_stored_string_value_is_not_json(self, value):
+        store = _store()
+        store.set(f"{IDENTITY_PREFIX}u:x", value)
+        assert _run(store)["unreadable"]["identity"]["not_json"] == 1
+
+
+@pytest.mark.parametrize("suffix", ["#2", "?2", "%23", "/2", "%2F2"])
+def test_reserved_characters_read_their_own_record(tmp_path, capsys, suffix):
+    # Obj-1-1: a key differing from another only by a reserved character
+    # must not be sent as that other key's request.
+    base = f"{IDENTITY_PREFIX}u:Bohr"
+    storage = {
+        base: MemoryEntry(key=base, value={"user": "u", "identity_name": "Bohr"}),
+        base + suffix: MemoryEntry(key=base + suffix,
+                                   value={"user": "u", "identity_name": "Einstein"}),
+    }
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(request.url.raw_path.decode("ascii"))
+        return _serve(storage)(request)
+
+    rc, out, _err, _ = _main_over_http(tmp_path, capsys, handler, "--format", "json")
+    assert rc == 0
+    c = json.loads(out)
+    assert (c["complete"], c["identities"]["identities"]) == (True, 2)
+    gets = [p for p in seen if p.startswith("/memory/")]
+    assert len(gets) == len(set(gets)) == 2
+    assert all("#" not in p and "?" not in p for p in gets)

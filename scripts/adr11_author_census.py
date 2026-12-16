@@ -58,7 +58,8 @@ Two sources, chosen with ``--source`` (PR-A2, msg-448 / msg-450 / msg-452):
   itself, because the backend's own ``list_keys`` returns ``[]`` for a
   404, an HTTP error and an empty store alike. Exit status 2, with
   nothing printed on stdout, when ``/health`` or a key listing is not a
-  2xx response, fails in transport, or lists anything but unique strings
+  2xx response, fails in transport, is not decodable JSON (a member
+  named twice counts as undecodable), or lists anything but unique strings
   under the requested prefix
   (``tests/test_adr11_author_census.py::TestStrictRest``). A listed key
   whose read then fails counts as unreadable (exit status 3). A config
@@ -96,6 +97,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -142,6 +144,33 @@ class UnreadableEntry(Exception):
         self.reason = reason
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` that refuses an object naming a member twice.
+
+    The default decoder keeps the last occurrence, so a duplicate would
+    silently drop a record or a ``keys`` list before any check sees it.
+    """
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON member {k!r}")
+        out[k] = v
+    return out
+
+
+DECODE_ERRORS = (ValueError, RecursionError)
+"""What ``decode_source`` can raise on bad input: ``JSONDecodeError`` and
+``UnicodeDecodeError`` are ``ValueError``; so are a duplicate member and an
+integer over the int/str conversion limit; nesting past the interpreter's
+recursion limit is ``RecursionError``. Pinned by
+``tests/test_adr11_author_census.py::TestDecodeBoundaries``."""
+
+
+def decode_source(data: bytes) -> Any:
+    """Decode source JSON bytes, refusing duplicate object members."""
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_members)
+
+
 def check_listing(keys: Any, prefix: str) -> list[str]:
     """Return ``keys`` if it is a list of unique strings under ``prefix``.
 
@@ -177,6 +206,16 @@ class StrictRestStore:
     def _request(self, path: str, **kw: Any) -> Any:
         return self._client.request("GET", f"{self._base}{path}", **kw)
 
+    @staticmethod
+    def key_path(key: str) -> str:
+        """``/memory/<key>`` with the key percent-encoded as one path
+        segment (``%``, ``/``, ``?``, ``#`` and the rest included; ``:`` kept,
+        as ``RestMemoryBackend`` sends it), so two distinct keys never
+        become one request. Pinned by
+        ``tests/test_adr11_author_census.py::TestStrictRest::test_reserved_characters_read_their_own_record``.
+        """
+        return "/memory/" + urllib.parse.quote(key, safe=":")
+
     def check_health(self) -> None:
         import httpx
 
@@ -198,9 +237,10 @@ class StrictRestStore:
         if not 200 <= r.status_code < 300:
             raise SourceError(f"listing {prefix!r} answered HTTP {r.status_code}")
         try:
-            body = r.json()
-        except ValueError:
-            raise SourceError(f"listing {prefix!r} is not JSON") from None
+            body = decode_source(r.content)
+        except DECODE_ERRORS as e:
+            raise SourceError(f"listing {prefix!r} is not JSON "
+                              f"({type(e).__name__})") from None
         if not isinstance(body, dict) or "keys" not in body:
             raise SourceError(f"listing {prefix!r} has no 'keys'")
         return check_listing(body["keys"], prefix)
@@ -209,7 +249,7 @@ class StrictRestStore:
         import httpx
 
         try:
-            r = self._request(f"/memory/{key}")
+            r = self._request(self.key_path(key))
         except httpx.HTTPError:
             raise UnreadableEntry("read_error") from None
         if r.status_code == 404:
@@ -217,8 +257,8 @@ class StrictRestStore:
         if not 200 <= r.status_code < 300:
             raise UnreadableEntry("read_error")
         try:
-            body = r.json()
-        except ValueError:
+            body = decode_source(r.content)
+        except DECODE_ERRORS:
             raise UnreadableEntry("read_error") from None
         if not isinstance(body, dict):
             raise UnreadableEntry("read_error")
@@ -303,9 +343,9 @@ def read_fallback_snapshot(
             problem = "fallback file changed during the read"
             continue
         try:
-            decoded = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            problem = "fallback file is not JSON"
+            decoded = decode_source(data)
+        except DECODE_ERRORS as e:
+            problem = f"fallback file is not JSON ({type(e).__name__})"
             continue
         if not isinstance(decoded, dict):
             problem = "fallback file is not a JSON object"
@@ -330,8 +370,11 @@ class ReadOnlyStore:
 def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
     """Return ``(record, None)`` or ``(None, reason)`` for a listed key.
 
-    ``reason`` is one of ``UNREADABLE_REASONS`` except ``bad_record``, which
-    the caller decides once it knows what kind of record it expected.
+    ``reason`` is one of ``UNREADABLE_REASONS``. A reason raised by the
+    store as ``UnreadableEntry`` (``read_error`` from ``StrictRestStore``,
+    ``bad_record`` from ``FallbackStore`` for an entry with no ``value``) is
+    returned as is; otherwise ``bad_record`` is left to the caller, which
+    knows what kind of record it expected.
     """
     try:
         entry = store.get(key)
@@ -345,7 +388,7 @@ def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except json.JSONDecodeError:
+        except DECODE_ERRORS:
             return None, "not_json"
     if not isinstance(raw, dict):
         return None, "not_object"
