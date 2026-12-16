@@ -30,9 +30,12 @@ from .memory_client import (
     INDEPENDENCE_CLASS_VALUES,
     CurrentProject,
     Identity,
+    MemoryBackendError,
     MemoryClient,
     MemoryEntry,
     MemoryOperationResult,
+    MemoryStoreError,
+    MemoryWriteIndeterminateError,
     SessionState,
 )
 from .rag_client import (
@@ -80,9 +83,12 @@ __all__ = [
     "HUMAN_IDENTITY_NAMES",
     "INDEPENDENCE_CLASS_VALUES",
     "Identity",
+    "MemoryBackendError",
     "MemoryClient",
     "MemoryEntry",
     "MemoryOperationResult",
+    "MemoryStoreError",
+    "MemoryWriteIndeterminateError",
     "SessionState",
     # RAG
     "RAGClient",

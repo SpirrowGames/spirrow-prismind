@@ -1606,10 +1606,15 @@ class PrismindServer:
             connect_timeout=3.0,
         )
 
+        # protocol "file" raises here when the store file is missing,
+        # unreadable or malformed, or the platform has no fcntl: startup
+        # stops instead of running on an empty store
+        # (tests/test_memory_backends.py::TestServerStartupFileMode::test_missing_or_malformed_store_stops_startup).
         self._memory_client = MemoryClient(
             base_url=self.config.memory_url,
             connect_timeout=3.0,
             protocol=self.config.memory_type,
+            file_path=self.config.memory_file_path,
         )
 
         # Log service availability (RAG/Memory are optional)
@@ -1620,9 +1625,9 @@ class PrismindServer:
                 "Knowledge/catalog search features will be limited."
             )
         if not self._memory_client.is_available:
-            logger.info(
-                "Memory server is not available (optional). "
-                "Session state will use local file storage."
+            logger.error(
+                "Memory backend is not available; session, identity and "
+                "other memory operations will fail (no local fallback)."
             )
         
         # Google clients require OAuth credentials

@@ -26,7 +26,11 @@ class GoogleConfig:
 class ServicesConfig:
     """External services configuration."""
     memory_server_url: str = "http://localhost:8080"
-    memory_server_type: Literal["rest", "mcp"] = "rest"  # Protocol: REST API or MCP/SSE
+    # "file": the local JSON store at memory_file_path (POSIX only);
+    # "rest" / "mcp": a memory server at memory_server_url. No fallback
+    # between them: an unreachable server makes memory operations fail.
+    memory_server_type: Literal["rest", "mcp", "file"] = "rest"
+    memory_file_path: str = ""  # absolute path; required for "file"
     rag_server_url: str = "http://localhost:8000"
     rag_collection: str = "prismind"
 
@@ -213,6 +217,9 @@ class Config:
                 memory_server_type=data.get("services", {}).get(
                     "memory_server_type", "rest"
                 ),
+                memory_file_path=data.get("services", {}).get(
+                    "memory_file_path", ""
+                ),
                 rag_server_url=data.get("services", {}).get(
                     "rag_server_url", "http://localhost:8000"
                 ),
@@ -269,8 +276,15 @@ class Config:
                 "(must be 'google' or 'filesystem')"
             )
 
-        if self.services.memory_server_type not in ["rest", "mcp"]:
-            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest' or 'mcp')")
+        if self.services.memory_server_type not in ["rest", "mcp", "file"]:
+            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest', 'mcp' or 'file')")
+        elif self.services.memory_server_type == "file" and not Path(
+            self.services.memory_file_path
+        ).is_absolute():
+            errors.append(
+                "memory_server_type 'file' needs memory_file_path to be an "
+                f"absolute path (got {self.services.memory_file_path!r})"
+            )
 
         errors.extend(self.rerank.validation_errors())
 
@@ -318,9 +332,14 @@ class Config:
         return self.services.memory_server_url
 
     @property
-    def memory_type(self) -> Literal["rest", "mcp"]:
+    def memory_type(self) -> Literal["rest", "mcp", "file"]:
         """Get Memory server protocol type."""
         return self.services.memory_server_type
+
+    @property
+    def memory_file_path(self) -> str:
+        """Absolute path of the file store (``memory_server_type = "file"``)."""
+        return self.services.memory_file_path
 
     @property
     def user_name(self) -> str:
