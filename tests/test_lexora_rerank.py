@@ -40,7 +40,10 @@ class FakeRAG:
     def is_available(self):
         return True
 
-    def search_knowledge(self, query, category=None, project=None, tags=None, n_results=5):
+    def search_knowledge(
+        self, query, category=None, project=None, tags=None, n_results=5,
+        exclude_categories=None,
+    ):
         self.n_results_seen.append(n_results)
         docs = self.docs[:n_results]
         return RAGSearchResult(success=True, documents=docs, total_count=len(docs))
