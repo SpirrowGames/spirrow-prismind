@@ -49,32 +49,68 @@ keeps every space visible (``tests/test_adr11_author_census.py::TestMarkdownName
 The store is only read: ``list_keys`` and ``get``, through
 ``ReadOnlyStore``, which has no other method
 (``tests/test_adr11_author_census.py::test_census_reads_through_get_and_list_keys_only``).
-It talks to the memory server backend directly, not through
-``MemoryClient``, so the local fallback cache is neither read nor rewritten,
-and it stops with exit status 2 when the server is unreachable
-(``tests/test_adr11_author_census.py::test_main_exits_2_without_reading_when_server_unreachable``).
+
+Two sources, chosen with ``--source`` (PR-A2, msg-448 / msg-450 / msg-452):
+
+* ``backend`` (default): the memory server, read over HTTP by
+  ``StrictRestStore``, which reuses the ``RestMemoryBackend`` the config
+  opens (its URL, timeout and HTTP client) but judges every response
+  itself, because the backend's own ``list_keys`` returns ``[]`` for a
+  404, an HTTP error and an empty store alike. Exit status 2, with
+  nothing printed on stdout, when ``/health`` is not a 2xx response or
+  fails in transport (its body is not parsed or validated), or when a key listing is not
+  a 2xx response, fails in transport, is not decodable JSON (a member
+  named twice counts as undecodable), or lists anything but unique strings
+  under the requested prefix
+  (``tests/test_adr11_author_census.py::TestStrictRest``). A listed key
+  whose read then fails counts as unreadable (exit status 3). A config
+  of type ``mcp`` stops with exit status 2 before anything is opened
+  (``tests/test_adr11_author_census.py::TestStrictRest::test_mcp_config_exits_2_without_opening``).
+  ``MemoryClient`` is not used, so the local fallback cache is neither
+  read nor rewritten.
+* ``fallback``: the ``MemoryClient`` fallback cache file named by
+  ``--fallback-file``, and only that file; no server is contacted. The
+  file is read with ``fstat`` / read / ``fstat`` on one descriptor, and the
+  read is accepted only if size, ``mtime_ns`` and ``ctime_ns`` did not
+  change and the bytes read equal the size. This **detects** a change
+  during the read; it is not an atomic snapshot. An unstable or
+  undecodable read is retried once; a second failure is exit status 2
+  (``tests/test_adr11_author_census.py::TestFallbackRead``).
+
+``complete`` is judged **within the chosen source only**: a complete
+fallback census says nothing about records that exist only on the
+server. Both output formats carry ``source`` and ``complete`` as separate
+values from one judgement, and a fallback census also carries the sha256
+and size of the bytes it read (never the path)
+(``tests/test_adr11_author_census.py::TestFallbackSource``).
 
     python scripts/adr11_author_census.py --config config.toml --keep-user sgadmin
+    python scripts/adr11_author_census.py --source fallback \\
+        --fallback-file .prismind_memory_cache.json --keep-user sgadmin
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import time
+import urllib.parse
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from spirrow_prismind.integrations.memory_client import (
     SESSION_KEY_PREFIX,
     THREAD_SESSION_KEY_PREFIX,
     Identity,
+    MemoryEntry,
     SessionState,
 )
 from spirrow_prismind.partition_resolver import (
@@ -87,10 +123,241 @@ from spirrow_prismind.partition_resolver import (
 IDENTITY_KEY_PREFIX = "prismind:identity:"
 RECENT_DAYS = 30
 CLASSES = ("exact", "normalized", "alias", "unresolved", "collision")
-UNREADABLE_REASONS = ("missing", "empty", "not_json", "not_object", "bad_record")
+UNREADABLE_REASONS = (
+    "missing", "empty", "not_json", "not_object", "bad_record", "read_error",
+)
 BUCKETS = ("recent", "older", "unknown")
 NAMESPACES = (("legacy", SESSION_KEY_PREFIX), ("thread", THREAD_SESSION_KEY_PREFIX))
 EXIT_INCOMPLETE = 3
+EXIT_NOT_READ = 2
+
+
+class SourceError(Exception):
+    """The source could not be read in a way the census can trust; the
+    command prints no report and exits with status 2."""
+
+
+class UnreadableEntry(Exception):
+    """A listed key whose entry could not be read; counted under ``reason``."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` that refuses an object naming a member twice.
+
+    The default decoder keeps the last occurrence, so a duplicate would
+    silently drop a record or a ``keys`` list before any check sees it.
+    """
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON member {k!r}")
+        out[k] = v
+    return out
+
+
+DECODE_ERRORS = (ValueError, RecursionError)
+"""What ``decode_source`` can raise on bad input: ``JSONDecodeError`` and
+``UnicodeDecodeError`` are ``ValueError``; so are a duplicate member and an
+integer over the int/str conversion limit; nesting past the interpreter's
+recursion limit is ``RecursionError``. Pinned by
+``tests/test_adr11_author_census.py::TestDecodeBoundaries``."""
+
+
+def decode_source(data: bytes) -> Any:
+    """Decode source JSON bytes, refusing duplicate object members."""
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_members)
+
+
+def check_listing(keys: Any, prefix: str) -> list[str]:
+    """Return ``keys`` if it is a list of unique strings under ``prefix``.
+
+    Anything else raises ``SourceError``: a listing that may double-count
+    or mix namespaces is not counted at all (msg-449 Obj-1-1). Pinned by
+    ``tests/test_adr11_author_census.py::TestStrictRest::test_bad_listing_exits_2``.
+    """
+    if not isinstance(keys, list):
+        raise SourceError(f"listing for {prefix!r} is not a list")
+    for k in keys:
+        if not isinstance(k, str) or not k.startswith(prefix):
+            raise SourceError(f"listing for {prefix!r} has an element outside the prefix")
+    if len(set(keys)) != len(keys):
+        raise SourceError(f"listing for {prefix!r} has a duplicate key")
+    return list(keys)
+
+
+class StrictRestStore:
+    """``get`` / ``list_keys`` over a ``RestMemoryBackend``'s HTTP client,
+    judging status codes and body shapes instead of hiding failures.
+
+    Only the response judgement is the census's own; the URL, timeout and
+    client are the backend's (msg-450 Obj-1-5). The entry shape read by
+    ``get`` (``value`` / ``created_at`` / ``updated_at``) is the one
+    ``RestMemoryBackend.get`` reads.
+    """
+
+    def __init__(self, backend: Any, health_timeout: float = 3.0):
+        self._base = backend.base_url.rstrip("/")
+        self._client = backend._client
+        self._health_timeout = health_timeout
+
+    def _request(self, path: str, **kw: Any) -> Any:
+        return self._client.request("GET", f"{self._base}{path}", **kw)
+
+    @staticmethod
+    def key_path(key: str) -> str:
+        """``/memory/<key>`` with the key percent-encoded as one path
+        segment (``%``, ``/``, ``?``, ``#`` and the rest included; ``:`` kept,
+        as ``RestMemoryBackend`` sends it), so two distinct keys never
+        become one request. Pinned by
+        ``tests/test_adr11_author_census.py::test_reserved_characters_read_their_own_record``.
+        A key UTF-8 cannot encode (an unpaired surrogate the JSON decoder
+        accepts) raises ``UnicodeEncodeError``, and a key too long for a URL
+        makes httpx raise ``InvalidURL``; ``get`` counts both as
+        ``read_error``
+        (``tests/test_adr11_author_census.py::test_unrequestable_listed_key_is_read_error``).
+        """
+        return "/memory/" + urllib.parse.quote(key, safe=":")
+
+    def check_health(self) -> None:
+        import httpx
+
+        try:
+            r = self._request("/health", timeout=self._health_timeout)
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
+            raise SourceError(f"/health failed: {type(e).__name__}") from None
+        if not 200 <= r.status_code < 300:
+            raise SourceError(f"/health answered HTTP {r.status_code}")
+
+    def list_keys(self, prefix: Optional[str] = None) -> list[str]:
+        import httpx
+
+        prefix = prefix or ""
+        try:
+            r = self._request("/memory", params={"prefix": prefix})
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
+            raise SourceError(f"listing {prefix!r} failed: {type(e).__name__}") from None
+        if not 200 <= r.status_code < 300:
+            raise SourceError(f"listing {prefix!r} answered HTTP {r.status_code}")
+        try:
+            body = decode_source(r.content)
+        except DECODE_ERRORS as e:
+            raise SourceError(f"listing {prefix!r} is not JSON "
+                              f"({type(e).__name__})") from None
+        if not isinstance(body, dict) or "keys" not in body:
+            raise SourceError(f"listing {prefix!r} has no 'keys'")
+        return check_listing(body["keys"], prefix)
+
+    def get(self, key: str) -> Optional[MemoryEntry]:
+        import httpx
+
+        try:
+            r = self._request(self.key_path(key))
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError):
+            raise UnreadableEntry("read_error") from None
+        if r.status_code == 404:
+            return None
+        if not 200 <= r.status_code < 300:
+            raise UnreadableEntry("read_error")
+        try:
+            body = decode_source(r.content)
+        except DECODE_ERRORS:
+            raise UnreadableEntry("read_error") from None
+        if not isinstance(body, dict):
+            raise UnreadableEntry("read_error")
+        return MemoryEntry(
+            key=key,
+            value=body.get("value"),
+            created_at=body.get("created_at", ""),
+            updated_at=body.get("updated_at", ""),
+        )
+
+
+class FallbackStore:
+    """``get`` / ``list_keys`` over one decoded fallback-cache snapshot.
+
+    The cache maps each key to ``{"value": ..., "created_at": ...,
+    "updated_at": ...}``; an entry that is not an object or has no
+    ``value`` is a ``bad_record``.
+    """
+
+    def __init__(self, data: dict):
+        self._data = data
+
+    def list_keys(self, prefix: Optional[str] = None) -> list[str]:
+        return sorted(k for k in self._data if k.startswith(prefix or ""))
+
+    def get(self, key: str) -> Optional[MemoryEntry]:
+        if key not in self._data:
+            return None
+        entry = self._data[key]
+        if not isinstance(entry, dict) or "value" not in entry:
+            raise UnreadableEntry("bad_record")
+        return MemoryEntry(
+            key=key,
+            value=entry["value"],
+            created_at=entry.get("created_at", ""),
+            updated_at=entry.get("updated_at", ""),
+        )
+
+
+def _read_once(path: str) -> tuple[bytes, os.stat_result, os.stat_result]:
+    """``fstat``, read everything, ``fstat`` -- on one descriptor."""
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        data = f.read()
+        after = os.fstat(f.fileno())
+    return data, before, after
+
+
+def _stable(data: bytes, before: Any, after: Any) -> bool:
+    return (
+        before.st_size == after.st_size
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+        and len(data) == after.st_size
+    )
+
+
+def read_fallback_snapshot(
+    path: str,
+    *,
+    read_once: Callable[[str], tuple[bytes, Any, Any]] = _read_once,
+    pause: float = 0.5,
+) -> tuple[dict, dict[str, Any]]:
+    """Return ``(decoded cache, {"sha256", "size"})`` of one stable read.
+
+    A read is stable when size, ``mtime_ns`` and ``ctime_ns`` are equal
+    before and after it and the bytes read equal the size. An unstable
+    read, or one whose bytes are not a JSON object, is discarded and the
+    file read once more; a second failure raises ``SourceError``. This
+    detects a change during the read; it does not make the read atomic.
+    Pinned by ``tests/test_adr11_author_census.py::TestFallbackRead``.
+    """
+    problem = ""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(pause)
+        try:
+            data, before, after = read_once(path)
+        except OSError as e:
+            raise SourceError(f"fallback file unreadable: {type(e).__name__}") from None
+        if not _stable(data, before, after):
+            problem = "fallback file changed during the read"
+            continue
+        try:
+            decoded = decode_source(data)
+        except DECODE_ERRORS as e:
+            problem = f"fallback file is not JSON ({type(e).__name__})"
+            continue
+        if not isinstance(decoded, dict):
+            problem = "fallback file is not a JSON object"
+            continue
+        return decoded, {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    raise SourceError(problem + " (twice)")
 
 
 class ReadOnlyStore:
@@ -109,10 +376,16 @@ class ReadOnlyStore:
 def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
     """Return ``(record, None)`` or ``(None, reason)`` for a listed key.
 
-    ``reason`` is one of ``UNREADABLE_REASONS`` except ``bad_record``, which
-    the caller decides once it knows what kind of record it expected.
+    ``reason`` is one of ``UNREADABLE_REASONS``. A reason raised by the
+    store as ``UnreadableEntry`` (``read_error`` from ``StrictRestStore``,
+    ``bad_record`` from ``FallbackStore`` for an entry with no ``value``) is
+    returned as is; otherwise ``bad_record`` is left to the caller, which
+    knows what kind of record it expected.
     """
-    entry = store.get(key)
+    try:
+        entry = store.get(key)
+    except UnreadableEntry as e:
+        return None, e.reason
     if entry is None:
         return None, "missing"
     raw = entry.value
@@ -120,8 +393,8 @@ def _load(store: Any, key: str) -> tuple[Optional[dict], Optional[str]]:
         return None, "empty"
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
-        except json.JSONDecodeError:
+            raw = json.loads(raw, object_pairs_hook=_unique_members)
+        except DECODE_ERRORS:
             return None, "not_json"
     if not isinstance(raw, dict):
         return None, "not_object"
@@ -239,8 +512,14 @@ def run_census(
     *,
     now: Optional[datetime] = None,
     keep_users: Iterable[str] = (),
+    source: str = "backend",
+    snapshot: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Read ``store`` and return the census as a JSON-ready dict."""
+    """Read ``store`` and return the census as a JSON-ready dict.
+
+    ``source`` and ``snapshot`` are only reported; ``complete`` is judged
+    within that source.
+    """
     now = now or datetime.now(timezone.utc)
     keep = set(keep_users)
     unreadable: dict[str, dict[str, int]] = {
@@ -329,8 +608,14 @@ def run_census(
         for c, g in canon_groups.items():
             pairs[(ns, "resolved", tuple(sorted(g)), c)] += 1
 
-    return {
+    result: dict[str, Any] = {
+        "source": source,
         "complete": not any(sum(r.values()) for r in unreadable.values()),
+        "complete_scope": "within source",
+    }
+    if snapshot is not None:
+        result["snapshot"] = dict(snapshot)
+    return result | {
         "unreadable": unreadable,
         "recent_days": RECENT_DAYS,
         "identities": {
@@ -400,7 +685,14 @@ def md_name(s: str) -> str:
 
 
 def render_markdown(c: dict[str, Any]) -> str:
-    lines: list[str] = []
+    lines: list[str] = [
+        f"source: {c['source']}",
+        f"complete: {'true' if c['complete'] else 'false'}",
+    ]
+    if "snapshot" in c:
+        lines.append(f"snapshot: sha256 {c['snapshot']['sha256']}, "
+                     f"{c['snapshot']['size']} bytes")
+    lines += [f"(complete is judged within source {c['source']} only)", ""]
     if not c["complete"]:
         lines += ["**INCOMPLETE: some listed records could not be read; the counts "
                   "below cover only the readable ones.**", "",
@@ -443,20 +735,17 @@ def render_markdown(c: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _open_backend(url: str, protocol: str) -> Any:
-    """Open the memory server backend itself, not ``MemoryClient``.
+def _open_backend(url: str) -> Any:
+    """Open the REST memory server backend itself, not ``MemoryClient``.
 
     ``MemoryClient`` merges in, and on ``close`` rewrites, the local
     fallback cache file; the census must neither report that cache as live
-    data nor write it.
+    data nor write it. Only the backend's URL, timeout and HTTP client are
+    used (``StrictRestStore``); its own ``is_available`` / ``list_keys`` /
+    ``get`` are not, because they turn failures into empty results.
     """
-    from spirrow_prismind.integrations.memory_client import (
-        McpMemoryBackend,
-        RestMemoryBackend,
-    )
+    from spirrow_prismind.integrations.memory_client import RestMemoryBackend
 
-    if protocol == "mcp":
-        return McpMemoryBackend(base_url=url, connect_timeout=3.0)
     return RestMemoryBackend(base_url=url, connect_timeout=3.0)
 
 
@@ -466,19 +755,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--keep-user", action="append", default=[],
                         help="user name to print as-is instead of user#N")
+    parser.add_argument("--source", choices=("backend", "fallback"), default="backend")
+    parser.add_argument("--fallback-file",
+                        help="MemoryClient fallback cache to read (with --source fallback)")
     args = parser.parse_args(argv)
+    if args.source == "fallback" and not args.fallback_file:
+        parser.error("--source fallback needs --fallback-file")
 
-    from spirrow_prismind.config import load_config
-
-    config = load_config(Path(args.config))
-    backend = _open_backend(config.memory_url, config.memory_type)
     try:
-        if not backend.is_available:
-            print("memory server unreachable; nothing was read", file=sys.stderr)
-            return 2
-        census = run_census(ReadOnlyStore(backend), keep_users=args.keep_user)
-    finally:
-        backend.close()
+        if args.source == "fallback":
+            data, snapshot = read_fallback_snapshot(args.fallback_file)
+            census = run_census(ReadOnlyStore(FallbackStore(data)),
+                                keep_users=args.keep_user,
+                                source="fallback", snapshot=snapshot)
+        else:
+            census = _census_over_backend(args)
+    except SourceError as e:
+        print(f"{e}; no census was produced", file=sys.stderr)
+        return EXIT_NOT_READ
     if args.format == "json":
         print(json.dumps(census, ensure_ascii=False, indent=2))
     else:
@@ -487,6 +781,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("census incomplete: some listed records could not be read", file=sys.stderr)
         return EXIT_INCOMPLETE
     return 0
+
+
+def _census_over_backend(args: argparse.Namespace) -> dict[str, Any]:
+    from spirrow_prismind.config import load_config
+
+    config = load_config(Path(args.config))
+    if config.memory_type == "mcp":
+        # No way to tell a failed MCP listing from an empty one has been
+        # checked yet (msg-450 Obj-1-4), so the census does not count it.
+        raise SourceError("memory_server_type 'mcp' is not supported by the census")
+    backend = _open_backend(config.memory_url)
+    try:
+        store = StrictRestStore(backend)
+        store.check_health()
+        return run_census(ReadOnlyStore(store), keep_users=args.keep_user,
+                          source="backend")
+    finally:
+        backend.close()
 
 
 if __name__ == "__main__":
