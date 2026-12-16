@@ -832,6 +832,10 @@ def test_open_translates_metadata_failure_after_validation(
     expected = "does not exist" if raised is None else "unreadable"
     with pytest.raises(MemoryStoreError, match=expected):
         mc.FileMemoryBackend(str(store))
+    if raised is None:
+        _write_store(store, {"k0": {"value": 0}}).chmod(0o600)
+    problem, count = mc.check_file_store(str(store))
+    assert count == 0 and expected in problem
 
 
 def _config(tmp_path: Path, store_path: str) -> Path:

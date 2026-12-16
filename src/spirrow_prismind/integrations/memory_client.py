@@ -520,6 +520,29 @@ def read_store_file(path: Path) -> dict[str, dict[str, Any]]:
     return load_store_file(path)[1]
 
 
+def open_store_file(path: Path) -> dict[str, dict[str, Any]]:
+    """Validate the store and its permissions; return its data.
+
+    The one open-time check shared by ``FileMemoryBackend.__init__`` and
+    :func:`check_file_store`: :func:`load_store_file`, then a fresh ``stat``
+    for :func:`check_owner_only`. Any failure, including the store vanishing
+    or ``stat`` failing between the two, raises :class:`MemoryStoreError`.
+    Pinned by
+    ``tests/test_memory_backends.py::test_open_translates_metadata_failure_after_validation``.
+    """
+    _, data = load_store_file(path)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        raise MemoryStoreError(f"memory store file does not exist: {path}") from None
+    except OSError as e:
+        raise MemoryStoreError(
+            f"memory store file unreadable: {path} ({type(e).__name__})"
+        ) from None
+    check_owner_only(path, st)
+    return data
+
+
 def check_file_store(path: str) -> tuple[Optional[str], int]:
     """Whether the file store at ``path`` can be used now.
 
@@ -540,13 +563,9 @@ def check_file_store(path: str) -> tuple[Optional[str], int]:
             "which this platform does not have"
         ), 0
     try:
-        p = Path(path)
-        _, data = load_store_file(p)
-        check_owner_only(p, os.stat(p))
+        data = open_store_file(Path(path))
     except MemoryStoreError as e:
         return str(e), 0
-    except OSError as e:
-        return f"memory store file unreadable: {path} ({type(e).__name__})", 0
     return None, len(data)
 
 
@@ -618,18 +637,7 @@ class FileMemoryBackend(MemoryBackend):
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._thread_lock = threading.Lock()
-        load_store_file(self.path)
-        try:
-            st = os.stat(self.path)
-        except FileNotFoundError:
-            raise MemoryStoreError(
-                f"memory store file does not exist: {self.path}"
-            ) from None
-        except OSError as e:
-            raise MemoryStoreError(
-                f"memory store file unreadable: {self.path} ({type(e).__name__})"
-            ) from None
-        check_owner_only(self.path, st)
+        open_store_file(self.path)
 
     @property
     def is_available(self) -> bool:
