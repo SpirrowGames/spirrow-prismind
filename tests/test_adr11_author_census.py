@@ -1098,16 +1098,20 @@ def test_reserved_characters_read_their_own_record(tmp_path, capsys, suffix):
     assert all("#" not in p and "?" not in p for p in gets)
 
 
-def test_unencodable_listed_key_is_read_error(tmp_path, capsys):
-    # Round 2 Obj-2-3: the decoder accepts an escaped unpaired surrogate,
-    # which the URL encoder cannot represent; the entry is read_error.
+@pytest.mark.parametrize("bad_key", [
+    pytest.param(IDENTITY_PREFIX + "u:\ud800", id="unpaired_surrogate"),   # round 2 Obj-2-3
+    pytest.param(IDENTITY_PREFIX + "a" * 70_000, id="oversized"),          # round 3 Obj-3-2
+])
+def test_unrequestable_listed_key_is_read_error(tmp_path, capsys, bad_key):
+    # A listed key the request cannot be built for (the URL encoder cannot
+    # represent it, or httpx refuses the URL) is read_error; the readable
+    # sibling record is still counted.
     storage = _seed()
 
     def listing(prefix):
         if prefix == IDENTITY_PREFIX:
             keys = sorted(k for k in storage if k.startswith(prefix))
-            body = json.dumps({"keys": keys + [IDENTITY_PREFIX + "u:\ud800"]})
-            assert "\\ud800" in body
+            body = json.dumps({"keys": keys + [bad_key]})
             return httpx.Response(200, content=body.encode("ascii"))
         return None
 

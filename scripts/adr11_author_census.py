@@ -58,7 +58,7 @@ Two sources, chosen with ``--source`` (PR-A2, msg-448 / msg-450 / msg-452):
   itself, because the backend's own ``list_keys`` returns ``[]`` for a
   404, an HTTP error and an empty store alike. Exit status 2, with
   nothing printed on stdout, when ``/health`` is not a 2xx response or
-  fails in transport (its body is not read), or when a key listing is not
+  fails in transport (its body is not parsed or validated), or when a key listing is not
   a 2xx response, fails in transport, is not decodable JSON (a member
   named twice counts as undecodable), or lists anything but unique strings
   under the requested prefix
@@ -215,9 +215,10 @@ class StrictRestStore:
         become one request. Pinned by
         ``tests/test_adr11_author_census.py::test_reserved_characters_read_their_own_record``.
         A key UTF-8 cannot encode (an unpaired surrogate the JSON decoder
-        accepts) raises ``UnicodeEncodeError``, which ``get`` counts as
+        accepts) raises ``UnicodeEncodeError``, and a key too long for a URL
+        makes httpx raise ``InvalidURL``; ``get`` counts both as
         ``read_error``
-        (``tests/test_adr11_author_census.py::test_unencodable_listed_key_is_read_error``).
+        (``tests/test_adr11_author_census.py::test_unrequestable_listed_key_is_read_error``).
         """
         return "/memory/" + urllib.parse.quote(key, safe=":")
 
@@ -226,7 +227,7 @@ class StrictRestStore:
 
         try:
             r = self._request("/health", timeout=self._health_timeout)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise SourceError(f"/health failed: {type(e).__name__}") from None
         if not 200 <= r.status_code < 300:
             raise SourceError(f"/health answered HTTP {r.status_code}")
@@ -237,7 +238,7 @@ class StrictRestStore:
         prefix = prefix or ""
         try:
             r = self._request("/memory", params={"prefix": prefix})
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise SourceError(f"listing {prefix!r} failed: {type(e).__name__}") from None
         if not 200 <= r.status_code < 300:
             raise SourceError(f"listing {prefix!r} answered HTTP {r.status_code}")
@@ -255,7 +256,7 @@ class StrictRestStore:
 
         try:
             r = self._request(self.key_path(key))
-        except (httpx.HTTPError, UnicodeEncodeError):
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError):
             raise UnreadableEntry("read_error") from None
         if r.status_code == 404:
             return None
