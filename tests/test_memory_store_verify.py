@@ -103,7 +103,7 @@ def test_output_never_contains_keys_or_values(tmp_path, capsys):
 
 
 @pytest.mark.skipif(not HAS_FCNTL, reason="reads through file mode, POSIX only; runs in Linux CI")
-def test_store_read_through_memory_client(tmp_path, capsys):
+def test_store_read_through_file_backend(tmp_path, capsys):
     a = _store(tmp_path / "a.json", _data())
     Path(a).chmod(0o600)
     b = _store(tmp_path / "b.json", _data())

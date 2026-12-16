@@ -496,16 +496,19 @@ def load_store_file(path: Path) -> tuple[bytes, dict[str, dict[str, Any]]]:
 
 
 def check_owner_only(path: Path, st: os.stat_result) -> None:
-    """Refuse a store whose permission bits give its group or others access.
+    """Refuse a store with any permission bit outside owner read/write (0600).
 
-    The replacement file is created owner-only and then given the store's
-    mode; with an owner-only mode the ACL mask stays empty, so a default ACL
-    the directory passes to the new file grants nobody else access. A mode
-    with group or other bits could widen that mask and expose the store.
-    Checked on POSIX only, where file mode can run at all. Pinned by
-    ``tests/test_memory_backends.py::TestFileStorePosix::test_group_or_other_access_is_refused``.
+    Group and other bits, owner execute, and setuid / setgid / sticky are all
+    refused. The replacement file is created owner-only and then given the
+    store's mode; with an owner-only mode the ACL mask stays empty, so a
+    default ACL the directory passes to the new file grants nobody else
+    access. A mode with group or other bits could widen that mask and expose
+    the store; special bits are refused so the copied mode is exactly the one
+    the store had. Checked on POSIX only, where file mode can run at all.
+    Pinned by
+    ``tests/test_memory_backends.py::TestFileStorePosix::test_mode_outside_0600_is_refused``.
     """
-    if os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) & ~0o600:
         raise MemoryStoreError(
             f"memory store file must be owner-only (mode 0600 or stricter), "
             f"got {oct(stat.S_IMODE(st.st_mode))}: {path}"
@@ -616,7 +619,17 @@ class FileMemoryBackend(MemoryBackend):
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._thread_lock = threading.Lock()
         load_store_file(self.path)
-        check_owner_only(self.path, os.stat(self.path))
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            raise MemoryStoreError(
+                f"memory store file does not exist: {self.path}"
+            ) from None
+        except OSError as e:
+            raise MemoryStoreError(
+                f"memory store file unreadable: {self.path} ({type(e).__name__})"
+            ) from None
+        check_owner_only(self.path, st)
 
     @property
     def is_available(self) -> bool:

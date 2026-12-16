@@ -364,9 +364,14 @@ class TestFileStorePosix:
         assert (after.st_mode & 0o7777, after.st_uid, after.st_gid) == (
             mode, st.st_uid, st.st_gid)
 
-    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660])
-    def test_group_or_other_access_is_refused(self, store, mode):
+    @pytest.mark.parametrize(
+        "mode",
+        [0o640, 0o604, 0o660, 0o700, 0o500, 0o4600, 0o2600, 0o1600],
+    )
+    def test_mode_outside_0600_is_refused(self, store, mode):
         os.chmod(store, mode)
+        if store.stat().st_mode & 0o7777 != mode:
+            pytest.skip(f"this filesystem does not keep mode {oct(mode)}")
         with pytest.raises(MemoryStoreError, match="owner-only"):
             MemoryClient(protocol="file", file_path=str(store))
         assert "owner-only" in mc.file_store_problem(str(store))
@@ -800,6 +805,33 @@ def fake_fcntl(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "fcntl", SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
     )
+
+
+@pytest.mark.parametrize("raised", [None, PermissionError])
+def test_open_translates_metadata_failure_after_validation(
+    store, fake_fcntl, monkeypatch, raised
+):
+    """The store vanishing (or stat failing) between validation and the
+    permission check raises MemoryStoreError, not a raw OSError."""
+    real_load = mc.load_store_file
+    real_stat = os.stat
+
+    def load_then_vanish(path):
+        result = real_load(path)
+        if raised is None:
+            os.remove(path)
+        return result
+
+    def failing_stat(path, *a, **kw):
+        if raised is not None and Path(path) == store:
+            raise raised("injected")
+        return real_stat(path, *a, **kw)
+
+    monkeypatch.setattr(mc, "load_store_file", load_then_vanish)
+    monkeypatch.setattr(mc.os, "stat", failing_stat)
+    expected = "does not exist" if raised is None else "unreadable"
+    with pytest.raises(MemoryStoreError, match=expected):
+        mc.FileMemoryBackend(str(store))
 
 
 def _config(tmp_path: Path, store_path: str) -> Path:
