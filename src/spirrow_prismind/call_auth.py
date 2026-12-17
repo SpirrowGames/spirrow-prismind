@@ -21,33 +21,49 @@ cross-user window:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from mcp.types import Tool
 
 USER_SCOPED = "user_scoped"
 UNSCOPED = "unscoped"
 
-#: Tool name -> ``USER_SCOPED`` / ``UNSCOPED``. Filled by :func:`user_scoped`
-#: and :func:`unscoped` as ``server.TOOLS`` is built.
-TOOL_USER_SCOPE: dict[str, str] = {}
+@dataclass(frozen=True)
+class ClassifiedTool:
+    """A ``Tool`` with its declared classification, before the inventory is built."""
+
+    scope: str
+    tool: Tool
 
 
-def _declare(scope: str, tool: Tool) -> Tool:
-    if tool.name in TOOL_USER_SCOPE:
-        raise ValueError(f"tool {tool.name!r} classified twice")
-    TOOL_USER_SCOPE[tool.name] = scope
-    return tool
-
-
-def user_scoped(tool: Tool) -> Tool:
+def user_scoped(tool: Tool) -> ClassifiedTool:
     """Declare that ``tool`` selects a user per call."""
-    return _declare(USER_SCOPED, tool)
+    return ClassifiedTool(USER_SCOPED, tool)
 
 
-def unscoped(tool: Tool) -> Tool:
+def unscoped(tool: Tool) -> ClassifiedTool:
     """Declare that ``tool`` never reads ``user`` from its arguments."""
-    return _declare(UNSCOPED, tool)
+    return ClassifiedTool(UNSCOPED, tool)
+
+
+def build_inventory(
+    classified: Iterable[ClassifiedTool],
+) -> tuple[list[Tool], dict[str, str]]:
+    """Return ``(tools, tool name -> scope)`` for one tool list.
+
+    Nothing is kept between calls, so building the list again (for example
+    on a module reload) starts from empty. A name declared twice in the same
+    list raises ``ValueError``. Pinned by
+    ``tests/test_call_auth.py::TestClassificationCoverage::test_inventory_rejects_duplicates_and_rebuilds``.
+    """
+    tools: list[Tool] = []
+    scopes: dict[str, str] = {}
+    for entry in classified:
+        if entry.tool.name in scopes:
+            raise ValueError(f"tool {entry.tool.name!r} classified twice")
+        scopes[entry.tool.name] = entry.scope
+        tools.append(entry.tool)
+    return tools, scopes
 
 
 MODE_STDIO = "stdio"
@@ -59,7 +75,10 @@ class CallAuth:
     """The caller of one tool call. Built fresh for every MCP message.
 
     ``principal`` is the user the call acts for when the transport vouches
-    for one; ``None`` on the network app until it can (Phase 2).
+    for one; ``None`` on the network app until it can (Phase 2). A stdio
+    CallAuth whose ``principal`` is ``None`` means no usable ``user_name``
+    is configured: its ``user_scoped`` calls are refused with
+    ``principal_required`` (``server._effective_user``).
     """
 
     principal: Optional[str]
@@ -67,8 +86,10 @@ class CallAuth:
 
     def __post_init__(self) -> None:
         if self.mode == MODE_STDIO:
-            if not isinstance(self.principal, str):
-                raise ValueError("a stdio CallAuth needs the configured user_name")
+            if self.principal is not None and not _usable(self.principal):
+                raise ValueError(
+                    "a stdio principal must be a non-blank string or None"
+                )
         elif self.mode == MODE_LEGACY:
             if self.principal is not None:
                 raise ValueError("an unauthenticated-legacy CallAuth has no principal")
@@ -76,14 +97,23 @@ class CallAuth:
             raise ValueError(f"unknown CallAuth mode {self.mode!r}")
 
     @classmethod
-    def stdio(cls, user_name: str) -> "CallAuth":
-        """The local operator interface: its principal is the configured user."""
-        return cls(principal=user_name, mode=MODE_STDIO)
+    def stdio(cls, user_name: Optional[str]) -> "CallAuth":
+        """The local operator interface: its principal is the configured user.
+
+        A missing, empty or whitespace-only ``user_name`` gives no principal.
+        """
+        return cls(
+            principal=user_name if _usable(user_name) else None, mode=MODE_STDIO
+        )
 
     @classmethod
     def legacy(cls) -> "CallAuth":
         """The network app before Phase 2: no principal, legacy table applies."""
         return cls(principal=None, mode=MODE_LEGACY)
+
+
+def _usable(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 # Legacy behaviour, frozen per tool from d3688d5 (design r4 B13, r8 A14 table).
@@ -92,6 +122,7 @@ LEGACY_IGNORES_USER = "ignores_user"  # base never reads ``user``: the default a
 
 #: Every ``user_scoped`` tool has exactly one entry
 #: (tests/test_call_auth.py::TestClassificationCoverage::test_legacy_table_covers_every_user_scoped_tool).
+#: Network compatibility with the base is pinned by tests/test_legacy_user_frozen.py.
 LEGACY_USER: dict[str, str] = {
     "list_sessions": LEGACY_CONSUMES_USER,
     "delete_session": LEGACY_CONSUMES_USER,

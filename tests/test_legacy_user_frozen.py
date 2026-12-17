@@ -5,9 +5,11 @@ r5 B17, r6 A12, r8 A14). Base: ``origin/develop`` at ``d3688d5``, which does
 not contain #49 (F1), so ``start_session`` and the three session writes
 ignore ``user`` there.
 
-Every call here goes through ``_handle_tool_call`` on a server that was never
-started on stdio, i.e. the ``unauthenticated-legacy`` CallAuth the SSE app
-gets. This module imports nothing PR-1a added, so it runs unchanged against
+Every call here goes through ``_handle_tool_call`` (JSON in, JSON out) on a
+server that was never started on stdio, i.e. the ``unauthenticated-legacy``
+CallAuth the SSE app gets. The session and identity cases run against a real
+``SessionTools`` and store; the task-tool cases use a mocked ``ProgressTools``
+and check the ``user`` it receives. This module imports nothing PR-1a added, so it runs unchanged against
 the base revision too; the expected values were checked there (see the PR
 body).
 """
@@ -166,7 +168,7 @@ class TestConsumingToolsUseCallerUser:
     def test_task_tools_pass_bob(self, server, tool, args):
         progress = MagicMock()
         server._progress_tools = progress
-        server._dispatch_tool_sync(tool, {**args, "user": BOB})
+        call(server, tool, {**args, "user": BOB})
         method = getattr(progress, tool)
         assert method.call_count == 1
         assert method.call_args.kwargs["user"] == BOB

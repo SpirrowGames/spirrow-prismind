@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from mcp.types import Tool
 
 import spirrow_prismind.server as server_mod
 from spirrow_prismind.call_auth import (
@@ -24,12 +25,15 @@ from spirrow_prismind.call_auth import (
     MODE_LEGACY,
     MODE_STDIO,
     REFUSED_TOOLS,
-    TOOL_USER_SCOPE,
     UNSCOPED,
     USER_SCOPED,
     CallAuth,
+    build_inventory,
+    unscoped,
+    user_scoped,
 )
-from spirrow_prismind.server import TOOLS, PrismindServer
+from spirrow_prismind.integrations.memory_client import SessionState
+from spirrow_prismind.server import TOOL_USER_SCOPE, TOOLS, PrismindServer
 from spirrow_prismind.tools.session_tools import SessionTools
 from tests.mocks import MockMemoryClient, MockRAGClient
 from tests.test_session_thread_partition import FakeProjectTools
@@ -72,6 +76,20 @@ class TestClassificationCoverage:
         scoped = {n for n, s in TOOL_USER_SCOPE.items() if s == USER_SCOPED}
         assert set(LEGACY_USER) == scoped - set(REFUSED_TOOLS)
         assert set(REFUSED_TOOLS) <= scoped
+
+    def test_inventory_rejects_duplicates_and_rebuilds(self):
+        a = Tool(name="a", description="", inputSchema={"type": "object"})
+        with pytest.raises(ValueError):
+            build_inventory([unscoped(a), user_scoped(a)])
+        tools, scopes = build_inventory([user_scoped(a)])
+        again, scopes2 = build_inventory([unscoped(a)])
+        assert tools == again == [a]
+        assert scopes == {"a": USER_SCOPED} and scopes2 == {"a": UNSCOPED}
+
+    def test_delete_knowledge_is_described_as_unavailable(self):
+        (tool,) = [t for t in TOOLS if t.name == "delete_knowledge"]
+        assert "unavailable" in tool.description
+        assert "tool_not_available" in tool.description
 
     def test_only_effective_user_reads_user_argument(self):
         """No code in server.py but ``_effective_user`` reads ``args["user"]``."""
@@ -116,8 +134,12 @@ class TestCallAuth:
         assert CallAuth.stdio("Carol") == CallAuth("Carol", MODE_STDIO)
         assert CallAuth.legacy() == CallAuth(None, MODE_LEGACY)
 
+    @pytest.mark.parametrize("user_name", [None, "", "   ", 5])
+    def test_stdio_without_usable_user_name_has_no_principal(self, user_name):
+        assert CallAuth.stdio(user_name) == CallAuth(None, MODE_STDIO)
+
     @pytest.mark.parametrize("principal, mode", [
-        (None, MODE_STDIO), ("Bob", MODE_LEGACY), ("Bob", "uds"),
+        ("", MODE_STDIO), ("  ", MODE_STDIO), ("Bob", MODE_LEGACY), ("Bob", "uds"),
     ])
     def test_inconsistent_auth_is_refused(self, principal, mode):
         with pytest.raises(ValueError):
@@ -146,6 +168,15 @@ class TestStdioConstructor:
         with patch.object(server_mod, "serve_sse", AsyncMock()):
             asyncio.run(srv.run_sse("127.0.0.1", 0))
         assert srv._call_auth() == CallAuth.legacy()
+
+    @pytest.mark.parametrize("config", [
+        None, SimpleNamespace(user_name=""), SimpleNamespace(user_name="  "),
+    ], ids=["missing", "empty", "blank"])
+    def test_stdio_without_user_name_has_no_principal(self, config):
+        srv = PrismindServer()
+        srv.config = config
+        srv._transport = "stdio"
+        assert srv._call_auth() == CallAuth(None, MODE_STDIO)
 
     def test_unstarted_server_is_legacy(self):
         srv = PrismindServer()
@@ -250,22 +281,67 @@ class TestStdioResolver:
         assert srv._progress_tools.method_calls == []
 
 
+@pytest.mark.parametrize("config", [
+    None, SimpleNamespace(user_name=""), SimpleNamespace(user_name="  "),
+], ids=["missing", "empty", "blank"])
+class TestStdioWithoutPrincipal:
+    """Round-1 gate Obj-1: no usable user_name -> scoped calls refused, unscoped still work."""
+
+    @pytest.mark.parametrize("tool", sorted(DISPATCH))
+    @pytest.mark.parametrize("extra", [{}, {"user": ALICE}], ids=["omitted", "given"])
+    def test_user_scoped_refused(self, config, tool, extra):
+        srv = _spy_server()
+        srv.config = config
+        srv._transport = "stdio"
+        _, _, args, _ = DISPATCH[tool]
+        out = json.loads(asyncio.run(
+            srv._handle_tool_call(tool, {**args, **extra})
+        )[0].text)
+        assert out["success"] is False
+        assert out["error"] == "principal_required"
+        assert srv._session_tools.method_calls == []
+        assert srv._progress_tools.method_calls == []
+
+    def test_unscoped_tool_still_reached(self, config):
+        srv = _spy_server()
+        srv.config = config
+        srv._transport = "stdio"
+        srv._progress_tools.get_progress.return_value = MagicMock(phases=[])
+        asyncio.run(srv._handle_tool_call("get_progress", {"project": "p"}))
+        assert srv._progress_tools.get_progress.call_count == 1
+
+
 # --------------------------------------------------------------------------
 # A8: dispatch-level conflict test with a real session store
 # --------------------------------------------------------------------------
 
 
-class TestConflictPrincipalWins:
-    """Principal Alice, ``_current_user`` Bob, config Carol -> Alice only."""
+def _seed(store, user: str) -> None:
+    store.save_session_state(SessionState(
+        project="proj", user=user, author="A", thread="",
+        current_phase=f"phase-{user}", current_task=f"task-{user}",
+        last_completed=f"done-{user}", blockers=[f"blk-{user}"],
+        notes=f"notes-{user}", last_summary=f"sum-{user}",
+        next_action=f"next-{user}",
+    ))
 
-    @pytest.mark.parametrize("tool, args", [
-        ("save_session", {"summary": "S"}),
-        ("end_session", {"summary": "S"}),
-        ("update_session_progress", {"current_task": "T"}),
-        ("start_session", {}),
-    ])
-    def test_only_alice_partition_is_touched(self, tool, args):
+
+def _key(user: str) -> str:
+    return f"prismind:session:proj:{user}:A"
+
+
+class TestConflictPrincipalWins:
+    """Principal Alice, ``_current_user`` Bob, config Carol -> Alice only.
+
+    All three users hold distinct sessions first, so the test shows which
+    partition is read as well as which is written (round-1 gate Obj-2).
+    """
+
+    @pytest.fixture
+    def setup(self):
         store = MockMemoryClient()
+        for u in (ALICE, "Bob", "Carol"):
+            _seed(store, u)
         tools = SessionTools(
             rag_client=MockRAGClient(), memory_client=store,
             sheets_client=MagicMock(), project_tools=FakeProjectTools(),
@@ -277,20 +353,47 @@ class TestConflictPrincipalWins:
         srv._project_tools = tools.project_tools
         srv._session_tools = tools
         srv.config = SimpleNamespace(user_name="Carol")
+        before = {u: copy.deepcopy(store.get(_key(u)).value) for u in (ALICE, "Bob", "Carol")}
+        return srv, store, before
 
+    def _call(self, srv, tool, args):
         out = asyncio.run(srv._handle_tool_call(
             tool, {**args, "project": "proj", "author": "A"},
             auth=CallAuth.stdio(ALICE),
         ))
-        assert json.loads(out[0].text)["success"] is True
-        touched = {k for k in store._storage if k.startswith("prismind:session:")}
-        if tool != "start_session":
-            assert touched == {"prismind:session:proj:Alice:A"}
-        else:
-            assert touched == set()
-            assert store.get_current_project(ALICE).project_id == "proj"
-            assert store.get_current_project("Bob") is None
-            assert store.get_current_project("Carol") is None
+        return json.loads(out[0].text)
+
+    def _others_unchanged(self, store, before):
+        for u in ("Bob", "Carol"):
+            assert store.get(_key(u)).value == before[u]
+
+    def test_start_session_reads_alices_partition(self, setup):
+        srv, store, before = setup
+        out = self._call(srv, "start_session", {})
+        assert out["success"] is True
+        assert out["last_summary"] == f"sum-{ALICE}"
+        assert out["current_phase"] == f"phase-{ALICE}"
+        assert store.get(_key(ALICE)).value == before[ALICE]
+        self._others_unchanged(store, before)
+        assert store.get_current_project(ALICE).project_id == "proj"
+        assert store.get_current_project("Bob") is None
+        assert store.get_current_project("Carol") is None
+
+    @pytest.mark.parametrize("tool, args, retained", [
+        ("save_session", {"summary": "S"}, ("current_phase", "notes", "next_action")),
+        ("end_session", {"summary": "S"}, ("current_phase", "current_task", "last_completed")),
+        ("update_session_progress", {"current_task": "T"}, ("current_phase", "notes", "last_summary")),
+    ])
+    def test_write_lands_in_alice_with_alices_retained_fields(self, setup, tool, args, retained):
+        srv, store, before = setup
+        out = self._call(srv, tool, args)
+        assert out["success"] is True
+        after = store.get(_key(ALICE)).value
+        assert after != before[ALICE]
+        for field in retained:
+            assert after[field] == before[ALICE][field], field
+            assert after[field].endswith(ALICE), field
+        self._others_unchanged(store, before)
 
 
 # --------------------------------------------------------------------------
@@ -321,10 +424,10 @@ class TestAuthIsPerCall:
         assert isinstance(results[0], RuntimeError)
         assert seen == [("save", ALICE), ("save", "Dave"), ("save", None)]
 
-    def test_absent_auth_is_legacy_not_inherited(self):
+    def test_absent_auth_is_built_per_call_not_inherited(self):
         srv = _spy_server()
-        srv._dispatch_tool_sync("list_sessions", {}, CallAuth.stdio(ALICE))
-        srv._dispatch_tool_sync("list_sessions", {"user": "Bob"})
+        asyncio.run(srv._dispatch_tool("list_sessions", {}, CallAuth.stdio(ALICE)))
+        asyncio.run(srv._dispatch_tool("list_sessions", {"user": "Bob"}))
         calls = srv._session_tools.list_sessions.call_args_list
         assert [c.kwargs["user"] for c in calls] == [ALICE, "Bob"]
 

@@ -44,11 +44,12 @@ from .call_auth import (
     LEGACY_CONSUMES_USER,
     LEGACY_IGNORES_USER,
     LEGACY_USER,
+    MODE_LEGACY,
     REFUSED_TOOLS,
-    TOOL_USER_SCOPE,
     USER_SCOPED,
     CallAuth,
     UserAuthError,
+    build_inventory,
     unscoped,
     user_scoped,
 )
@@ -106,12 +107,16 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     ``user_mismatch``; an alias with the same form acts as the principal.
     Pinned by ``tests/test_call_auth.py::TestStdioResolver``.
 
-    Without a principal (the network app, ``unauthenticated-legacy``) the
-    tool's frozen base behaviour applies (``LEGACY_USER``): the caller's
-    ``user`` is passed on, or ``None`` so the handler's default applies.
-    Pinned by ``tests/test_call_auth.py::TestLegacyFrozen``.
+    On stdio with no usable configured ``user_name`` (``principal`` is
+    ``None``) every ``user_scoped`` call raises ``principal_required``.
+    Pinned by ``tests/test_call_auth.py::TestStdioWithoutPrincipal``.
+
+    On the network app (``unauthenticated-legacy``) the tool's frozen base
+    behaviour applies (``LEGACY_USER``): the caller's ``user`` is passed on,
+    or ``None`` so the handler's default applies. Pinned against the base
+    revision by ``tests/test_legacy_user_frozen.py``.
     """
-    if auth.principal is None:
+    if auth.mode == MODE_LEGACY:
         kind = LEGACY_USER.get(tool)
         if kind == LEGACY_CONSUMES_USER:
             return args.get("user")
@@ -119,6 +124,11 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
             return None
         raise UserAuthError(
             "principal_required", f"{tool} has no legacy behaviour recorded"
+        )
+    if auth.principal is None:
+        raise UserAuthError(
+            "principal_required",
+            f"{tool} needs a caller, and no user_name is configured",
         )
 
     if args.get("user") is None:
@@ -180,7 +190,8 @@ _CATALOG_TOOLS = frozenset({
 # Every tool is wrapped in ``user_scoped(...)`` or ``unscoped(...)``
 # (call_auth.py): a ``user_scoped`` tool selects a user per call through
 # ``_effective_user``; an ``unscoped`` one never reads ``user``.
-TOOLS = [
+# ``TOOL_USER_SCOPE`` maps each tool name to its classification.
+TOOLS, TOOL_USER_SCOPE = build_inventory([
     # Setup Wizard
     unscoped(Tool(
         name="get_setup_status",
@@ -1212,7 +1223,11 @@ TOOLS = [
     )),
     user_scoped(Tool(
         name="delete_knowledge",
-        description="Delete a knowledge entry from RAG.",
+        description=(
+            "Temporarily unavailable: every call is refused with "
+            "tool_not_available and nothing is deleted, pending "
+            "T-prismind-delete-knowledge-restoration."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -1567,7 +1582,7 @@ TOOLS = [
             },
         },
     )),
-]
+])
 
 
 class PrismindServer:
@@ -1878,7 +1893,7 @@ class PrismindServer:
         is ``unauthenticated-legacy``.
         """
         if self._transport == "stdio":
-            return CallAuth.stdio(self.config.user_name if self.config else "")
+            return CallAuth.stdio(self.config.user_name if self.config else None)
         return CallAuth.legacy()
 
     async def _handle_tool_call(
@@ -1890,13 +1905,12 @@ class PrismindServer:
         """Handle a tool call.
 
         ``auth`` is for tests that inject a caller; the MCP handler leaves it
-        ``None`` and the transport's CallAuth is built for this message.
+        ``None`` and ``_dispatch_tool`` builds the transport's CallAuth for
+        this message.
         """
         await self._ensure_initialized()
         
         try:
-            if auth is None:
-                auth = self._call_auth()
             result = await self._dispatch_tool(name, arguments, auth)
             return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False, default=str))]
         except Exception as e:
@@ -1911,12 +1925,14 @@ class PrismindServer:
     ) -> dict:
         """Dispatch a tool call on a worker thread, off the event loop.
 
-        ``auth`` travels with the call as an argument; ``None`` means
-        ``CallAuth.legacy()``.
+        ``auth`` travels with the call as an argument. This is the one place
+        a missing ``auth`` is filled in, and it is filled from the transport
+        (``_call_auth``), never with a fixed policy; the layers below require
+        it.
         """
         loop = asyncio.get_running_loop()
         if auth is None:
-            auth = CallAuth.legacy()
+            auth = self._call_auth()
         if name not in _CATALOG_TOOLS:
             return await loop.run_in_executor(
                 self._tool_executor, self._run_on_tool_worker, name, args, auth
@@ -1963,26 +1979,19 @@ class PrismindServer:
             self._document_store, FilesystemDocumentStore
         )
 
-    def _run_on_tool_worker(
-        self, name: str, args: dict, auth: Optional[CallAuth] = None
-    ) -> dict:
+    def _run_on_tool_worker(self, name: str, args: dict, auth: CallAuth) -> dict:
         """Run a tool on the tool worker, recording it for /health."""
         with self._tool_worker.running(name):
             return self._dispatch_tool_sync(name, args, auth)
 
-    def _dispatch_tool_sync(
-        self, name: str, args: dict, auth: Optional[CallAuth] = None
-    ) -> dict:
+    def _dispatch_tool_sync(self, name: str, args: dict, auth: CallAuth) -> dict:
         """Dispatch tool call to appropriate handler.
 
-        ``auth`` is this call's caller (``None`` means
-        ``CallAuth.legacy()``). Before any branch runs, a tool in
+        ``auth`` is this call's caller. Before any branch runs, a tool in
         ``REFUSED_TOOLS`` is refused, and a ``user_scoped`` tool gets its
         user from ``_effective_user`` -- or is refused there -- before any
         store access.
         """
-        if auth is None:
-            auth = CallAuth.legacy()
         if name in REFUSED_TOOLS:
             return {
                 "success": False,
