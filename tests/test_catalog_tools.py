@@ -720,3 +720,214 @@ class TestDocumentLinksFilesystem:
         meta = storage["catalog:spirrow-prismind:prismind:design"].metadata
         assert meta["backlinks"] == []
         assert meta["links"] == ["platform:hub"]
+
+
+class TestFindWikiBySource:
+    """R1 tool: find_wiki_by_source over a real filesystem store.
+
+    Design: T-prismind-conditional-write-and-sources-index msg-368 as
+    amended by msg-370 / msg-372 / msg-374. The pure matching rules are in
+    test_doc_links_sources.py.
+    """
+
+    PAGE = (
+        "---\n"
+        "id: {doc_id}\n"
+        "type: wiki\n"
+        "status: {status}\n"
+        "sources:\n"
+        "  - {{key: s1, kind: thread, project: spirrow-magickit, "
+        "thread_id: {thread}, last_msg_id: msg-30, ingested: 2026-12-06}}\n"
+        "  - {{key: s2, kind: knowledge, id: \"42\", ingested: 2026-12-06}}\n"
+        "---\n\n"
+        "{body}\n"
+    )
+
+    @pytest.fixture
+    def store(self, tmp_path):
+        from spirrow_prismind.integrations.filesystem_document_store import (
+            FilesystemDocumentStore,
+        )
+
+        def page(path, doc_id, thread="T-a", body="", status="draft"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                self.PAGE.format(
+                    doc_id=doc_id, thread=thread, body=body, status=status
+                ),
+                encoding="utf-8",
+            )
+
+        a = tmp_path / "root" / "spirrow-docs" / "docs"
+        b = tmp_path / "root" / "spirrow-prismind" / "docs"
+        work = tmp_path / "work" / "spirrow-docs" / "docs"
+        # msg-372 case 1, split across two repositories
+        page(a / "wiki-x.md", "platform:wiki-x", body="A. (src: s1#msg-10)")
+        page(b / "wiki-y.md", "prismind:wiki-y", body="B. (src: s1#msg-20)")
+        # canonical cites T-old; its working copy has moved on to T-a
+        page(a / "wiki-w.md", "platform:wiki-w", thread="T-old")
+        page(work / "wiki-w.md", "platform:wiki-w", body="C. (src: s1#msg-40)")
+        page(a / "wiki-dead.md", "platform:wiki-dead", status="archived")
+        (a / "design.md").write_text(
+            "---\nid: platform:design\ntype: design\n"
+            "sources:\n  - {key: s1, kind: thread, project: spirrow-magickit, "
+            "thread_id: T-a}\n---\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "root" / "repos.toml").write_text(
+            "[repos]\n"
+            'spirrow-docs = "spirrow-docs"\n'
+            'spirrow-prismind = "spirrow-prismind"\n',
+            encoding="utf-8",
+        )
+        return FilesystemDocumentStore(
+            root=str(tmp_path / "root"), work_root=str(tmp_path / "work")
+        )
+
+    @pytest.fixture
+    def tools(self, store, mock_rag_client, mock_sheets_client, project_tools):
+        from spirrow_prismind.tools.catalog_tools import CatalogTools
+
+        return CatalogTools(
+            rag_client=mock_rag_client,
+            sheets_client=mock_sheets_client,
+            project_tools=project_tools,
+            user_name="test_user",
+            store=store,
+        )
+
+    @staticmethod
+    def _ids(r):
+        return [m["doc_id"] for m in r["matches"]]
+
+    def test_thread_candidates_across_repositories_and_tiers(self, tools):
+        r = tools.find_wiki_by_source(
+            kind="thread", project="spirrow-magickit", thread_id="T-a"
+        )
+        assert r["success"] is True
+        # wiki-w answers from its working copy; the design doc and the
+        # archived page are not returned.
+        assert self._ids(r) == [
+            "platform:wiki-w",
+            "platform:wiki-x",
+            "prismind:wiki-y",
+        ]
+        assert r["matches"][0] == {
+            "doc_id": "platform:wiki-w",
+            "status": "draft",
+            "key": "s1",
+            "kind": "thread",
+            "last_msg_id": "msg-30",
+            "ingested": "2026-12-06",
+            "matched_by": [],
+        }
+        assert r["skipped"] == []
+
+    def test_message_counts_diagnostics_not_unindexed_items(
+        self, tools, tmp_path
+    ):
+        # gate round 1, objection 1: a repeated key keeps both items
+        # indexed, so the message must not call it an unindexed item.
+        # One match and two diagnostics, so the two counts differ (round 2).
+        (tmp_path / "root" / "spirrow-docs" / "docs" / "wiki-dup.md").write_text(
+            "---\nid: platform:wiki-dup\ntype: wiki\nsources:\n"
+            "  - {key: s1, kind: thread, project: spirrow-magickit, "
+            "thread_id: T-dup}\n"
+            "  - {key: s1, kind: thread, project: spirrow-magickit, "
+            "thread_id: T-dup2}\n"
+            "  - not-a-mapping\n---\n",
+            encoding="utf-8",
+        )
+        r = tools.find_wiki_by_source(
+            kind="thread", project="spirrow-magickit", thread_id="T-dup"
+        )
+        assert self._ids(r) == ["platform:wiki-dup"]
+        assert [s["reason"] for s in r["skipped"]] == [
+            "duplicate_key_citation_disabled",
+            "not_mapping",
+        ]
+        assert "1 件の出典が一致しました" in r["message"]
+        assert "出典に関する報告 2 件" in r["message"]
+        assert "索引に入れなかった" not in r["message"]
+
+    def test_working_copy_shadows_canonical(self, tools):
+        r = tools.find_wiki_by_source(
+            kind="thread", project="spirrow-magickit", thread_id="T-old"
+        )
+        assert r["success"] is True
+        assert r["matches"] == []
+
+    def test_msg_id_given_and_omitted_differ(self, tools):
+        def q(**kw):
+            return tools.find_wiki_by_source(
+                kind="thread", project="spirrow-magickit", thread_id="T-a", **kw
+            )
+
+        assert len(q()["matches"]) == 3
+        r = q(msg_id="msg-20")
+        assert self._ids(r) == ["prismind:wiki-y"]
+        assert r["matches"][0]["matched_by"] == ["citation"]
+        assert r["msg_id"] == "msg-20"
+        assert self._ids(q(msg_id="msg-10")) == ["platform:wiki-x"]
+        # the working copy's citation, not the canonical one's
+        assert self._ids(q(msg_id="msg-40")) == ["platform:wiki-w"]
+
+    def test_include_dead(self, tools):
+        r = tools.find_wiki_by_source(
+            kind="thread",
+            project="spirrow-magickit",
+            thread_id="T-a",
+            include_dead=True,
+        )
+        assert "platform:wiki-dead" in self._ids(r)
+
+    def test_knowledge(self, tools):
+        r = tools.find_wiki_by_source(kind="knowledge", id="42")
+        assert r["success"] is True
+        assert len(r["matches"]) == 3
+        assert all(m["key"] == "s2" for m in r["matches"])
+        assert all(m["matched_by"] == [] for m in r["matches"])
+
+    @pytest.mark.parametrize(
+        "kwargs, needle",
+        [
+            ({}, "kind"),
+            ({"kind": "code"}, "kind"),
+            ({"kind": "thread", "project": "spirrow-magickit"}, "thread_id"),
+            ({"kind": "knowledge"}, "id"),
+            ({"kind": "knowledge", "id": "42", "msg_id": "msg-20"}, "msg_id"),
+            (
+                {"kind": "thread", "project": "spirrow-magickit",
+                 "thread_id": "T-a", "msg_id": ""},
+                "msg_id",
+            ),
+            ({"kind": "knowledge", "id": "42", "project": "spirrow-magickit",
+              "thread_id": "T-a"}, "kind: thread"),
+            ({"kind": "thread", "project": "spirrow-magickit",
+              "thread_id": "T-a", "id": "42"}, "kind: knowledge"),
+        ],
+    )
+    def test_bad_query_is_refused_before_scanning(
+        self, tools, store, monkeypatch, kwargs, needle
+    ):
+        def scan(project_id=None):
+            raise AssertionError("scanned on a bad query")
+
+        monkeypatch.setattr(store, "scan", scan)
+        r = tools.find_wiki_by_source(**kwargs)
+        assert r["success"] is False
+        assert needle in r["message"]
+
+    def test_scan_failure(self, tools, store, monkeypatch):
+        def scan(project_id=None):
+            raise OSError("disk gone")
+
+        monkeypatch.setattr(store, "scan", scan)
+        r = tools.find_wiki_by_source(kind="knowledge", id="42")
+        assert r["success"] is False
+        assert "disk gone" in r["message"]
+
+    def test_google_backend_refuses(self, catalog_tools):
+        r = catalog_tools.find_wiki_by_source(kind="knowledge", id="42")
+        assert r["success"] is False
+        assert "filesystem" in r["message"]

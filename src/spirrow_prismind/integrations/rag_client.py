@@ -4,7 +4,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import httpx
 
@@ -46,6 +46,95 @@ def _new_knowledge_id() -> str:
     return f"knowledge:{stamp}-{uuid.uuid4().hex[:8]}"
 
 
+def _normalize_excludes(
+    exclude_categories: Optional[Iterable[str]],
+) -> tuple[str, ...]:
+    """Normalize an ``exclude_categories`` argument to a tuple.
+
+    Each element is stripped; empty and whitespace-only elements are dropped;
+    duplicates are dropped keeping the first occurrence. ``None``, ``[]`` and
+    ``[""]`` all give ``()``, which means "exclude nothing", so callers can
+    branch on ``if excludes:`` and test ``x in excludes`` without a None
+    check.
+
+    ``""`` is never an excluded category: an entry whose category is empty
+    (or missing) cannot be excluded by this argument (chatroom
+    spirrow-prismind T-prismind-search-knowledge-exclude-categories, msg-429
+    §1).
+
+    Pinned by ``tests/test_rag_client_knowledge_where.py::test_normalize_excludes``.
+    """
+    if not exclude_categories:
+        return ()
+    seen: dict[str, None] = {}
+    for raw in exclude_categories:
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if value and value not in seen:
+            seen[value] = None
+    return tuple(seen)
+
+
+def _knowledge_where(
+    category: Optional[str],
+    project: Optional[str],
+    exclude_categories: Iterable[str] = (),
+) -> Optional[dict[str, Any]]:
+    """Build the where clause for a knowledge search.
+
+    Each condition is its own clause, and two or more are joined with
+    ``$and``, so the dict never has more than one top-level key.
+
+    The category and the project condition used to share one dict:
+    ``{"category": ..., "$or": [project clauses]}``. ChromaDB allows exactly
+    one top-level operator, and the RAG server's translation
+    (``_build_chroma_where``) returns the ``$or`` branch alone as soon as it
+    sees ``$or``, dropping every sibling key. Since ``search_knowledge``
+    resolves the current project when none is given, nearly every search
+    sends a project, so the category filter was silently ignored: searching
+    category ``task`` in a project returned that project's ``decision`` and
+    ``catalog`` entries (measured 2026-12-10, chatroom spirrow-magickit
+    T-knowledge-category-voxel-mesh-inspection).
+
+    Args:
+        category: Category to match exactly, or None/empty for any.
+        project: Project to match; general knowledge (empty project) is
+            included too. None/empty for any.
+        exclude_categories: Categories to leave out. Normalized with
+            ``_normalize_excludes``; a non-empty result adds one
+            ``{"category": {"$nin": [...]}}`` clause, an empty one adds
+            nothing (no empty ``$nin``; pinned by
+            ``tests/test_rag_client_knowledge_where.py::test_empty_excludes_add_no_clause``).
+            The clause sits in the same where as ``n_results``; whether the
+            RAG server applies it before the count is cut is a server
+            property, measured on a non-production RAG (thread msg-437 §5),
+            not pinned by a unit test.
+
+    Returns:
+        The where clause, or None when there is nothing to filter on.
+    """
+    clauses: list[dict[str, Any]] = []
+    if category:
+        clauses.append({"category": {"$eq": category}})
+    if project:
+        # Include both project-specific and general knowledge
+        clauses.append({
+            "$or": [
+                {"project": {"$eq": project}},
+                {"project": {"$eq": ""}},
+            ]
+        })
+    excludes = _normalize_excludes(exclude_categories)
+    if excludes:
+        clauses.append({"category": {"$nin": list(excludes)}})
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
+
+
 @dataclass
 class RAGDocument:
     """A document stored in RAG."""
@@ -69,6 +158,20 @@ class RAGOperationResult:
     """Result of a RAG operation (add/update/delete)."""
     success: bool
     doc_id: str = ""
+    message: str = ""
+
+
+@dataclass
+class RAGLookupResult:
+    """Result of reading one document by id.
+
+    ``success`` says whether the RAG server answered; ``document`` is None
+    when it answered that no such id exists. ``get_document`` folds both
+    into None, which is fine for callers that only skip, but not for one
+    that must refuse to act when it cannot tell.
+    """
+    success: bool
+    document: Optional[RAGDocument] = None
     message: str = ""
 
 
@@ -425,6 +528,70 @@ class RAGClient:
             logger.error(f"Failed to get document '{doc_id}': {e}")
             return None
 
+    def lookup_document(
+        self,
+        doc_id: str,
+        collection: Optional[str] = None,
+    ) -> RAGLookupResult:
+        """Read a document by id, telling "not found" apart from a failure.
+
+        Args:
+            doc_id: Document ID
+            collection: Collection name (uses default if None)
+
+        Returns:
+            RAGLookupResult: success=False when the server could not be
+            read or its reply does not say; success=True with
+            document=None only when the reply is a well-formed empty result.
+
+        "Not found" is an answer, so it is given only when the server
+        answered it: a reply without an id list, an id other than the one
+        asked for, or a document without its text is a failure, never
+        "not found" (a caller deletes on found, and archives the text first).
+        """
+        if not isinstance(doc_id, str) or not doc_id:
+            return RAGLookupResult(success=False, message="document id is empty")
+        collection_name = collection or self.collection_name
+        try:
+            result = self._make_request(
+                "POST",
+                f"/api/v1/collections/{collection_name}/get",
+                json_data={"ids": [doc_id]},
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"Failed to look up document '{doc_id}': {e}")
+            return RAGLookupResult(success=False, message=str(e))
+        except ValueError as e:  # the body is not JSON
+            logger.error(f"Unreadable reply looking up document '{doc_id}': {e}")
+            return RAGLookupResult(success=False, message=f"reply is not JSON: {e}")
+
+        ids = result.get("ids") if isinstance(result, dict) else None
+        if not isinstance(ids, list):
+            return RAGLookupResult(
+                success=False, message=f"reply has no id list: {str(result)[:200]}"
+            )
+        if not ids:
+            return RAGLookupResult(success=True, document=None)
+        if ids[0] != doc_id:
+            return RAGLookupResult(
+                success=False, message=f"asked for {doc_id!r}, reply is for {ids[0]!r}"
+            )
+        documents = result.get("documents")
+        if not isinstance(documents, list) or not documents or not isinstance(documents[0], str):
+            return RAGLookupResult(
+                success=False, message=f"reply has no text for {doc_id!r}"
+            )
+        metadatas = result.get("metadatas")
+        metadata = metadatas[0] if isinstance(metadatas, list) and metadatas else None
+        return RAGLookupResult(
+            success=True,
+            document=RAGDocument(
+                doc_id=doc_id,
+                content=documents[0],
+                metadata=metadata if isinstance(metadata, dict) else {},
+            ),
+        )
+
     # ===================
     # Search Operations
     # ===================
@@ -708,6 +875,7 @@ class RAGClient:
         project: Optional[str] = None,
         tags: Optional[list[str]] = None,
         n_results: int = 5,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> RAGSearchResult:
         """Search for knowledge entries.
 
@@ -717,6 +885,12 @@ class RAGClient:
             project: Filter by project (None includes general)
             tags: Filter by tags (AND condition)
             n_results: Maximum results
+            exclude_categories: Categories to leave out (see
+                ``_normalize_excludes``). Applied in the where clause, and
+                again after the search in case the RAG server drops the
+                ``$nin`` clause; the second pass keeps excluded entries out
+                but cannot restore the result count (pinned by
+                ``tests/test_rag_client_knowledge_where.py::test_post_filter_drops_excluded_even_if_server_ignores_nin``).
 
         Returns:
             RAGSearchResult
@@ -724,17 +898,11 @@ class RAGClient:
         # Note: We don't filter by type="knowledge" because older data
         # added directly to RAG server may not have the type field.
         # Instead, we exclude project_config in post-filtering.
-        where: dict[str, Any] = {}
-
-        if category:
-            where["category"] = {"$eq": category}
-
-        if project:
-            # Include both project-specific and general knowledge
-            where["$or"] = [
-                {"project": {"$eq": project}},
-                {"project": {"$eq": ""}},
-            ]
+        # Normalized here as well as in KnowledgeTools: RAGClient is an
+        # entry point of its own (called directly by measurement scripts).
+        # Normalizing an already-normalized tuple returns it unchanged.
+        excludes = _normalize_excludes(exclude_categories)
+        where = _knowledge_where(category, project, excludes)
 
         # Note: Tag filtering with AND condition is complex in ChromaDB
         # We'll filter in Python after the search
@@ -745,7 +913,7 @@ class RAGClient:
         result = self.search(
             query=query,
             n_results=n_results * multiplier,
-            where=where if where else None,
+            where=where,
         )
 
         if not result.success:
@@ -756,6 +924,16 @@ class RAGClient:
             doc for doc in result.documents
             if doc.metadata.get("type") != "project_config"
         ]
+
+        # Post-filter: the same exclusion as the where clause. A missing or
+        # empty category never matches, since "" is never in ``excludes``
+        # (tests/test_rag_client_knowledge_where.py::
+        # test_post_filter_drops_excluded_even_if_server_ignores_nin).
+        if excludes:
+            result.documents = [
+                doc for doc in result.documents
+                if doc.metadata.get("category") not in excludes
+            ]
 
         # Filter by tags if specified
         if tags:

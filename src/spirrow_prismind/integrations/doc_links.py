@@ -597,6 +597,335 @@ def duplicate_source_keys(frontmatter: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # ----------------------------------------------------------------------
+# Reverse lookup by source (R1)
+# ----------------------------------------------------------------------
+#
+# Design: thread T-prismind-conditional-write-and-sources-index, msg-368 as
+# amended by msg-370, msg-372 and msg-374 (Einstein go: round 13).
+# Conventions §6.2 / §6.2.1 / §6.4 at spirrow-docs 052f0bd.
+#
+# An item's identity is its kind's fields, not ``key``: ``key`` is a
+# page-local citation number (``s1``, ``s2``, ...), so two unrelated pages
+# both carry ``s1``. ``key`` joins a body ``(src: sK#msg-N)`` to its item.
+# No persistent index: it is rebuilt from the documents on every call.
+
+# The fields an item of each kind must carry, as strings, to be indexed.
+# Anything else on the item (last_msg_id, ingested, the form of key) is
+# returned as found or as None, never a reason to drop the item.
+_SOURCE_MATCH_FIELDS: dict[str, tuple[str, ...]] = {
+    "thread": ("key", "project", "thread_id"),
+    "knowledge": ("key", "id"),
+}
+
+# §6.2: ``kind`` is a closed set. Derived from the table above so the tool's
+# enum, validation and indexing cannot drift apart.
+SOURCE_KINDS: tuple[str, ...] = tuple(_SOURCE_MATCH_FIELDS)
+
+# matched_by values, in the fixed order they are reported in.
+MATCHED_BY_ORDER: tuple[str, ...] = ("citation", "decides")
+
+
+@dataclass
+class SourceRef:
+    """One indexed ``sources`` item of one wiki page."""
+
+    doc_id: str
+    status: str
+    index: int
+    key: str
+    kind: str
+    project: Optional[str] = None
+    thread_id: Optional[str] = None
+    knowledge_id: Optional[str] = None
+    last_msg_id: Optional[str] = None
+    ingested: Optional[str] = None
+    # msgs cited in the body as ``<key>#msg-N``; empty when key is repeated
+    cited_msgs: frozenset[str] = frozenset()
+    # string ``decides[].msg`` and ``decides[].context`` of this item only
+    decide_msgs: frozenset[str] = frozenset()
+
+
+@dataclass
+class SourceIndex:
+    refs: list[SourceRef] = field(default_factory=list)
+    skipped: list[dict[str, Any]] = field(default_factory=list)
+    # wiki pages whose status is archived / superseded, indexed or not
+    dead_docs: set[str] = field(default_factory=set)
+
+
+def _ingested_text(value: Any) -> Optional[str]:
+    """``ingested`` as returned: a YAML date as ``YYYY-MM-DD``, a string as
+    is, anything else (or absent) as None."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _decide_msgs(item: dict[str, Any]) -> frozenset[str]:
+    out: set[str] = set()
+    decides = item.get("decides")
+    if not isinstance(decides, list):
+        return frozenset()
+    for el in decides:
+        if not isinstance(el, dict):
+            continue
+        if isinstance(el.get("msg"), str):
+            out.add(el["msg"])
+        ctx = el.get("context")
+        if isinstance(ctx, list):
+            out.update(c for c in ctx if isinstance(c, str))
+    return frozenset(out)
+
+
+def source_refs(
+    doc_id: str, frontmatter: dict[str, Any], body: str
+) -> tuple[list[SourceRef], list[dict[str, Any]]]:
+    """The indexed ``sources`` items of one ``type: wiki`` page, and the
+    ones left out.
+
+    A non-wiki document yields ``([], [])``. Each left-out item, or the
+    page's whole ``sources`` when it is not a list, is one
+    ``{doc_id, location, reason[, field]}`` entry, reason one of
+    ``sources_not_list`` / ``not_mapping`` / ``unknown_kind`` / ``bad_key``
+    / ``bad_field``. A key repeated within the page (see
+    :func:`duplicate_source_keys`, whatever the kinds) keeps its items but
+    disables body citations for that key, reported once as
+    ``{doc_id, location: "sources", key, reason:
+    "duplicate_key_citation_disabled"}``.
+    Pinned by tests/test_doc_links_sources.py::TestSourceRefs.
+    """
+    if not _is_wiki(frontmatter):
+        return [], []
+    status = doc_status(frontmatter)
+    sources = frontmatter.get("sources")
+    if not isinstance(sources, list):
+        return [], [
+            {"doc_id": doc_id, "location": "sources", "reason": "sources_not_list"}
+        ]
+
+    # insertion-ordered for the diagnostics, constant-time for membership
+    duplicated = dict.fromkeys(d["key"] for d in duplicate_source_keys(frontmatter))
+    skipped: list[dict[str, Any]] = [
+        {
+            "doc_id": doc_id,
+            "location": "sources",
+            "key": key,
+            "reason": "duplicate_key_citation_disabled",
+        }
+        for key in duplicated
+    ]
+    cited: dict[str, set[str]] = {}
+    for _, key, msg in body_thread_citations(body):
+        if key not in duplicated:
+            cited.setdefault(key, set()).add(msg)
+
+    refs: list[SourceRef] = []
+    for i, item in enumerate(sources):
+        loc = f"sources[{i}]"
+
+        def skip(reason: str, fld: Optional[str] = None) -> None:
+            s: dict[str, Any] = {"doc_id": doc_id, "location": loc, "reason": reason}
+            if fld is not None:
+                s["field"] = fld
+            skipped.append(s)
+
+        if not isinstance(item, dict):
+            skip("not_mapping")
+            continue
+        kind = item.get("kind")
+        if kind not in SOURCE_KINDS:
+            skip("unknown_kind")
+            continue
+        bad = [
+            f for f in _SOURCE_MATCH_FIELDS[kind] if not isinstance(item.get(f), str)
+        ]
+        if bad:
+            if bad[0] == "key":
+                skip("bad_key")
+            else:
+                skip("bad_field", bad[0])
+            continue
+        key = item["key"]
+        ref = SourceRef(
+            doc_id=doc_id,
+            status=status,
+            index=i,
+            key=key,
+            kind=kind,
+            ingested=_ingested_text(item.get("ingested")),
+        )
+        if kind == "thread":
+            ref.project = item["project"]
+            ref.thread_id = item["thread_id"]
+            lm = item.get("last_msg_id")
+            ref.last_msg_id = lm if isinstance(lm, str) else None
+            ref.cited_msgs = frozenset(cited.get(key, ()))
+            ref.decide_msgs = _decide_msgs(item)
+        else:
+            ref.knowledge_id = item["id"]
+        refs.append(ref)
+    return refs, skipped
+
+
+def build_source_index(docs: Iterable[Any]) -> SourceIndex:
+    """:func:`source_refs` over every document handed in.
+
+    The caller chooses the document set; for R1 it is the store's scan,
+    where a working copy shadows its canonical document.
+    """
+    index = SourceIndex()
+    for doc in docs:
+        fm = doc.frontmatter or {}
+        refs, skipped = source_refs(doc.doc_id, fm, doc.body or "")
+        index.refs.extend(refs)
+        index.skipped.extend(skipped)
+        if _is_wiki(fm) and is_dead(fm):
+            index.dead_docs.add(doc.doc_id)
+    return index
+
+
+def _non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def validate_source_query(
+    *,
+    kind: Any,
+    project: Any = None,
+    thread_id: Any = None,
+    knowledge_id: Any = None,
+    msg_id: Any = None,
+    include_dead: Any = False,
+) -> None:
+    """Raise ValueError when the query is not one :func:`find_by_source`
+    answers.
+
+    Refused: an unknown ``kind``; a missing or empty required argument
+    (thread: ``project`` and ``thread_id``; knowledge: ``id``); an argument
+    of the other kind given (not ``None``): ``id`` with a thread query,
+    ``project`` / ``thread_id`` / ``msg_id`` with a knowledge query; a
+    ``msg_id`` that is empty or not a string (``""`` is not "omitted");
+    ``include_dead`` that is not a bool.
+    Pinned by tests/test_doc_links_sources.py::TestFindBySource::
+    test_bad_query_is_refused.
+    """
+    if kind not in SOURCE_KINDS:
+        raise ValueError(
+            f"kind は {' / '.join(SOURCE_KINDS)} のどちらかにしてください: {kind!r}"
+        )
+    if kind == "thread":
+        for name, value in (("project", project), ("thread_id", thread_id)):
+            if not _non_empty_str(value):
+                raise ValueError(f"kind: thread では {name} が必須です（空でない文字列）")
+        if knowledge_id is not None:
+            raise ValueError("id は kind: knowledge のときだけ使えます")
+    else:
+        if not _non_empty_str(knowledge_id):
+            raise ValueError("kind: knowledge では id が必須です（空でない文字列）")
+        for name, value in (
+            ("project", project),
+            ("thread_id", thread_id),
+            ("msg_id", msg_id),
+        ):
+            if value is not None:
+                raise ValueError(f"{name} は kind: thread のときだけ使えます")
+    if msg_id is not None:
+        if not _non_empty_str(msg_id):
+            raise ValueError("msg_id は空でない文字列にしてください")
+    if not isinstance(include_dead, bool):
+        raise ValueError(f"include_dead は true / false にしてください: {include_dead!r}")
+
+
+def find_by_source(
+    index: SourceIndex,
+    *,
+    kind: str,
+    project: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    knowledge_id: Optional[str] = None,
+    msg_id: Optional[str] = None,
+    include_dead: bool = False,
+) -> dict[str, Any]:
+    """Wiki pages whose ``sources`` hold the given source.
+
+    Matching is exact and case-sensitive on ``(project, thread_id)`` for a
+    thread and on the string ``id`` for knowledge. One result per matching
+    item, ``{doc_id, status, key, kind, ingested, matched_by}`` plus
+    ``last_msg_id`` for a thread, sorted by doc_id, key, then position.
+
+    With ``msg_id`` (thread only) an item matches only through
+    ``citation`` (a body ``<key>#msg-N`` of that page, key not repeated) or
+    ``decides`` (that item's own ``decides[].msg`` / ``decides[].context``);
+    ``matched_by`` lists the routes in the order citation, decides, and an
+    item with neither is left out. ``last_msg_id`` alone never matches.
+    Without ``msg_id``, and for knowledge, ``matched_by`` is ``[]``.
+
+    Dead pages (archived / superseded) and their skipped entries are left
+    out unless ``include_dead``. Raises ValueError on a bad query (see
+    :func:`validate_source_query`).
+    Pinned by tests/test_doc_links_sources.py::TestFindBySource.
+    """
+    validate_source_query(
+        kind=kind,
+        project=project,
+        thread_id=thread_id,
+        knowledge_id=knowledge_id,
+        msg_id=msg_id,
+        include_dead=include_dead,
+    )
+    matches: list[tuple[tuple[str, str, int], dict[str, Any]]] = []
+    for ref in index.refs:
+        if ref.kind != kind:
+            continue
+        if not include_dead and ref.status in DEAD_STATUSES:
+            continue
+        if kind == "thread":
+            if ref.project != project or ref.thread_id != thread_id:
+                continue
+            matched_by: list[str] = []
+            if msg_id is not None:
+                routes = {
+                    "citation": msg_id in ref.cited_msgs,
+                    "decides": msg_id in ref.decide_msgs,
+                }
+                matched_by = [m for m in MATCHED_BY_ORDER if routes[m]]
+                if not matched_by:
+                    continue
+            hit: dict[str, Any] = {
+                "doc_id": ref.doc_id,
+                "status": ref.status,
+                "key": ref.key,
+                "kind": ref.kind,
+                "last_msg_id": ref.last_msg_id,
+                "ingested": ref.ingested,
+                "matched_by": matched_by,
+            }
+        else:
+            if ref.knowledge_id != knowledge_id:
+                continue
+            hit = {
+                "doc_id": ref.doc_id,
+                "status": ref.status,
+                "key": ref.key,
+                "kind": ref.kind,
+                "ingested": ref.ingested,
+                "matched_by": [],
+            }
+        matches.append(((ref.doc_id, ref.key, ref.index), hit))
+    matches.sort(key=lambda m: m[0])
+
+    if include_dead:
+        skipped = list(index.skipped)
+    else:
+        skipped = [s for s in index.skipped if s["doc_id"] not in index.dead_docs]
+    return {"matches": [m[1] for m in matches], "skipped": skipped}
+
+
+# ----------------------------------------------------------------------
 # Graph
 # ----------------------------------------------------------------------
 

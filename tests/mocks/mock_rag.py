@@ -2,14 +2,17 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from spirrow_prismind.integrations.rag_client import (
     RAGClient,
     RAGDocument,
+    RAGLookupResult,
     RAGOperationResult,
     RAGSearchResult,
+    _knowledge_where,
     _new_knowledge_id,
+    _normalize_excludes,
 )
 
 
@@ -150,6 +153,16 @@ class MockRAGClient(RAGClient):
         self._ensure_collection(collection_name)
 
         return self._storage[collection_name].get(doc_id)
+
+    def lookup_document(
+        self,
+        doc_id: str,
+        collection: Optional[str] = None,
+    ) -> RAGLookupResult:
+        """Read a document by ID; the in-memory store always answers."""
+        return RAGLookupResult(
+            success=True, document=self.get_document(doc_id, collection)
+        )
 
     # ===================
     # Search Operations
@@ -380,18 +393,23 @@ class MockRAGClient(RAGClient):
         project: Optional[str] = None,
         tags: Optional[list[str]] = None,
         n_results: int = 5,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> RAGSearchResult:
-        """Search for knowledge entries."""
-        where: dict[str, Any] = {"type": {"$eq": "knowledge"}}
+        """Search for knowledge entries.
 
-        if category:
-            where["category"] = {"$eq": category}
-
-        if project:
-            where["$or"] = [
-                {"project": {"$eq": project}},
-                {"project": {"$eq": ""}},
-            ]
+        The filter is the production ``_knowledge_where``; the mock only adds
+        its own ``type`` predicate as a separate ``$and`` member, so every
+        level keeps one top-level key, as in production.
+        """
+        type_clause: dict[str, Any] = {"type": {"$eq": "knowledge"}}
+        knowledge_where = _knowledge_where(
+            category, project, _normalize_excludes(exclude_categories)
+        )
+        where: dict[str, Any] = (
+            {"$and": [type_clause, knowledge_where]}
+            if knowledge_where
+            else type_clause
+        )
 
         result = self.search(
             query=query,
