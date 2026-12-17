@@ -378,64 +378,64 @@ def _refuse_access_acl(target: Union[int, str], what: str) -> None:
         )
 
 
-def _refuse_explicit_dacl(path: Path) -> None:
-    """Windows: refuse unless ``path``'s DACL is wholly inherited.
+def _windows_security(path: Path) -> str:
+    """Windows: ``path``'s owner and DACL as an SDDL string.
 
-    A temp file created beside the document inherits the directory's
-    permissions. If the document's DACL is also all inherited and not
-    protected, the two grant the same access and replacing loses nothing.
-    An explicit (non-inherited) ACE or a protected DACL may be narrower
-    than what the temp would get, so the write is refused with
-    ``PermissionError``, as is any failure to read the DACL (pinned by
-    ``tests/test_doc_lock_safety.py::TestWindowsDacl``).
+    Any failure to read them raises ``PermissionError``, so a caller that
+    compares two descriptors refuses rather than proceeding on a guess.
     """
     import ctypes
     from ctypes import wintypes
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    dacl = ctypes.c_void_p()
     sd = ctypes.c_void_p()
-    # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 4
+    # SE_FILE_OBJECT = 1; OWNER_SECURITY_INFORMATION | DACL_... = 1 | 4
     err = advapi32.GetNamedSecurityInfoW(
-        wintypes.LPCWSTR(str(path)), 1, 4, None, None,
-        ctypes.byref(dacl), None, ctypes.byref(sd),
+        wintypes.LPCWSTR(str(path)), 1, 5, None, None, None, None,
+        ctypes.byref(sd),
     )
     if err:
         raise PermissionError(
-            errno.EPERM, f"cannot read the document's DACL (error {err})", str(path)
+            errno.EPERM, f"cannot read the file's permissions (error {err})",
+            str(path),
         )
+    text = wintypes.LPWSTR()
     try:
-        control = wintypes.WORD()
-        revision = wintypes.DWORD()
-        if not advapi32.GetSecurityDescriptorControl(
-            sd, ctypes.byref(control), ctypes.byref(revision)
+        # SDDL_REVISION_1 = 1
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, 1, 5, ctypes.byref(text), None
         ):
             raise PermissionError(
-                errno.EPERM, "cannot read the document's DACL", str(path)
+                errno.EPERM, "cannot read the file's permissions", str(path)
             )
-        explicit = bool(control.value & 0x1000)  # SE_DACL_PROTECTED
-        if dacl.value and not explicit:
-            # ACL header: BYTE rev, BYTE sbz1, WORD size, WORD count, WORD sbz2
-            count = ctypes.cast(dacl, ctypes.POINTER(wintypes.WORD))[2]
-            for i in range(count):
-                ace = ctypes.c_void_p()
-                if not advapi32.GetAce(dacl, i, ctypes.byref(ace)):
-                    raise PermissionError(
-                        errno.EPERM, "cannot read the document's DACL", str(path)
-                    )
-                # ACE header: BYTE type, BYTE flags; INHERITED_ACE = 0x10
-                if not ctypes.cast(ace, ctypes.POINTER(ctypes.c_ubyte))[1] & 0x10:
-                    explicit = True
-                    break
+        try:
+            return str(text.value)
+        finally:
+            kernel32.LocalFree(text)
     finally:
         kernel32.LocalFree(sd)
-    if explicit:
+
+
+def _require_same_windows_security(document: Path, tmp: Path) -> None:
+    """Windows: refuse unless ``tmp`` has exactly ``document``'s permissions.
+
+    The temp file can only take the permissions its directory hands a new
+    file. Whether those equal the document's is not something the
+    document's own flags can tell (an NTFS file moved in from another
+    directory keeps its old, still "inherited", ACEs), so the two actual
+    descriptors -- owner and DACL, protection and inheritance flags
+    included -- are read and compared. Any difference, or any failure to
+    read either, raises ``PermissionError`` (pinned by ``tests/
+    test_doc_lock_safety.py::TestWindowsSecurityStubbed`` and, on Windows,
+    ``tests/test_doc_lock_safety.py::TestWindowsDacl``).
+    """
+    if _windows_security(document) != _windows_security(tmp):
         raise PermissionError(
             errno.EPERM,
-            "the document has its own (explicit or protected) permissions, "
-            "which a replacement would not keep; refusing to replace it",
-            str(path),
+            "the replacement would not get the document's permissions "
+            "(owner or DACL differ); refusing to replace it",
+            str(document),
         )
 
 
@@ -515,17 +515,21 @@ def write_temp(
     let whoever supplies the bytes publish a privileged executable (pinned
     by ``tests/test_doc_lock_safety.py::TestPrivilegeBits``).
 
-    On Windows, ``owner_of`` with an explicit or protected DACL is refused
-    (:func:`_refuse_explicit_dacl`): the temp file can only inherit the
-    directory's permissions, which may be wider than the document's.
+    On Windows, when the document being replaced exists (``owner_of``, or
+    else ``directory / target_name``), the empty temp file's owner and DACL
+    are compared with the document's before any content is written, and a
+    difference is refused (:func:`_require_same_windows_security`).
     """
     if mode is not None and not _IS_WINDOWS and mode & 0o6000:
         raise PermissionError(
             errno.EPERM,
             f"refusing to replace a setuid/setgid file (mode {mode:o})",
         )
-    if _IS_WINDOWS and owner_of is not None:  # pragma: no cover - platform
-        _refuse_explicit_dacl(owner_of)
+    existing: Optional[Path] = None
+    if _IS_WINDOWS:
+        existing = owner_of if owner_of is not None else directory / target_name
+        if not os.path.lexists(existing):
+            existing = None
     tmp = directory / temp_name_for(target_name)
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
@@ -537,6 +541,9 @@ def write_temp(
     fd = os.open(str(tmp), flags, (mode & 0o700) if posix_mode else 0o666)
     try:
         try:
+            if existing is not None:
+                # Still empty: nothing has been written that could leak.
+                _require_same_windows_security(existing, tmp)
             if posix_mode:
                 # A directory's default ACL can give the new inode an access
                 # ACL whose named entries fchmod below would re-enable.
@@ -567,7 +574,14 @@ def write_temp(
 
 
 def replace_file(tmp: Path, target: Path) -> None:
-    """``os.replace(tmp, target)``: an atomic swap of the whole file."""
+    """``os.replace(tmp, target)``: an atomic swap of the whole file.
+
+    On Windows an existing ``target`` whose owner or DACL differ from
+    ``tmp``'s is refused with ``PermissionError`` before the swap
+    (:func:`_require_same_windows_security`), whoever wrote ``tmp``.
+    """
+    if _IS_WINDOWS and os.path.lexists(target):
+        _require_same_windows_security(target, tmp)
     attempt = 0
     while True:
         try:
