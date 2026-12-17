@@ -504,6 +504,11 @@ class RAGClient:
         answered it: a reply without an id list, an id other than the one
         asked for, or a document without its text is a failure, never
         "not found" (a caller deletes on found, and archives the text first).
+        The reply's shape is checked whole: an empty ``ids`` with a non-empty
+        ``documents`` or ``metadatas``, more than one id, or a ``documents``
+        / ``metadatas`` list whose length is not that of ``ids`` is a
+        failure too. Pinned by tests/test_rag_client_lookup_document.py::
+        test_malformed_reply_is_a_failure_not_not_found.
         """
         if not isinstance(doc_id, str) or not doc_id:
             return RAGLookupResult(success=False, message="document id is empty")
@@ -526,19 +531,42 @@ class RAGClient:
             return RAGLookupResult(
                 success=False, message=f"reply has no id list: {str(result)[:200]}"
             )
+        documents = result.get("documents")
+        metadatas = result.get("metadatas")
         if not ids:
+            for name, value in (("documents", documents), ("metadatas", metadatas)):
+                if value is not None and value != []:
+                    return RAGLookupResult(
+                        success=False,
+                        message=f"reply has no id but a non-empty {name} list",
+                    )
             return RAGLookupResult(success=True, document=None)
+        if len(ids) != 1:
+            return RAGLookupResult(
+                success=False, message=f"asked for one id, reply has {len(ids)}"
+            )
         if ids[0] != doc_id:
             return RAGLookupResult(
                 success=False, message=f"asked for {doc_id!r}, reply is for {ids[0]!r}"
             )
-        documents = result.get("documents")
-        if not isinstance(documents, list) or not documents or not isinstance(documents[0], str):
+        if (
+            not isinstance(documents, list)
+            or len(documents) != 1
+            or not isinstance(documents[0], str)
+        ):
             return RAGLookupResult(
                 success=False, message=f"reply has no text for {doc_id!r}"
             )
-        metadatas = result.get("metadatas")
-        metadata = metadatas[0] if isinstance(metadatas, list) and metadatas else None
+        if metadatas is None:
+            metadata = None
+        elif isinstance(metadatas, list) and len(metadatas) == 1 and (
+            metadatas[0] is None or isinstance(metadatas[0], dict)
+        ):
+            metadata = metadatas[0]
+        else:
+            return RAGLookupResult(
+                success=False, message=f"reply has malformed metadata for {doc_id!r}"
+            )
         return RAGLookupResult(
             success=True,
             document=RAGDocument(

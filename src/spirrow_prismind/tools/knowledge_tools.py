@@ -20,6 +20,10 @@ from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
 
+# The ``type`` metadata of a row get_knowledge returns: a knowledge row, or a
+# legacy row written before rows carried a type (absent or empty).
+KNOWLEDGE_RECORD_TYPES = frozenset({"knowledge", "", None})
+
 
 def _parse_tags(value) -> list[str]:
     """Read stored tags: a list, a JSON list string, or a comma-separated string."""
@@ -730,6 +734,19 @@ class KnowledgeTools:
             )
 
         meta = doc.metadata or {}
+        # The collection also holds project_config and catalog rows, which
+        # are not knowledge. Only a knowledge row, or a legacy row written
+        # before rows carried a type, is returned; any other id is answered
+        # as "not found", so this tool cannot read another kind of record.
+        # Pinned by tests/test_knowledge_get_and_delete_guard.py::
+        # TestGetKnowledge::test_other_record_types_are_not_found.
+        doc_type = meta.get("type")
+        if doc_type not in KNOWLEDGE_RECORD_TYPES:
+            return GetKnowledgeResult(
+                success=True,
+                found=False,
+                message=f"知見が見つかりません: {knowledge_id}",
+            )
         return GetKnowledgeResult(
             success=True,
             found=True,

@@ -12,7 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from spirrow_prismind.integrations.rag_client import RAGLookupResult
+from spirrow_prismind.integrations.rag_client import RAGDocument, RAGLookupResult
+from spirrow_prismind.models import DeleteKnowledgeResult
 from spirrow_prismind.server import TOOLS, PrismindServer
 
 VOXEL = "voxel-mesh-inspection"
@@ -90,6 +91,45 @@ class TestGetKnowledge:
         mock_rag_client._available = False
         result = knowledge_tools.get_knowledge("knowledge:any")
         assert result.success is False
+
+    @pytest.mark.parametrize("doc_type", ["project_config", "catalog", "other"])
+    def test_other_record_types_are_not_found(
+        self, knowledge_tools, mock_rag_client, doc_type
+    ):
+        row = RAGDocument(
+            doc_id="project:secret", content="config body",
+            metadata={"type": doc_type, "category": "x"},
+        )
+        with patch.object(
+            mock_rag_client, "lookup_document",
+            return_value=RAGLookupResult(success=True, document=row),
+        ):
+            result = knowledge_tools.get_knowledge("project:secret")
+        assert result.success is True
+        assert result.found is False
+        assert result.knowledge is None
+        assert "config body" not in result.message
+
+    @pytest.mark.parametrize("meta", [{"type": "knowledge"}, {"type": ""}, {}])
+    def test_knowledge_and_legacy_untyped_rows_are_found(
+        self, knowledge_tools, mock_rag_client, meta
+    ):
+        row = RAGDocument(doc_id="knowledge:old", content="old body", metadata=meta)
+        with patch.object(
+            mock_rag_client, "lookup_document",
+            return_value=RAGLookupResult(success=True, document=row),
+        ):
+            result = knowledge_tools.get_knowledge("knowledge:old")
+        assert result.found is True
+        assert result.knowledge.content == "old body"
+
+
+class TestDeleteKnowledgeResultFields:
+    def test_positional_fields_keep_their_order(self):
+        r = DeleteKnowledgeResult(True, "k", "p", True, True, "done")
+        assert (r.success, r.knowledge_id, r.project) == (True, "k", "p")
+        assert (r.rag_deleted, r.cache_cleared, r.message) == (True, True, "done")
+        assert r.category == ""
 
 
 class TestDeleteCategoryCheck:
@@ -174,8 +214,10 @@ class TestDispatch:
     def test_get_knowledge_is_declared(self):
         assert _schema("get_knowledge")["required"] == ["knowledge_id"]
 
-    def test_delete_knowledge_declares_category(self):
-        assert "category" in _schema("delete_knowledge")["properties"]
+    def test_refused_delete_knowledge_does_not_advertise_category(self):
+        # the MCP tool is refused (REFUSED_TOOLS); its schema advertises no
+        # new parameter until T-prismind-delete-knowledge-restoration
+        assert "category" not in _schema("delete_knowledge")["properties"]
 
     @pytest.mark.skip(reason=(
         "delete_knowledge is refused on every transport (REFUSED_TOOLS, #54 r8 B21) "

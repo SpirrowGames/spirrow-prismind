@@ -77,6 +77,13 @@ def test_empty_result_is_not_found():
     assert len(requests) == 1
 
 
+def test_absent_document_and_metadata_lists_with_empty_ids_are_not_found():
+    client, _ = _client(_json({"ids": []}))
+    result = client.lookup_document(DOC_ID)
+    assert result.success is True
+    assert result.document is None
+
+
 def test_missing_metadata_is_an_empty_dict():
     client, _ = _client(_json({"ids": [DOC_ID], "documents": ["body"], "metadatas": [None]}))
     result = client.lookup_document(DOC_ID)
@@ -118,6 +125,16 @@ def test_connection_failure_is_a_failure_after_retries():
     {"ids": [DOC_ID]},                                       # no text
     {"ids": [DOC_ID], "documents": []},
     {"ids": [DOC_ID], "documents": [None]},
+    # contradictory or wrong-cardinality replies (prismind#56 gate round 1)
+    {"ids": [], "documents": ["existing content"]},
+    {"ids": [], "documents": [], "metadatas": [{"type": "knowledge"}]},
+    {"ids": [], "documents": "x"},
+    {"ids": [DOC_ID, "knowledge:other"], "documents": ["a", "b"]},
+    {"ids": [DOC_ID], "documents": ["a", "b"]},
+    {"ids": [DOC_ID], "documents": ["a"], "metadatas": [{}, {}]},
+    {"ids": [DOC_ID], "documents": ["a"], "metadatas": []},
+    {"ids": [DOC_ID], "documents": ["a"], "metadatas": ["not a dict"]},
+    {"ids": [DOC_ID], "documents": ["a"], "metadatas": {"type": "knowledge"}},
 ])
 def test_malformed_reply_is_a_failure_not_not_found(body):
     client, _ = _client(_json(body))

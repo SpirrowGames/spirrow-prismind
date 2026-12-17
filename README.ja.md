@@ -157,7 +157,7 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 | `search_knowledge` | 知見の検索 |
 | `update_knowledge` | 既存知見の更新 |
 | `get_knowledge` | ID で知見を 1 件読む(「無い」と「読めない」を区別) |
-| `delete_knowledge` | 知見の削除(project / category の照合は任意) |
+| `delete_knowledge` | 一時的に使えません。呼び出しはすべて `tool_not_available` で拒否されます(T-prismind-delete-knowledge-restoration 待ち) |
 
 ### 進捗管理
 | ツール | 説明 |

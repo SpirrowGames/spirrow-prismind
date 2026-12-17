@@ -1249,14 +1249,6 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
                 },
-                "category": {
-                    "type": "string",
-                    "description": (
-                        "Category for verification (optional safety check). "
-                        "When given, an entry whose category differs is not "
-                        "deleted. Omitted or empty: no category check."
-                    ),
-                },
             },
             "required": ["knowledge_id"],
         },
