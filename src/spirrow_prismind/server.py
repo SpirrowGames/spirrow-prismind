@@ -543,10 +543,12 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
             "step (iii) G1); the runtime form is self-declared on session state. A "
             "non-null embodiment argument is refused and nothing is written. "
-            "Not available on the network transport: every call there is refused "
-            "(identity_write_not_available_on_network) and nothing is written. "
-            "On every transport, granting the role 'human' to an identity other than "
-            "'human' is refused (human_role_grant_not_allowed)."
+            "Not available on the network transport: every call there is refused and "
+            "nothing is written. A call that passes input-schema validation is refused "
+            "with identity_write_not_available_on_network; one that fails it gets the "
+            "schema validation error instead. Where upsert_identity is available (stdio), "
+            "granting the role 'human' to an identity other than 'human' is refused "
+            "with human_role_grant_not_allowed."
         ),
         inputSchema={
             "type": "object",

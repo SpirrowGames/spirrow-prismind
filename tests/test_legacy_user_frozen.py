@@ -169,23 +169,14 @@ class TestConsumingToolsUseCallerUser:
         that no longer matches the base. On ``d3688d5`` this call wrote
         ``Fermi`` under Bob; the network transport now refuses every
         ``upsert_identity`` and writes nothing, under any user."""
-        before = {
-            k: copy.deepcopy(e.value)
-            for k, e in store._storage.items()
-            if k.startswith("prismind:identity:")
-        }
+        before = store.identity_snapshot()
         out = call(server, "upsert_identity", {
             "identity_name": "Fermi", "independence_class": "main-chain",
             "allowed_roles": ["proposer"], "user": BOB,
         })
         assert out["success"] is False
         assert out["error"] == "identity_write_not_available_on_network"
-        after = {
-            k: copy.deepcopy(e.value)
-            for k, e in store._storage.items()
-            if k.startswith("prismind:identity:")
-        }
-        assert after == before
+        assert store.identity_snapshot() == before
 
     @pytest.mark.parametrize("tool, args", [
         ("update_task_status", {"task_id": "T1", "status": "done"}),

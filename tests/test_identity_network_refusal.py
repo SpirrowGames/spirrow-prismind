@@ -16,7 +16,6 @@ Einstein's round 12.
 """
 
 import asyncio
-import copy
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,6 +23,8 @@ from unittest.mock import MagicMock
 import pytest
 from mcp import types
 
+import spirrow_prismind.server as server_mod
+from spirrow_prismind.call_auth import CallAuth
 from spirrow_prismind.server import PrismindServer
 from spirrow_prismind.tools.session_tools import SessionTools
 from tests.mocks import MockMemoryClient, MockRAGClient
@@ -48,15 +49,6 @@ def _raw(name: str, user: str, roles: list[str]) -> dict:
         "updated_at": "2026-01-01T00:00:00",
         "embodiment": "terminal_coding_agent",
         "x_unknown": {"kept": True},
-    }
-
-
-def _identities(store: MockMemoryClient) -> dict:
-    """Every identity key, as the raw stored value."""
-    return {
-        k: copy.deepcopy(e.value)
-        for k, e in store._storage.items()
-        if k.startswith(IDENTITY_PREFIX)
     }
 
 
@@ -130,14 +122,31 @@ class TestNetworkDispatchRefusal:
         args = dict(NETWORK_INPUTS[case])
         if user is not None:
             args["user"] = user
-        before = _identities(store)
+        before = store.identity_snapshot()
 
         out = call(srv, args)
 
         assert out["success"] is False
         assert out["error"] == NETWORK_CODE
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
         spy.assert_not_called()
+
+    def test_refused_before_user_resolution(self, store, monkeypatch):
+        """The guard runs before ``_effective_user``: the network never
+        resolves a user for an identity write (``call_auth.NETWORK_REFUSED_TOOLS``)."""
+        def must_not_run(*a, **k):
+            raise AssertionError("_effective_user ran for a network upsert_identity")
+
+        monkeypatch.setattr(server_mod, "_effective_user", must_not_run)
+        srv = _server(store)
+        before = store.identity_snapshot()
+        out = srv._dispatch_tool_sync(
+            "upsert_identity", {**NETWORK_INPUTS["update-unchanged"], "user": BOB},
+            CallAuth.legacy(),
+        )
+        assert out["success"] is False
+        assert out["error"] == NETWORK_CODE
+        assert store.identity_snapshot() == before
 
     def test_stdio_is_not_refused(self, store):
         """The same call that the network refuses succeeds on stdio."""
@@ -161,7 +170,7 @@ class TestNetworkThroughMcp:
 
     def test_schema_valid_call_reaches_b32(self, store):
         srv = _server(store)
-        before = _identities(store)
+        before = store.identity_snapshot()
         res = _mcp_call(srv, {
             "identity_name": NAME, "independence_class": "main-chain",
             "allowed_roles": ["implementer", "proposer"],
@@ -169,15 +178,15 @@ class TestNetworkThroughMcp:
         out = json.loads(res.content[0].text)
         assert out["success"] is False
         assert out["error"] == NETWORK_CODE
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
     def test_schema_invalid_call_refused_before_dispatch(self, store):
         srv = _server(store)
-        before = _identities(store)
+        before = store.identity_snapshot()
         res = _mcp_call(srv, {"identity_name": NAME, "persona_description": "new"})
         assert res.isError is True
         assert "validation" in res.content[0].text.lower()
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
 
 # --------------------------------------------------------------------------
@@ -200,17 +209,17 @@ class TestStdioAllowedRolesInput:
     @pytest.mark.parametrize("keep_arg", [{}, {"keep_allowed_roles": False}], ids=["keep-missing", "keep-false"])
     def test_not_supplied_without_keep_refused(self, store, roles_arg, keep_arg):
         srv = _server(store, "stdio")
-        before = _identities(store)
+        before = store.identity_snapshot()
         out = call(srv, {**EXISTING, **roles_arg, **keep_arg})
         assert out["success"] is False
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
     def test_supplied_with_keep_refused(self, store):
         srv = _server(store, "stdio")
-        before = _identities(store)
+        before = store.identity_snapshot()
         out = call(srv, {**EXISTING, "allowed_roles": ["proposer"], "keep_allowed_roles": True})
         assert out["success"] is False
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
     def test_list_of_strings_saved(self, store):
         srv = _server(store, "stdio")
@@ -223,11 +232,11 @@ class TestStdioAllowedRolesInput:
     ], ids=["str-human", "str", "tuple", "dict", "int", "int-element", "none-element"])
     def test_malformed_roles_refused(self, store, roles):
         srv = _server(store, "stdio")
-        before = _identities(store)
+        before = store.identity_snapshot()
         out = call(srv, {**EXISTING, "allowed_roles": roles})
         assert out["success"] is False
         assert out["error"] == "invalid_allowed_roles"
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
 
 class TestHumanRoleGrant:
@@ -238,24 +247,24 @@ class TestHumanRoleGrant:
     ])
     def test_non_human_identity_refused_on_stdio(self, store, name, roles):
         srv = _server(store, "stdio")
-        before = _identities(store)
+        before = store.identity_snapshot()
         out = call(srv, {"identity_name": name, "independence_class": "human",
                          "allowed_roles": roles})
         assert out["success"] is False
         assert out["error"] == "human_role_grant_not_allowed"
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
     def test_non_human_identity_refused_at_tool_layer(self, store):
         """B31 is in ``SessionTools.upsert_identity``, below any transport."""
         tools = _server(store)._session_tools
-        before = _identities(store)
+        before = store.identity_snapshot()
         result = tools.upsert_identity(
             identity_name="Fermi", independence_class="human",
             allowed_roles=["human"], user=BOB,
         )
         assert result.success is False
         assert result.error == "human_role_grant_not_allowed"
-        assert _identities(store) == before
+        assert store.identity_snapshot() == before
 
     @pytest.mark.parametrize("name", ["human", "Human", "HUMAN", " human "])
     def test_human_identity_and_key_spellings_allowed(self, name):

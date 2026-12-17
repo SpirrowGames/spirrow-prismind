@@ -21,8 +21,9 @@ cross-user window:
     (``REFUSED_TOOLS`` such as ``delete_knowledge`` are refused earlier, with
     ``tool_not_available``);
   - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
-    per tool from the base revision ``d3688d5`` (``origin/develop``), so no
-    network caller's behaviour changes.
+    per tool from the base revision ``d3688d5`` (``origin/develop``), so the
+    user each network call acts for is the base's. The one network behaviour
+    that does change is the PR-1b exception below.
 
 PR-1b (design r10 msg-600, r11 msg-602) adds :data:`NETWORK_REFUSED_TOOLS`:
 the network app refuses ``upsert_identity`` outright, before the resolver.
