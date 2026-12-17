@@ -1645,16 +1645,21 @@ class TestMoveRollback:
         assert source.read_bytes() == before
         assert not self._dest(root).exists()
 
+    @pytest.mark.parametrize("source_state", ["removed", "uninspectable"])
     def test_source_gone_during_early_check_keeps_destination(
-        self, store, root, monkeypatch
+        self, store, root, monkeypatch, source_state
     ):
-        """PR #63 gate round 2, finding 1: the source is rewritten in place
-        before the link and removed while the destination is being read;
-        the destination, the last copy, is kept and both paths reported."""
+        """PR #63 gate round 2, finding 1 (and round 3, finding 1): the
+        source is rewritten in place before the link, and while the
+        destination is being read it is removed, or its inspection starts
+        failing; the destination is kept and both paths reported."""
         _working_copy(store, root)
         source = _working_design(root)
         dest = self._dest(root)
         real_link, real_read = os.link, fsds.read_bytes
+        real_identity = fsds._file_identity
+        denied = PermissionError(errno.EACCES, "denied", str(source))
+        read_dest = {"done": False}
 
         def editor_then_link(src, dst, *args, **kwargs):
             with open(src, "r+b") as f:
@@ -1663,19 +1668,36 @@ class TestMoveRollback:
             real_link(src, dst, *args, **kwargs)
 
         def read_bytes(path):
-            if Path(path) == dest and source.exists():
-                os.remove(source)
+            if Path(path) == dest and not read_dest["done"]:
+                read_dest["done"] = True
+                if source_state == "removed":
+                    os.remove(source)
             return real_read(path)
+
+        def identity(path):
+            if source_state == "uninspectable" and read_dest["done"] and (
+                Path(path) == source
+            ):
+                raise denied
+            return real_identity(path)
 
         monkeypatch.setattr(os, "link", editor_then_link)
         monkeypatch.setattr(fsds, "read_bytes", read_bytes)
+        monkeypatch.setattr(fsds, "_file_identity", identity)
         with pytest.raises(DocumentStoreError) as excinfo:
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(fsds, "_file_identity", real_identity)
+        assert read_dest["done"]
         message = str(excinfo.value)
         assert "destination was kept" in message
         assert str(source) in message and str(dest) in message
-        assert not source.exists()
         assert dest.read_text(encoding="utf-8") == OTHER_DOC
+        if source_state == "removed":
+            assert not source.exists()
+        else:
+            assert "could not be inspected again" in message
+            assert excinfo.value.__cause__ is denied
+            assert source.read_text(encoding="utf-8") == OTHER_DOC
 
     @pytest.mark.parametrize(
         "error", [PermissionError(errno.EACCES, "denied"), KeyboardInterrupt()],
