@@ -69,6 +69,35 @@ def read_only_store(root):
     return FilesystemDocumentStore(root=str(root), user_name="test_user")
 
 
+def _end_run_on_deadlock(config, what):  # pragma: no cover - deadlock only
+    """Print every thread's stack where CI shows it, then end the process.
+
+    Used when threads are stuck on a lock that later tests also take, so
+    the run cannot continue. pytest's capture is suspended first through
+    its capture manager (as pytest-timeout does), so the message and the
+    stacks go to the real stderr under ``--capture=fd`` and ``sys`` alike;
+    ``os._exit`` would otherwise discard whatever pytest had captured. The
+    exit is in ``finally``: if printing raises -- e.g. ``faulthandler``
+    finding no file descriptor behind a captured ``sys.stderr`` -- the run
+    still ends instead of hanging (PR #64 gate round 2, finding 1 and
+    advisory 2).
+    """
+    try:
+        capman = config.pluginmanager.getplugin("capturemanager")
+        suspended = (
+            capman.global_and_fixture_disabled()
+            if capman is not None
+            else contextlib.nullcontext()
+        )
+        with suspended:
+            sys.stderr.write(f"\n{what}; ending the test run\n")
+            sys.stderr.flush()
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            sys.stderr.flush()
+    finally:
+        os._exit(3)
+
+
 class TestFrontmatter:
     def test_parse_splits_mapping_and_body(self):
         fm, body = parse_frontmatter(DESIGN_DOC)
@@ -1255,7 +1284,9 @@ class TestSecondMove:
         return list((root / "_work").rglob("docs-infrastructure-design.md"))
 
     @pytest.mark.parametrize("mode", MODES)
-    def test_rescan_excludes_the_second_move(self, root, monkeypatch, mode):
+    def test_rescan_excludes_the_second_move(
+        self, root, monkeypatch, mode, request
+    ):
         """Obj-6-3 / Obj-7-1 / Obj-8-1: M is observed blocked on the id lock
         while W rescans, and W's rescan ends before M's link starts.
 
@@ -1357,8 +1388,8 @@ class TestSecondMove:
         # lock can neither be killed nor release DESIGN_ID's id lock, which
         # later tests take too, so failing the assertion alone would leave
         # the run to hang -- in a later test or at interpreter shutdown --
-        # until CI's own timeout (PR #64 gate round 1, advisory 1). The
-        # stacks are dumped first so the lock-order regression is visible.
+        # until CI's own timeout (PR #64 gate round 1, advisory 1). See
+        # _end_run_on_deadlock for how the stacks reach the log.
         threads = [
             threading.Thread(target=run_w, name="W", daemon=True),
             threading.Thread(target=run_m, name="M", daemon=True),
@@ -1368,13 +1399,9 @@ class TestSecondMove:
         for t in threads:
             t.join(timeout=30)
         if any(t.is_alive() for t in threads):  # pragma: no cover - deadlock
-            faulthandler.dump_traceback(all_threads=True)
-            sys.stderr.write(
-                "TestSecondMove: W/M deadlocked on the document locks; "
-                "ending the test run\n"
+            _end_run_on_deadlock(
+                request.config, "TestSecondMove: W/M deadlocked on the document locks"
             )
-            sys.stderr.flush()
-            os._exit(3)
         monkeypatch.undo()
 
         assert sync_failures == []
