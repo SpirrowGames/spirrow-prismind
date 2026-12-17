@@ -1071,6 +1071,27 @@ class TestConditionalUpdateDocument:
         ]
         assert mock_document_store.docs["cw"].frontmatter == {}
 
+    def test_failure_after_write_without_revision_omits_it(
+        self, document_tools, mock_document_store, monkeypatch
+    ):
+        """PR #60 gate round 5, advisory 1: a revisionless store's write
+        followed by a catalog failure says the write was applied without
+        printing ``revision: None``."""
+        self._doc(mock_document_store, revision=None)
+        rag = MagicMock()
+        rag.search_by_metadata.side_effect = RuntimeError("catalog down")
+        monkeypatch.setattr(document_tools, "rag", rag)
+        result = document_tools.update_document(
+            doc_id="cw", content="new", metadata={"feature": "f"}
+        )
+        assert result.success is False
+        assert result.revision is None
+        assert result.updated_fields == ["content"]
+        assert "反映済み" in result.message
+        assert "None" not in result.message
+        assert "revision" not in result.message
+        assert mock_document_store.docs["cw"].body == "new"
+
     def test_unsupported_store_reports_failure(self, document_tools, monkeypatch):
         from spirrow_prismind.integrations.document_store import (
             ConditionalWriteUnsupported,

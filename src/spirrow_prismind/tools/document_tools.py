@@ -623,9 +623,15 @@ class DocumentTools:
         """
         applied = list(updated_fields)
         if applied:
+            # A revisionless store (Google) has no revision to show, so the
+            # parenthetical is left out rather than printing "None" (PR #60
+            # gate round 5, advisory 1; pinned by tests/test_document_tools.py::
+            # TestConditionalUpdateDocument::
+            # test_failure_after_write_without_revision_omits_it).
+            shown = f"（revision: {revision}）" if revision is not None else ""
             message = (
                 f"{message} ただし {', '.join(applied)} の書き込みは"
-                f"反映済みです（revision: {revision}）。"
+                f"反映済みです{shown}。"
                 "再試行する前に get_document で現在の内容を確認してください。"
             )
         return UpdateDocumentResult(
