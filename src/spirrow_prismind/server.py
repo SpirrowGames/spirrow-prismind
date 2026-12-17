@@ -1249,6 +1249,32 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
                 },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Category for verification (optional safety check). "
+                        "When given, an entry whose category differs is not "
+                        "deleted. Omitted or empty: no category check."
+                    ),
+                },
+            },
+            "required": ["knowledge_id"],
+        },
+    )),
+    unscoped(Tool(
+        name="get_knowledge",
+        description=(
+            "Read one knowledge entry by ID. Tells 'not found' "
+            "(success=true, found=false) apart from 'could not read' "
+            "(success=false)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "knowledge_id": {
+                    "type": "string",
+                    "description": "ID of the knowledge entry to read",
+                },
             },
             "required": ["knowledge_id"],
         },
@@ -2836,6 +2862,27 @@ class PrismindServer:
 
         # delete_knowledge has no branch: it is in REFUSED_TOOLS and is
         # refused at the top of this method on every transport (r8 B21).
+
+        elif name == "get_knowledge":
+            result = self._knowledge_tools.get_knowledge(
+                knowledge_id=args.get("knowledge_id", ""),
+            )
+            entry = result.knowledge
+            return {
+                "success": result.success,
+                "found": result.found,
+                "knowledge": None if entry is None else {
+                    "knowledge_id": entry.knowledge_id,
+                    "content": entry.content,
+                    "category": entry.category,
+                    "project": entry.project or "",
+                    "tags": entry.tags,
+                    "source": entry.source or "",
+                    "created_at": str(entry.created_at or ""),
+                    "type": result.doc_type,
+                },
+                "message": result.message,
+            }
 
         # Progress Management
         elif name == "get_progress":
