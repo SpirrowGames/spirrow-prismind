@@ -3,10 +3,11 @@
 Thread T-prismind-memory-server-url-hits-mcp-proxy, msg-665 step 2: the
 store's new refusals (PR #60 gate round 3, findings 1-5) are reached through
 the tools callers use. For each one the tool must not answer success, and
-the documents must be left as the case requires. Findings 1-2 are reached
-from ``update_document`` / ``delete_document``; findings 3-4 (the new move)
-belong to stage 2b-2, and here the stage 2b-1 move is checked against the
-same document locks (msg-676 / msg-678). Finding 5 (a frontmatter
+the documents must be left as the case requires. Findings 1-4 are reached
+from ``update_document`` / ``delete_document`` (findings 3-4 are the
+stage 2b-2 move's refusals), and the move is also checked against the
+document locks of write and archive (msg-676 / msg-678, kept by stage 2b-2
+per msg-690). Finding 5 (a frontmatter
 write that would change a provisional id) is not: ``DocumentTools`` calls
 ``store.write(doc_id, content, append=append)`` only and never passes
 ``frontmatter``, so that refusal is covered by the store tests
@@ -184,7 +185,45 @@ def test_replaced_document_archive_is_not_success(tools, store, root, monkeypatc
     assert path.read_text(encoding="utf-8") == OTHER_DOC
 
 
-# Stage 2b-1's move takes the same document locks as write and archive
+# Findings 3 and 4: move with the source or the destination replaced.
+
+
+def test_move_refusal_is_not_success(tools, store, root, monkeypatch):
+    """Finding 3: the editor's source is kept, the move's own destination
+    is taken back."""
+    source = _working(store, root)
+    real_link = os.link
+
+    def link_then_editor(src, dst, *args, **kwargs):
+        real_link(src, dst, *args, **kwargs)
+        _replace_with(Path(src), "editor's source\n")
+
+    monkeypatch.setattr(os, "link", link_then_editor)
+    result = tools.update_document(DESIGN_ID, metadata={"doc_type": "設計書"})
+    assert result.success is False
+    assert source.read_text(encoding="utf-8") == "editor's source\n"
+    assert not _moved(root).exists()
+
+
+def test_replaced_destination_move_is_not_success(tools, store, root, monkeypatch):
+    """Finding 4: the original source and the third party's destination
+    are both kept."""
+    source = _working(store, root)
+    before = source.read_bytes()
+    real_link = os.link
+
+    def link_then_editor(src, dst, *args, **kwargs):
+        real_link(src, dst, *args, **kwargs)
+        _replace_with(Path(dst), "third party\n")
+
+    monkeypatch.setattr(os, "link", link_then_editor)
+    result = tools.update_document(DESIGN_ID, metadata={"doc_type": "設計書"})
+    assert result.success is False
+    assert source.read_bytes() == before
+    assert _moved(root).read_text(encoding="utf-8") == "third party\n"
+
+
+# The move takes the same document locks as write and archive
 # (msg-676 / msg-678). The publisher is held just before os.replace; the
 # move must be seen trying the contested key and must not get past it until
 # the publisher lets go. Every wait is bounded.
