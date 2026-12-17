@@ -67,9 +67,8 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 import yaml
 
 from .doc_lock import (
-    _IS_WINDOWS,
+    _key as _lock_key,
     _refuse_access_acl,
-    _require_same_windows_security,
     doc_lock,
     mode_of,
     read_bytes,
@@ -104,18 +103,6 @@ CANONICAL = "canonical"
 # the next locked write of the same document once it is older than this.
 STALE_TEMP_SECONDS = 3600.0
 
-
-def _file_identity(path: Path) -> Optional[tuple[int, int]]:
-    """``(st_dev, st_ino)`` of ``path`` itself, or None if it is gone.
-
-    Only absence is None; any other lookup error propagates (PR #62 gate
-    round 1, finding 8).
-    """
-    try:
-        st = path.lstat()
-    except FileNotFoundError:
-        return None
-    return (st.st_dev, st.st_ino)
 
 # The registry's own repository. It is the one place real infra values belong,
 # so it is neither substituted on write nor reported by the §3.1 check.
@@ -879,9 +866,7 @@ class FilesystemDocumentStore(DocumentStore):
             raise
         sweep_stale_temps(target.parent, target.name, STALE_TEMP_SECONDS)
 
-    def _require_same_access(
-        self, target: Path, tmp: Path, what: str, *, writable: bool = True
-    ) -> None:
+    def _require_same_access(self, target: Path, tmp: Path, what: str) -> None:
         """Refuse to publish ``tmp`` over ``target`` if that loosens access.
 
         ``target`` must still be writable, and on POSIX its mode, owner and
@@ -892,16 +877,9 @@ class FilesystemDocumentStore(DocumentStore):
         ``tests/test_filesystem_document_store.py::TestTwinAppearsDuringWrite::
         test_restricted_identical_twin_is_refused`` and
         ``TestAccessChangedDuringWrite``). On Windows the owner and DACL are
-        compared by :func:`replace_file` before every attempt, and here
-        when ``writable`` is False (a move's source, which is removed rather
-        than replaced and so need not be writable).
+        compared by :func:`replace_file` before every attempt.
         """
-        if writable:
-            self._check_writable(target)
-        if _IS_WINDOWS:
-            if not writable:
-                _require_same_windows_security(target, tmp)
-            return
+        self._check_writable(target)
         if os.name != "posix":
             return
         ts, ms = target.stat(), tmp.stat()
@@ -971,21 +949,20 @@ class FilesystemDocumentStore(DocumentStore):
             self._require_same_access(target, tmp, "document")
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
-        """Move a working-tier document, without overwriting the destination.
+        """Rename a working-tier document under the source's and the
+        destination's locks.
 
-        Source and destination are locked together (in a fixed order, so
-        two moves cannot deadlock), and a write that read the source before
-        the move finds it gone and fails instead of recreating it at the old
-        path (pinned by ``tests/test_filesystem_document_store.py::
-        TestConditionalWrite::test_write_after_move_does_not_recreate``).
-
-        The id is checked on the bytes read and must stay the same at the
-        destination: a document without frontmatter ``id`` derives its id
-        from its path, so moving it is refused (PR #62 gate round 1,
-        finding 7; ``TestMoveRollback::test_provisional_id_move_is_refused``).
-        The bytes and the inode the link publishes are taken from one open
-        descriptor (finding 3; ``TestMoveRollback::
-        test_source_swapped_before_link_is_undone``).
+        Stage 2b-1's move: develop's ``rename``, made to take part in the
+        lock protocol of :meth:`write` and archive (thread
+        T-prismind-memory-server-url-hits-mcp-proxy msg-676 / msg-678). A
+        move whose two lock keys are equal is refused before any lock is
+        taken. Under both locks the source must still exist and the
+        destination must not; then the source is renamed. A destination
+        created after that check by something outside the lock protocol can
+        still be overwritten by POSIX ``rename``, and the id is not checked:
+        stage 2b-2 replaces this with the full move. Pinned by ``tests/
+        test_document_tools_store_rejections.py`` (the ``test_move_*``
+        lock tests).
         """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
@@ -1001,266 +978,22 @@ class FilesystemDocumentStore(DocumentStore):
         target_dir.mkdir(parents=True, exist_ok=True)
 
         destination = target_dir / path.name
-        if destination == path:
-            return doc_id
+        if _lock_key(destination) == _lock_key(path):
+            raise DocumentStoreError(
+                f"Cannot move '{doc_id}': the destination is the document "
+                "itself"
+            )
 
         with doc_lock(path, destination):
-            raw, published = self._read_for_move(doc_id, repo, path, destination)
+            if not path.exists():
+                raise DocumentNotFound(doc_id)
             if destination.exists():
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
                 )
-            try:
-                # link refuses to overwrite on every platform; rename would
-                # silently replace on POSIX.
-                os.link(path, destination)
-            except FileExistsError:
-                raise DocumentStoreError(
-                    f"Cannot move '{doc_id}': '{destination}' already exists"
-                ) from None
-            except OSError as e:
-                if e.errno != errno.EXDEV:
-                    raise
-                # Across a mount boundary (two bind mounts of one filesystem)
-                # no hard link is possible; copy instead.
-                self._move_by_copy(doc_id, repo, path, destination)
-                self._index_cache = None
-                return doc_id
-            undo = False
-            # If the link published whatever replaced the source after it
-            # was read, the destination is an extra name for the source's
-            # current file and is safe to remove. Lookup errors fall through
-            # to _remove_moved_source, which reports them.
-            with contextlib.suppress(OSError):
-                linked = _file_identity(destination)
-                undo = linked not in (None, published) and (
-                    linked == _file_identity(path)
-                )
-            if undo:
-                destination.unlink()
-                raise DocumentStoreError(
-                    f"Moving '{doc_id}' failed: the source '{path}' changed "
-                    "while it was being moved; the move was undone, retry it."
-                )
-            self._remove_moved_source(
-                doc_id, path, destination, published, source=published
-            )
+            path.rename(destination)
             self._index_cache = None
         return doc_id
-
-    def _read_for_move(
-        self, doc_id: str, repo: str, path: Path, destination: Path
-    ) -> tuple[bytes, tuple[int, int]]:
-        """The source's bytes and ``(st_dev, st_ino)``, from one descriptor.
-
-        Refuses unless the bytes are ``doc_id`` and would still be
-        ``doc_id`` at ``destination``.
-        """
-        try:
-            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-        except FileNotFoundError:
-            raise DocumentNotFound(doc_id) from None
-        try:
-            st = os.fstat(fd)
-            chunks = []
-            while chunk := os.read(fd, 1 << 20):
-                chunks.append(chunk)
-        finally:
-            os.close(fd)
-        raw = b"".join(chunks)
-        self._check_identity(doc_id, path, raw)
-        frontmatter, _ = parse_frontmatter(decode_text(raw))
-        if self._doc_id_for(repo, destination, frontmatter) != doc_id:
-            raise DocumentStoreError(
-                f"Refusing to move '{doc_id}': it has no frontmatter 'id', so "
-                f"its id would change at '{destination}'. Add 'id: {doc_id}' "
-                "first."
-            )
-        return raw, (st.st_dev, st.st_ino)
-
-    def _move_by_copy(
-        self, doc_id: str, repo: str, path: Path, destination: Path
-    ) -> None:
-        """The ``EXDEV`` fallback of :meth:`move`, under the move's locks.
-
-        A complete copy (same bytes, same permission bits) is written to a
-        temp file beside the destination and published with ``os.link``,
-        which refuses to overwrite; only then is the source removed. If
-        publishing fails, the temp file is removed and the source is left as
-        it was; removing the source then goes through
-        :meth:`_remove_moved_source`, which rolls the published copy back
-        (pinned by ``tests/test_filesystem_document_store.py::
-        TestMoveAcrossMounts``). The source's access settings are compared
-        with the copy's before publishing and again before the source is
-        removed (PR #62 gate round 1, finding 6; ``TestMoveAcrossMounts::
-        test_exdev_tightened_source_is_refused``).
-        """
-        # These are the bytes copied, so they are the ones checked (PR #60
-        # gate round 2, finding 5; pinned by tests/
-        # test_filesystem_document_store.py::TestMoveAcrossMounts::
-        # test_exdev_source_swapped_during_link_is_refused).
-        raw, source = self._read_for_move(doc_id, repo, path, destination)
-        tmp = write_temp(
-            destination.parent, destination.name, raw, mode_of(path),
-            owner_of=path,
-        )
-        published = _file_identity(tmp)
-        try:
-            self._require_same_access(path, tmp, "source", writable=False)
-            os.link(tmp, destination)
-        except FileExistsError:
-            raise DocumentStoreError(
-                f"Cannot move '{doc_id}': '{destination}' already exists"
-            ) from None
-        finally:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-        self._remove_moved_source(
-            doc_id, path, destination, published, source=source, copied=raw,
-            same_access=lambda: self._require_same_access(
-                path, destination, "source", writable=False
-            ),
-        )
-
-    @staticmethod
-    def _remove_moved_source(
-        doc_id: str,
-        path: Path,
-        destination: Path,
-        published: Optional[tuple[int, int]],
-        *,
-        source: Optional[tuple[int, int]],
-        copied: Optional[bytes] = None,
-        same_access: Optional[Any] = None,
-    ) -> None:
-        """Remove a move's source once the destination is published.
-
-        ``published`` is the ``(st_dev, st_ino)`` of the file the move put
-        at ``destination``; ``source`` is the identity the source had when
-        the move read it, and ``copied`` the bytes an ``EXDEV`` copy took
-        from it (the destination must still hold them too, PR #62 gate
-        round 1, finding 5).
-
-        Before the source is removed (PR #60 gate round 3, findings 3 and
-        4):
-
-        - the destination must still be the published file. If an editor
-          replaced or rewrote it, the source is kept and the move fails with
-          a :class:`DocumentStoreError` naming both paths (pinned by
-          ``tests/test_filesystem_document_store.py::TestMoveRollback::
-          test_destination_replaced_before_unlink_keeps_source`` and
-          ``TestMoveAcrossMounts::test_exdev_destination_rewritten_keeps_both``);
-        - the source must still be the file the move published: the same
-          identity, and for a copy the same bytes and access settings. If
-          not, it is kept, the published destination is removed again, and
-          the move fails (``TestMoveRollback::
-          test_source_replaced_after_link_is_kept``, ``TestMoveAcrossMounts::
-          test_exdev_source_replaced_after_copy_is_kept``).
-
-        A source that is gone -- found missing, or missing when unlinked --
-        leaves the destination as the only copy, so it is kept (finding 4;
-        ``TestMoveRollback::test_source_removed_after_link_keeps_destination``
-        and ``::test_source_removed_during_unlink_keeps_destination``). A
-        file that cannot be inspected (any error but absence) is reported
-        with both paths and nothing is removed (finding 8; ``TestMoveRollback::
-        test_uninspectable_source_keeps_both``).
-
-        These checks run just before the unlink; an editor acting between
-        them and the unlink is not detected, the store's locks do not
-        exclude editors.
-
-        If the source cannot be removed for another reason, the destination
-        is removed again only if it is still the published file, so the move
-        fails with the document at its old path only and the original error
-        propagates (pinned by ``TestMoveRollback::
-        test_source_unlink_failure_removes_destination`` and
-        ``TestMoveAcrossMounts::test_exdev_source_unlink_failure_removes_copy``);
-        otherwise both paths are reported (``TestMoveRollback::
-        test_replaced_destination_is_not_removed``,
-        ``::test_failed_rollback_is_reported``).
-        """
-        def two_paths(why: str) -> DocumentStoreError:
-            return DocumentStoreError(
-                f"Moving '{doc_id}' failed: {why}. Both paths may now hold a "
-                f"document ('{path}', '{destination}'); resolve them by hand."
-            )
-
-        def still_published() -> bool:
-            if published is None or _file_identity(destination) != published:
-                return False
-            try:
-                return copied is None or read_bytes(destination) == copied
-            except FileNotFoundError:
-                return False
-
-        def roll_back(why: str) -> Optional[DocumentStoreError]:
-            """Remove the published destination; the source stays."""
-            try:
-                if not still_published():
-                    return two_paths(
-                        f"{why}, and the destination is no longer the file "
-                        "this move published, so it was left alone"
-                    )
-                destination.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as rollback_error:
-                return two_paths(
-                    f"{why}, and removing the destination again failed too "
-                    f"({rollback_error!r})"
-                )
-            return None
-
-        def source_gone() -> DocumentStoreError:
-            return DocumentStoreError(
-                f"Moving '{doc_id}' failed: the source '{path}' was removed "
-                "by someone else while it was being moved; the document is "
-                f"kept at '{destination}'."
-            )
-
-        try:
-            if not still_published():
-                raise two_paths(
-                    f"the destination '{destination}' was replaced or changed "
-                    "after this move published it, so the source was kept and "
-                    "the destination left alone"
-                )
-            now = _file_identity(path)
-            if now is None:
-                raise source_gone()
-            changed = source is None or now != source
-            if not changed and copied is not None:
-                changed = read_bytes(path) != copied
-            if not changed and same_access is not None:
-                try:
-                    same_access()
-                except PermissionError:
-                    changed = True
-        except FileNotFoundError:
-            raise source_gone() from None
-        except OSError as inspect_error:
-            raise two_paths(
-                f"the files could not be inspected ({inspect_error!r}), so "
-                "nothing was removed"
-            ) from inspect_error
-        if changed:
-            why = f"the source '{path}' changed while it was being moved"
-            raise roll_back(why) or DocumentStoreError(
-                f"Moving '{doc_id}' failed: {why}. The source was kept and "
-                "the move was undone; retry it."
-            )
-
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            raise source_gone() from None
-        except BaseException as unlink_error:
-            error = roll_back(
-                f"the source could not be removed ({unlink_error!r})"
-            )
-            if error is not None:
-                raise error from unlink_error
-            raise
 
     def delete(self, doc_id: str, *, permanent: bool = False) -> None:
         """Archive by default (design §6.3), unlink only when asked.

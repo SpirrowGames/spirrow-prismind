@@ -443,7 +443,8 @@ class DocumentTools:
                         # asked (thread T-prismind-memory-server-url-hits-
                         # mcp-proxy msg-665 step 2; pinned by tests/
                         # test_document_tools_store_rejections.py::
-                        # test_move_refusal_is_not_success).
+                        # test_move_onto_the_target_waits_and_is_refused
+                        # and ::test_move_onto_itself_is_refused_before_locking).
                         logger.warning(f"Failed to move document to new folder: {e}")
                         return UpdateDocumentResult(
                             success=False,
