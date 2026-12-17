@@ -49,6 +49,7 @@ from .call_auth import (
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     MODE_LEGACY,
+    NETWORK_REFUSED_TOOLS,
     REFUSED_TOOLS,
     USER_SCOPED,
     CallAuth,
@@ -545,7 +546,17 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "the ambiguous name rather than picking one. "
             "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
             "step (iii) G1); the runtime form is self-declared on session state. A "
-            "non-null embodiment argument is refused and nothing is written."
+            "non-null embodiment argument is refused and nothing is written. "
+            "Not available on the network transport: every call there is refused and "
+            "nothing is written. A call that passes input-schema validation is refused "
+            "with identity_write_not_available_on_network; one that fails it gets the "
+            "schema validation error instead. Where upsert_identity is available (stdio), "
+            "granting the role 'human' to an identity whose ADR-11 normalized name "
+            "is not 'human' (so 'Human' or ' HUMAN ' count as 'human') is always "
+            "refused; a call that reaches role validation gets "
+            "human_role_grant_not_allowed, and one refused by an earlier check "
+            "(embodiment, allowed_roles type, keep_allowed_roles conflict) gets "
+            "that check's refusal instead."
         ),
         inputSchema={
             "type": "object",
@@ -844,8 +855,10 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "description": (
                         "Conditional write: the revision from get_document. "
                         "If the document's revision differs, nothing is "
-                        "written and conflict=true is returned. Cannot be "
-                        "combined with doc_type (a move)."
+                        "written and conflict=true is returned. Requires "
+                        "content or frontmatter (a metadata-only request is "
+                        "rejected), and cannot be combined with doc_type "
+                        "(a move)."
                     ),
                 },
                 "frontmatter": {
@@ -1346,14 +1359,6 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                 "project": {
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
-                },
-                "category": {
-                    "type": "string",
-                    "description": (
-                        "Category for verification (optional safety check). "
-                        "When given, an entry whose category differs is not "
-                        "deleted. Omitted or empty: no category check."
-                    ),
                 },
             },
             "required": ["knowledge_id"],
@@ -2122,7 +2127,9 @@ class PrismindServer:
         """Dispatch tool call to appropriate handler.
 
         ``auth`` is this call's caller. Before any branch runs, a tool in
-        ``REFUSED_TOOLS`` is refused, and a ``user_scoped`` tool gets its
+        ``REFUSED_TOOLS`` is refused, a tool in ``NETWORK_REFUSED_TOOLS`` is
+        refused when ``auth`` is the network's ``unauthenticated-legacy``,
+        and a ``user_scoped`` tool gets its
         user from ``_effective_user`` -- or is refused there -- before any
         store access.
         """
@@ -2132,6 +2139,9 @@ class PrismindServer:
                 "error": "tool_not_available",
                 "message": REFUSED_TOOLS[name],
             }
+        if auth.mode == MODE_LEGACY and name in NETWORK_REFUSED_TOOLS:
+            code, message = NETWORK_REFUSED_TOOLS[name]
+            return {"success": False, "error": code, "message": message}
         user: Optional[str] = None
         if TOOL_USER_SCOPE.get(name) == USER_SCOPED:
             try:
@@ -2553,12 +2563,15 @@ class PrismindServer:
                 persona_description=args.get("persona_description"),
                 user=user,
             )
-            return {
+            out = {
                 "success": result.success,
                 "identity": result.identity.to_dict() if result.identity else None,
                 "created": result.created,
                 "message": result.message,
             }
+            if result.error:
+                out["error"] = result.error
+            return out
 
         # Project Management
         elif name == "setup_project":

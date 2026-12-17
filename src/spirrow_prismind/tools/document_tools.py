@@ -499,11 +499,9 @@ class DocumentTools:
                 doc_type_obj = self.get_document_type(new_doc_type, user=user)
 
                 if not doc_type_obj:
-                    return UpdateDocumentResult(
-                        success=False,
-                        doc_id=doc_id,
-                        updated_fields=updated_fields,
-                        message=f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
+                    return self._failed_after_write(
+                        doc_id, updated_fields, revision,
+                        f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
                     )
 
                 # Determine project config: explicit project > current project
@@ -519,7 +517,25 @@ class DocumentTools:
                             folder_path=doc_type_obj.folder_name,
                         )
                     except Exception as e:
+                        # Reported, not swallowed: the store refuses a move
+                        # it cannot finish safely, and a success here would
+                        # hide that the document is not where the caller
+                        # asked (thread T-prismind-memory-server-url-hits-
+                        # mcp-proxy msg-665 step 2; pinned by tests/
+                        # test_document_tools_store_rejections.py::
+                        # test_move_onto_the_target_waits_and_is_refused
+                        # and ::test_move_onto_itself_is_refused_before_locking).
+                        # The store's message is kept whole, so a refusal
+                        # naming both paths keeps both for recovery (::
+                        # test_two_path_move_error_keeps_both_paths_in_message);
+                        # only Exception is caught, so an interrupt is not
+                        # turned into a result (::
+                        # test_interrupt_during_move_is_not_a_result).
                         logger.warning(f"Failed to move document to new folder: {e}")
+                        return self._failed_after_write(
+                            doc_id, updated_fields, revision,
+                            f"ドキュメントの移動に失敗しました: {e}",
+                        )
 
                 # Update doc_type in metadata (will be stored in the display name)
                 metadata["doc_type"] = doc_type_obj.name
@@ -583,12 +599,48 @@ class DocumentTools:
 
         except Exception as e:
             logger.error(f"Failed to update document '{doc_id}': {e}")
-            return UpdateDocumentResult(
-                success=False,
-                doc_id=doc_id,
-                updated_fields=[],
-                message=f"ドキュメントの更新に失敗しました: {e}",
+            return self._failed_after_write(
+                doc_id, updated_fields, revision,
+                f"ドキュメントの更新に失敗しました: {e}",
             )
+
+    @staticmethod
+    def _failed_after_write(
+        doc_id: str,
+        updated_fields: list[str],
+        revision: Optional[str],
+        message: str,
+    ) -> UpdateDocumentResult:
+        """A failure that may come after a committed content/frontmatter write.
+
+        The write is not undone by a later failure (a refused move, an
+        unknown doc_type, a catalog error), so the result keeps what was
+        already applied -- ``updated_fields`` and the post-write
+        ``revision`` -- and says so in the message, letting a caller see
+        that a retry would write again (PR #60 gate round 4, finding 1;
+        pinned by tests/test_document_tools_store_rejections.py::
+        test_failure_after_write_keeps_revision).
+        """
+        applied = list(updated_fields)
+        if applied:
+            # A revisionless store (Google) has no revision to show, so the
+            # parenthetical is left out rather than printing "None" (PR #60
+            # gate round 5, advisory 1; pinned by tests/test_document_tools.py::
+            # TestConditionalUpdateDocument::
+            # test_failure_after_write_without_revision_omits_it).
+            shown = f"（revision: {revision}）" if revision is not None else ""
+            message = (
+                f"{message} ただし {', '.join(applied)} の書き込みは"
+                f"反映済みです{shown}。"
+                "再試行する前に get_document で現在の内容を確認してください。"
+            )
+        return UpdateDocumentResult(
+            success=False,
+            doc_id=doc_id,
+            updated_fields=applied,
+            message=message,
+            revision=revision,
+        )
 
     def _update_sheets_catalog_row(
         self,

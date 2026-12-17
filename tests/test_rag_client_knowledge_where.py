@@ -119,37 +119,44 @@ def test_normalize_excludes(raw, expected):
     assert _normalize_excludes(raw) == expected
 
 
-@pytest.mark.parametrize("excludes", [None, [], [""], ()])
-def test_empty_excludes_add_no_clause(excludes):
-    """No exclusion means no clause at all: never an empty ``$nin``."""
-    assert _knowledge_where(None, None, excludes or ()) is None
-    assert _knowledge_where("task", None, excludes or ()) == {
+@pytest.mark.parametrize("raw", [None, [], [""], ()])
+def test_empty_excludes_add_no_clause(raw):
+    """No exclusion means no clause at all: never an empty ``$nin``.
+
+    ``_knowledge_where`` takes a normalized tuple (PR #56 gate round 1,
+    advisory 10), so the raw argument is normalized first, as every caller
+    does.
+    """
+    excludes = _normalize_excludes(raw)
+    assert _knowledge_where(None, None, excludes) is None
+    assert _knowledge_where("task", None, excludes) == {
         "category": {"$eq": "task"}
     }
-    assert _knowledge_where(None, "spirrow-voxelworld", excludes or ()) == (
+    assert _knowledge_where(None, "spirrow-voxelworld", excludes) == (
         PROJECT_CLAUSE
     )
 
 
 def test_one_exclude_is_a_single_nin():
-    assert _knowledge_where(None, None, ["X"]) == {"category": {"$nin": ["X"]}}
+    assert _knowledge_where(None, None, ("X",)) == {"category": {"$nin": ["X"]}}
 
 
 def test_two_excludes_are_one_nin_in_order():
-    assert _knowledge_where(None, None, ["X", " Y ", "X"]) == {
+    excludes = _normalize_excludes(["X", " Y ", "X"])
+    assert _knowledge_where(None, None, excludes) == {
         "category": {"$nin": ["X", "Y"]}
     }
 
 
 def test_excludes_with_project_join_with_and():
-    assert _knowledge_where(None, "spirrow-voxelworld", ["X", "Y"]) == {
+    assert _knowledge_where(None, "spirrow-voxelworld", ("X", "Y")) == {
         "$and": [PROJECT_CLAUSE, {"category": {"$nin": ["X", "Y"]}}]
     }
 
 
 def test_excludes_with_category_and_project_join_with_and():
     """category and exclude_categories both apply; a contradiction gives 0 hits."""
-    assert _knowledge_where("task", "spirrow-voxelworld", ["task"]) == {
+    assert _knowledge_where("task", "spirrow-voxelworld", ("task",)) == {
         "$and": [
             {"category": {"$eq": "task"}},
             PROJECT_CLAUSE,
