@@ -527,6 +527,12 @@ class DocumentTools:
                         # test_document_tools_store_rejections.py::
                         # test_move_onto_the_target_waits_and_is_refused
                         # and ::test_move_onto_itself_is_refused_before_locking).
+                        # The store's message is kept whole, so a refusal
+                        # naming both paths keeps both for recovery (::
+                        # test_two_path_move_error_keeps_both_paths_in_message);
+                        # only Exception is caught, so an interrupt is not
+                        # turned into a result (::
+                        # test_interrupt_during_move_is_not_a_result).
                         logger.warning(f"Failed to move document to new folder: {e}")
                         return UpdateDocumentResult(
                             success=False,
