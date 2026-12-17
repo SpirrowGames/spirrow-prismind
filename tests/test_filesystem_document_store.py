@@ -1,6 +1,7 @@
 """Tests for FilesystemDocumentStore, against a real temporary filesystem."""
 
 import errno
+import faulthandler
 import os
 import stat
 import sys
@@ -1352,15 +1353,28 @@ class TestSecondMove:
             except Exception as e:  # asserted on below
                 results["M"] = (type(e).__name__, e)
 
+        # Daemon threads, and a deadlock ends the run: a thread stuck on a
+        # lock can neither be killed nor release DESIGN_ID's id lock, which
+        # later tests take too, so failing the assertion alone would leave
+        # the run to hang -- in a later test or at interpreter shutdown --
+        # until CI's own timeout (PR #64 gate round 1, advisory 1). The
+        # stacks are dumped first so the lock-order regression is visible.
         threads = [
-            threading.Thread(target=run_w, name="W"),
-            threading.Thread(target=run_m, name="M"),
+            threading.Thread(target=run_w, name="W", daemon=True),
+            threading.Thread(target=run_m, name="M", daemon=True),
         ]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=30)
-        assert not any(t.is_alive() for t in threads), "deadlock"
+        if any(t.is_alive() for t in threads):  # pragma: no cover - deadlock
+            faulthandler.dump_traceback(all_threads=True)
+            sys.stderr.write(
+                "TestSecondMove: W/M deadlocked on the document locks; "
+                "ending the test run\n"
+            )
+            sys.stderr.flush()
+            os._exit(3)
         monkeypatch.undo()
 
         assert sync_failures == []
