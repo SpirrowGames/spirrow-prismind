@@ -116,6 +116,9 @@ class Document:
     content: str
     source: str  # Google Docs / RAG
     metadata: dict = field(default_factory=dict)
+    # Revision of the bytes the content was read from (filesystem store);
+    # None where the store has no revisions (Google).
+    revision: Optional[str] = None
 
 
 @dataclass
@@ -141,6 +144,8 @@ class CreateDocumentResult:
     catalog_registered: bool = False
     unknown_doc_type: bool = False  # True if doc_type was not registered
     message: str = ""
+    revision: Optional[str] = None  # revision of the bytes published
+    already_exists: bool = False  # True if the name was already taken
 
 
 @dataclass
@@ -151,6 +156,9 @@ class UpdateDocumentResult:
     doc_id: str = ""
     updated_fields: list[str] = field(default_factory=list)
     message: str = ""
+    revision: Optional[str] = None  # revision after the write, if any
+    conflict: bool = False  # expected_revision did not match
+    current_revision: Optional[str] = None  # revision seen on conflict
 
 
 @dataclass

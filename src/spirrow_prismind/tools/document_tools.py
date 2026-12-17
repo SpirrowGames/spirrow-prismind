@@ -5,9 +5,12 @@ from datetime import datetime
 from typing import Optional
 
 from ..integrations import (
+    ConditionalWriteUnsupported,
+    DocumentAlreadyExists,
     DocumentStore,
     GoogleSheetsClient,
     RAGClient,
+    RevisionMismatch,
     UnsupportedDocumentFormat,
 )
 from ..models import (
@@ -183,6 +186,7 @@ class DocumentTools:
                     "feature": metadata.get("feature", ""),
                     "updated_at": metadata.get("updated_at", ""),
                 },
+                revision=stored.revision,
             )
             
             return DocumentResult(
@@ -286,6 +290,7 @@ class DocumentTools:
             )
             doc_id = stored.doc_id
             doc_url = stored.url
+            revision = stored.revision
             source = self._source_label()
 
             # Step 5: Auto-generate keywords if not provided
@@ -348,6 +353,21 @@ class DocumentTools:
                 catalog_registered=catalog_registered,
                 unknown_doc_type=False,
                 message=message,
+                revision=revision,
+            )
+
+        except DocumentAlreadyExists as e:
+            return CreateDocumentResult(
+                success=False,
+                doc_id="",
+                name=name,
+                doc_type=doc_type,
+                doc_url="",
+                source="",
+                catalog_registered=False,
+                unknown_doc_type=False,
+                message=f"同じ名前のドキュメントが既にあります: {e.path}",
+                already_exists=True,
             )
 
         except Exception as e:
@@ -372,6 +392,8 @@ class DocumentTools:
         metadata: Optional[dict] = None,
         project: Optional[str] = None,
         user: Optional[str] = None,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict] = None,
     ) -> UpdateDocumentResult:
         """Update a document.
 
@@ -382,21 +404,78 @@ class DocumentTools:
             metadata: Metadata updates (can include doc_type, phase_task, feature)
             project: Project ID (uses current project if omitted)
             user: User ID
+            expected_revision: Make the write conditional: it fails with
+                ``conflict=True`` and writes nothing unless the document's
+                revision (from ``get_document``) is this value. Cannot be
+                combined with ``metadata["doc_type"]``, which moves the file.
+            frontmatter: Replace the document's frontmatter wholesale.
 
         Returns:
             UpdateDocumentResult
         """
         user = user or self.user_name
         updated_fields = []
+        revision: Optional[str] = None
+
+        if expected_revision is not None:
+            if metadata and "doc_type" in metadata:
+                return UpdateDocumentResult(
+                    success=False,
+                    doc_id=doc_id,
+                    message=(
+                        "expected_revision と doc_type（ファイルの移動）は"
+                        "同時に指定できません。移動は条件付き書き込みの対象外です。"
+                    ),
+                )
+            if content is None and frontmatter is None:
+                return UpdateDocumentResult(
+                    success=False,
+                    doc_id=doc_id,
+                    message=(
+                        "expected_revision を指定するときは content か "
+                        "frontmatter を指定してください。"
+                    ),
+                )
 
         try:
-            # Update content if provided. The store owns the format
-            # question (native Google Doc vs. text/markdown vs. a Markdown
-            # file on disk); it raises UnsupportedDocumentFormat rather
-            # than performing a partial write.
-            if content is not None:
+            # Update content / frontmatter if provided. The store owns the
+            # format question (native Google Doc vs. text/markdown vs. a
+            # Markdown file on disk); it raises UnsupportedDocumentFormat
+            # rather than performing a partial write, and RevisionMismatch
+            # when a conditional write loses -- also with nothing written.
+            if content is not None or frontmatter is not None:
+                extra: dict = {}
+                if expected_revision is not None:
+                    extra["expected_revision"] = expected_revision
+                if frontmatter is not None:
+                    extra["frontmatter"] = frontmatter
                 try:
-                    self.store.write(doc_id, content, append=append)
+                    revision = self.store.write(
+                        doc_id, content, append=append, **extra
+                    )
+                except RevisionMismatch as e:
+                    return UpdateDocumentResult(
+                        success=False,
+                        doc_id=doc_id,
+                        updated_fields=updated_fields,
+                        message=(
+                            "ドキュメントが読み取り後に更新されています"
+                            f"（expected {e.expected_revision}, "
+                            f"current {e.current_revision}）。何も書いていません。"
+                        ),
+                        conflict=True,
+                        current_revision=e.current_revision,
+                    )
+                except ConditionalWriteUnsupported as e:
+                    return UpdateDocumentResult(
+                        success=False,
+                        doc_id=doc_id,
+                        updated_fields=updated_fields,
+                        message=(
+                            f"このストアは {e.what} に対応していません。"
+                            "何も書いていません。"
+                        ),
+                    )
                 except UnsupportedDocumentFormat as e:
                     return UpdateDocumentResult(
                         success=False,
@@ -409,7 +488,10 @@ class DocumentTools:
                             "text/markdown・text/plain 等の非ネイティブテキストのみです。"
                         ),
                     )
-                updated_fields.append("content")
+                if content is not None:
+                    updated_fields.append("content")
+                if frontmatter is not None:
+                    updated_fields.append("frontmatter")
 
             # Handle doc_type change - move file to new folder
             if metadata and "doc_type" in metadata:
@@ -417,11 +499,9 @@ class DocumentTools:
                 doc_type_obj = self.get_document_type(new_doc_type, user=user)
 
                 if not doc_type_obj:
-                    return UpdateDocumentResult(
-                        success=False,
-                        doc_id=doc_id,
-                        updated_fields=updated_fields,
-                        message=f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
+                    return self._failed_after_write(
+                        doc_id, updated_fields, revision,
+                        f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
                     )
 
                 # Determine project config: explicit project > current project
@@ -445,12 +525,16 @@ class DocumentTools:
                         # test_document_tools_store_rejections.py::
                         # test_move_onto_the_target_waits_and_is_refused
                         # and ::test_move_onto_itself_is_refused_before_locking).
+                        # The store's message is kept whole, so a refusal
+                        # naming both paths keeps both for recovery (::
+                        # test_two_path_move_error_keeps_both_paths_in_message);
+                        # only Exception is caught, so an interrupt is not
+                        # turned into a result (::
+                        # test_interrupt_during_move_is_not_a_result).
                         logger.warning(f"Failed to move document to new folder: {e}")
-                        return UpdateDocumentResult(
-                            success=False,
-                            doc_id=doc_id,
-                            updated_fields=updated_fields,
-                            message=f"ドキュメントの移動に失敗しました: {e}",
+                        return self._failed_after_write(
+                            doc_id, updated_fields, revision,
+                            f"ドキュメントの移動に失敗しました: {e}",
                         )
 
                 # Update doc_type in metadata (will be stored in the display name)
@@ -510,16 +594,53 @@ class DocumentTools:
                 doc_id=doc_id,
                 updated_fields=updated_fields,
                 message=f"ドキュメントを更新しました: {', '.join(updated_fields)}",
+                revision=revision,
             )
 
         except Exception as e:
             logger.error(f"Failed to update document '{doc_id}': {e}")
-            return UpdateDocumentResult(
-                success=False,
-                doc_id=doc_id,
-                updated_fields=[],
-                message=f"ドキュメントの更新に失敗しました: {e}",
+            return self._failed_after_write(
+                doc_id, updated_fields, revision,
+                f"ドキュメントの更新に失敗しました: {e}",
             )
+
+    @staticmethod
+    def _failed_after_write(
+        doc_id: str,
+        updated_fields: list[str],
+        revision: Optional[str],
+        message: str,
+    ) -> UpdateDocumentResult:
+        """A failure that may come after a committed content/frontmatter write.
+
+        The write is not undone by a later failure (a refused move, an
+        unknown doc_type, a catalog error), so the result keeps what was
+        already applied -- ``updated_fields`` and the post-write
+        ``revision`` -- and says so in the message, letting a caller see
+        that a retry would write again (PR #60 gate round 4, finding 1;
+        pinned by tests/test_document_tools_store_rejections.py::
+        test_failure_after_write_keeps_revision).
+        """
+        applied = list(updated_fields)
+        if applied:
+            # A revisionless store (Google) has no revision to show, so the
+            # parenthetical is left out rather than printing "None" (PR #60
+            # gate round 5, advisory 1; pinned by tests/test_document_tools.py::
+            # TestConditionalUpdateDocument::
+            # test_failure_after_write_without_revision_omits_it).
+            shown = f"（revision: {revision}）" if revision is not None else ""
+            message = (
+                f"{message} ただし {', '.join(applied)} の書き込みは"
+                f"反映済みです{shown}。"
+                "再試行する前に get_document で現在の内容を確認してください。"
+            )
+        return UpdateDocumentResult(
+            success=False,
+            doc_id=doc_id,
+            updated_fields=applied,
+            message=message,
+            revision=revision,
+        )
 
     def _update_sheets_catalog_row(
         self,

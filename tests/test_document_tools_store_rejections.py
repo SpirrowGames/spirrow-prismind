@@ -7,16 +7,17 @@ the documents must be left as the case requires. Findings 1-4 are reached
 from ``update_document`` / ``delete_document`` (findings 3-4 are the
 stage 2b-2 move's refusals), and the move is also checked against the
 document locks of write and archive (msg-676 / msg-678, kept by stage 2b-2
-per msg-690). Finding 5 (a frontmatter
-write that would change a provisional id) is not: ``DocumentTools`` calls
-``store.write(doc_id, content, append=append)`` only and never passes
-``frontmatter``, so that refusal is covered by the store tests
-(``tests/test_filesystem_document_store.py::TestFrontmatterWrite``).
-The MCP surface for conditional writes (``expected_revision``,
-``frontmatter``, revision fields) arrives with stage 2c (PR #60).
+per msg-690). Finding 5 (a frontmatter write that would change the id)
+is reached through ``update_document(frontmatter=...)`` since stage 2c.
+
+Stage 2c (thread msg-708): every refusal of the move that
+``update_document`` triggers comes back as ``success=False``, a refusal
+that names both paths keeps both in ``message``, and an interrupt is not
+turned into a result.
 """
 
 import contextlib
+import errno
 import os
 import stat
 import sys
@@ -395,3 +396,154 @@ def test_move_onto_itself_is_refused_before_locking(
     assert a.read_bytes() == before
 
 
+
+
+# Stage 2c (msg-708): the move's refusals through update_document.
+
+
+def _move_through_tools(tools):
+    return tools.update_document(DESIGN_ID, metadata={"doc_type": "設計書"})
+
+
+def test_frontmatter_id_change_is_not_success(tools, store, root):
+    """Finding 5: a frontmatter write that would change the id."""
+    path = _working(store, root)
+    before = path.read_bytes()
+    result = tools.update_document(
+        DESIGN_ID, frontmatter={"id": "platform:someone-else", "title": "X"}
+    )
+    assert result.success is False
+    assert "id" in result.message
+    assert path.read_bytes() == before
+
+
+def test_provisional_id_move_is_not_success(tools, store, root):
+    plain = root / "spirrow-docs/docs/platform/plain.md"
+    plain.write_text("plain\n", encoding="utf-8")
+    store._index_cache = None
+    doc_id = "spirrow-docs:platform/plain"
+    store.write(doc_id, "v0\n")
+    working = root / "_work/spirrow-docs/docs/platform/plain.md"
+    before = working.read_bytes()
+    result = tools.update_document(doc_id, metadata={"doc_type": "設計書"})
+    assert result.success is False
+    assert "id" in result.message
+    assert working.read_bytes() == before
+    assert not (root / "_work/spirrow-docs/docs/moved/plain.md").exists()
+
+
+def test_occupied_destination_move_is_not_success(tools, store, root):
+    source = _working(store, root)
+    before = source.read_bytes()
+    _moved(root).parent.mkdir(parents=True)
+    _moved(root).write_text("someone else's\n", encoding="utf-8")
+    result = _move_through_tools(tools)
+    assert result.success is False
+    assert source.read_bytes() == before
+    assert _moved(root).read_text(encoding="utf-8") == "someone else's\n"
+
+
+def test_cross_device_move_is_not_success(tools, store, root, monkeypatch):
+    source = _working(store, root)
+    before = source.read_bytes()
+    real_link = os.link
+
+    def link(src, dst, *args, **kwargs):
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    result = _move_through_tools(tools)
+    assert result.success is False
+    assert "across mounts" in result.message
+    assert source.read_bytes() == before
+    assert not _moved(root).exists()
+
+
+def test_two_path_move_error_keeps_both_paths_in_message(
+    tools, store, root, monkeypatch
+):
+    """A move that cannot be rolled back reports both paths, and the tool's
+    message keeps both for recovery."""
+    source = _working(store, root)
+    real_unlink = Path.unlink
+
+    def unlink(self_, *args, **kwargs):
+        if self_ in (source, _moved(root)):
+            raise PermissionError("denied")
+        return real_unlink(self_, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    result = _move_through_tools(tools)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert result.success is False
+    assert str(source) in result.message
+    assert str(_moved(root)) in result.message
+    assert source.exists() and _moved(root).exists()
+
+
+def test_interrupt_during_move_is_not_a_result(tools, store, root, monkeypatch):
+    """An interrupt is re-raised through update_document, not turned into
+    ``success=False``."""
+    source = _working(store, root)
+    real_unlink = Path.unlink
+
+    def unlink(self_, *args, **kwargs):
+        if self_ == source:
+            real_unlink(self_)
+            raise KeyboardInterrupt()
+        return real_unlink(self_, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(KeyboardInterrupt):
+        _move_through_tools(tools)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert _moved(root).exists()
+
+
+# PR #60 gate round 4, finding 1: a failure after a committed write keeps
+# the write's revision and fields, and says the write was applied.
+
+
+@pytest.mark.parametrize("payload", ["content", "frontmatter"])
+@pytest.mark.parametrize("failure", ["occupied", "catalog_error"])
+def test_failure_after_write_keeps_revision(tools, store, root, payload, failure):
+    source = _working(store, root)
+    if payload == "content":
+        kwargs = {"content": "v1\n"}
+    else:
+        kwargs = {"frontmatter": {"id": DESIGN_ID, "title": "New"}}
+    if failure == "occupied":
+        # The move after the write is refused: its destination is taken.
+        _moved(root).parent.mkdir(parents=True)
+        _moved(root).write_text("someone else's\n", encoding="utf-8")
+        kwargs["metadata"] = {"doc_type": "設計書"}
+    else:
+        # The catalog update after the write raises: the outer handler.
+        tools.rag.search_by_metadata.side_effect = RuntimeError("catalog down")
+        kwargs["metadata"] = {"feature": "f"}
+    result = tools.update_document(DESIGN_ID, **kwargs)
+    assert result.success is False
+    committed = store.read(DESIGN_ID)
+    assert committed.revision is not None
+    assert result.revision == committed.revision
+    assert result.updated_fields == [payload]
+    assert "反映済み" in result.message
+    assert committed.revision in result.message
+    if payload == "content":
+        assert source.read_text(encoding="utf-8").endswith("v1\n")
+    else:
+        assert committed.frontmatter.get("title") == "New"
+
+
+def test_failure_before_any_write_reports_no_revision(tools, store, root):
+    """Without a write before the failure, nothing is claimed as applied."""
+    _working(store, root)
+    _moved(root).parent.mkdir(parents=True)
+    _moved(root).write_text("someone else's\n", encoding="utf-8")
+    result = _move_through_tools(tools)
+    assert result.success is False
+    assert result.revision is None
+    assert result.updated_fields == []
+    assert "反映済み" not in result.message
