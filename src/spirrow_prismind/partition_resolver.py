@@ -7,15 +7,17 @@ module follows is the one quoted in thread T-prismind-session-thread-partition
 (msg-184, quoting spirrow-mindwire T-author-partition-key-normalization
 msg-324); the design is that thread's revision 4 (msg-199 P6 + msg-201 §1).
 
-Production routing scope today: only the thread session namespace calls
-``resolve_partition`` (``SessionTools._canonicalize_author``). Outside
-production routing, the read-only diagnostic ``scripts/adr11_author_census.py``
-calls ``resolve_partition`` to classify both legacy and thread session
-authors (it routes nothing) and ``check_identity_set`` to inspect identity
-sets. ``upsert_identity``
-and ``list_context_authors`` are wired in a later step of thread
-T-prismind-adr11-resolver-remaining-paths; the legacy session keys stay
-exact-match by that thread's decision (msg-300).
+Production routing scope (thread T-prismind-adr11-resolver-remaining-paths,
+design rev3.1 = msg-554 as amended by msg-556):
+  - every session tool with a non-empty author, legacy and threaded alike,
+    resolves through ``resolve_partition`` (``SessionTools._canonicalize_author``);
+  - ``list_context_authors`` resolves each listed author with ``resolve_in``
+    against one identity read per user;
+  - ``upsert_identity`` refuses a write whose resulting identity set would
+    contain a collision involving the written name (``check_identity_set``).
+Outside production routing, the read-only diagnostic
+``scripts/adr11_author_census.py`` calls ``resolve_partition`` and
+``check_identity_set`` (it routes nothing).
 
 There is no ``create_if_missing`` here: an unknown author is always rejected.
 """
@@ -157,20 +159,29 @@ def _judge_key(key: str, by_key: dict[str, set[str]], name_set: set[str]) -> _Ke
 def resolve_partition(memory: Any, user: str, author: str) -> str:
     """Return the canonical ``identity_name`` for ``author`` under ``user``.
 
-    Order (msg-201 §1):
-      1. the normalised author equals the normalised name of exactly one
-         registered identity of ``user`` -> that identity;
-      2. otherwise ``EXPLICIT_ALIASES`` -> its target, only if that target is
-         a registered identity of ``user``;
-      3. otherwise ``PartitionNotFoundError``.
-    Ambiguity is refused before step 1 returns: two registered identities
-    with the same normalised name, or a live alias (target registered for
-    ``user``) whose key a registered identity also normalises to, raise
-    ``PartitionNotFoundError`` with the
-    colliding names instead of picking one. Each branch is pinned in
-    ``tests/test_partition_resolver.py``.
+    Reads ``user``'s identity set once and applies ``resolve_in``.
     """
     names = [i.identity_name for i in memory.list_identities(user) if i.identity_name]
+    return resolve_in(names, author)
+
+
+def resolve_in(names: Iterable[str], author: str) -> str:
+    """Return the canonical name ``author`` resolves to within ``names``.
+
+    ``names`` is one user's registered identity set (any iterable of names,
+    e.g. a dict keyed by name). Order (msg-201 §1):
+      1. the normalised author equals the normalised name of exactly one
+         name -> that name;
+      2. otherwise ``EXPLICIT_ALIASES`` -> its target, only if that target is
+         one of ``names``;
+      3. otherwise ``PartitionNotFoundError``.
+    Ambiguity is refused before step 1 returns: two names with the same
+    normalised form, or a live alias (target in ``names``) whose key a name
+    also normalises to, raise ``PartitionNotFoundError`` with the colliding
+    names instead of picking one. Each branch is pinned in
+    ``tests/test_partition_resolver.py``.
+    """
+    names = [n for n in names if n]
     key = normalize_author(author)
 
     by_key, name_set = _index(names)
@@ -196,9 +207,10 @@ def check_identity_set(names: Iterable[str]) -> list[IdentityCollision]:
     (``tests/test_partition_resolver.py::TestCheckIdentitySet::test_agrees_with_resolve_partition``).
     Empty names are ignored. The result is sorted by ``key``.
 
-    This only reads the set it is given. It does not make identity creation
-    atomic and is not a guarantee of ADR-2026-05-29-11 injectivity; it is a
-    diagnostic of the set at the moment it was read.
+    This only reads the set it is given. ``SessionTools.upsert_identity``
+    applies it to the set as it would be after a write, but the read and the
+    write are not atomic, so this is not a guarantee of ADR-2026-05-29-11
+    injectivity; it judges the set at the moment it was read.
     """
     by_key, name_set = _index(names)
     keys = set(by_key)

@@ -32,7 +32,7 @@ from spirrow_prismind.call_auth import (
     unscoped,
     user_scoped,
 )
-from spirrow_prismind.integrations.memory_client import SessionState
+from spirrow_prismind.integrations.memory_client import Identity, SessionState
 from spirrow_prismind.server import TOOL_USER_SCOPE, TOOLS, PrismindServer
 from spirrow_prismind.tools.session_tools import SessionTools
 from tests.mocks import MockMemoryClient, MockRAGClient
@@ -354,6 +354,11 @@ class TestConflictPrincipalWins:
         store = MockMemoryClient()
         for u in (ALICE, "Bob", "Carol"):
             _seed(store, u)
+            # author "A" must be a registered identity of each user: the
+            # legacy session tools resolve it (ADR-11, rev3 §1).
+            store.save_identity(Identity(
+                identity_name="A", user=u, independence_class="main-chain",
+            ))
         tools = SessionTools(
             rag_client=MockRAGClient(), memory_client=store,
             sheets_client=MagicMock(), project_tools=FakeProjectTools(),
