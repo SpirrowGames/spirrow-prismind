@@ -9,8 +9,10 @@ Google or filesystem behaviour use the real classes instead --
 from typing import Any, Optional
 
 from spirrow_prismind.integrations.document_store import (
+    DocumentAlreadyExists,
     DocumentNotFound,
     DocumentStore,
+    RevisionMismatch,
     StoredDoc,
     slugify,
 )
@@ -25,6 +27,11 @@ class MockDocumentStore(DocumentStore):
         self.deleted: list[tuple[str, bool]] = []
         self.moves: list[tuple[str, str, str]] = []
         self.writes: list[tuple[str, str, bool]] = []
+        # Keyword arguments of each write that passed any (R3 conditional
+        # write / frontmatter), in call order.
+        self.write_kwargs: list[dict[str, Any]] = []
+        # Names whose create should report a taken name.
+        self.taken_names: set[str] = set()
         self._counter = 0
 
     def _next_id(self, name: str) -> str:
@@ -40,6 +47,8 @@ class MockDocumentStore(DocumentStore):
         content: str,
         frontmatter: Optional[dict[str, Any]] = None,
     ) -> StoredDoc:
+        if name in self.taken_names:
+            raise DocumentAlreadyExists(f"{folder_path}/{slugify(name)}.md")
         doc_id = self._next_id(name)
         doc = StoredDoc(
             doc_id=doc_id,
@@ -60,9 +69,25 @@ class MockDocumentStore(DocumentStore):
         except KeyError:
             raise DocumentNotFound(doc_id) from None
 
-    def write(self, doc_id: str, content: str, *, append: bool = False) -> None:
+    def write(
+        self,
+        doc_id: str,
+        content: Optional[str],
+        *,
+        append: bool = False,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
         self.writes.append((doc_id, content, append))
+        if expected_revision is not None or frontmatter is not None:
+            self.write_kwargs.append(
+                {"expected_revision": expected_revision, "frontmatter": frontmatter}
+            )
         doc = self.docs.get(doc_id)
+        if expected_revision is not None:
+            current = doc.revision if doc is not None else None
+            if current != expected_revision:
+                raise RevisionMismatch(doc_id, expected_revision, current)
         if doc is None:
             # Tests often update a doc that only exists in the catalog.
             doc = StoredDoc(
@@ -73,7 +98,11 @@ class MockDocumentStore(DocumentStore):
                 mime_type="text/markdown",
             )
             self.docs[doc_id] = doc
-        doc.body = (doc.body + content) if append else content
+        if content is not None:
+            doc.body = (doc.body + content) if append else content
+        if frontmatter is not None:
+            doc.frontmatter = dict(frontmatter)
+        return doc.revision
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
         self.moves.append((doc_id, project_id, folder_path))

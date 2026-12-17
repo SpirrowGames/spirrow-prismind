@@ -936,3 +936,101 @@ class TestDeleteDocumentRefusal:
         assert result.success is True
         assert mock_document_store.deleted == []
         assert not self._catalog_has(mock_rag_client, "idx_proj", "idx_doc")
+
+
+class TestConditionalUpdateDocument:
+    """R3 at the tool surface: revision in, conflict / revision out."""
+
+    def _doc(self, mock_document_store, revision="sha256:aa"):
+        from spirrow_prismind.integrations.document_store import StoredDoc
+
+        mock_document_store.docs["cw"] = StoredDoc(
+            doc_id="cw", title="CW", body="old", url="mock://cw",
+            mime_type="text/markdown", revision=revision,
+        )
+
+    def test_get_document_returns_revision(self, document_tools, mock_document_store):
+        self._doc(mock_document_store)
+        result = document_tools.get_document(doc_id="cw")
+        assert result.document.revision == "sha256:aa"
+
+    def test_matching_revision_writes(self, document_tools, mock_document_store):
+        self._doc(mock_document_store)
+        result = document_tools.update_document(
+            doc_id="cw", content="new", expected_revision="sha256:aa"
+        )
+        assert result.success is True
+        assert result.conflict is False
+        assert result.revision == "sha256:aa"
+        assert mock_document_store.write_kwargs == [
+            {"expected_revision": "sha256:aa", "frontmatter": None}
+        ]
+
+    def test_mismatch_reports_conflict(self, document_tools, mock_document_store):
+        self._doc(mock_document_store, revision="sha256:bb")
+        result = document_tools.update_document(
+            doc_id="cw", content="new", expected_revision="sha256:aa"
+        )
+        assert result.success is False
+        assert result.conflict is True
+        assert result.current_revision == "sha256:bb"
+        assert mock_document_store.docs["cw"].body == "old"
+
+    def test_expected_revision_with_move_is_refused(
+        self, document_tools, mock_document_store
+    ):
+        self._doc(mock_document_store)
+        result = document_tools.update_document(
+            doc_id="cw", content="new", expected_revision="sha256:aa",
+            metadata={"doc_type": "設計書"},
+        )
+        assert result.success is False
+        assert mock_document_store.writes == []
+        assert mock_document_store.moves == []
+
+    def test_frontmatter_only_update(self, document_tools, mock_document_store):
+        self._doc(mock_document_store)
+        result = document_tools.update_document(
+            doc_id="cw", frontmatter={"title": "x"}
+        )
+        assert result.success is True
+        assert result.updated_fields == ["frontmatter"]
+        assert mock_document_store.docs["cw"].frontmatter == {"title": "x"}
+        assert mock_document_store.docs["cw"].body == "old"
+
+    def test_unsupported_store_reports_failure(self, document_tools, monkeypatch):
+        from spirrow_prismind.integrations.document_store import (
+            ConditionalWriteUnsupported,
+        )
+
+        def refuse(*args, **kwargs):
+            raise ConditionalWriteUnsupported("cw", "expected_revision")
+
+        monkeypatch.setattr(document_tools.store, "write", refuse)
+        result = document_tools.update_document(
+            doc_id="cw", content="new", expected_revision="sha256:aa"
+        )
+        assert result.success is False
+        assert result.conflict is False
+
+
+class TestCreateDocumentAlreadyExists:
+    def test_taken_name_reports_already_exists(
+        self, document_tools, mock_document_store, project_tools,
+        setup_standard_global_types,
+    ):
+        project_tools.setup_project(
+            project="ae_proj",
+            name="AE",
+            spreadsheet_id="sheet1",
+            root_folder_id="folder1",
+            create_sheets=False,
+            create_folders=False,
+        )
+        mock_document_store.taken_names.add("Taken")
+        result = document_tools.create_document(
+            name="Taken", doc_type="設計書", content="c", phase_task="P1-T01",
+            project="ae_proj",
+        )
+        assert result.success is False
+        assert result.already_exists is True
