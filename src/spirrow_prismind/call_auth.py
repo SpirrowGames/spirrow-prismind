@@ -16,8 +16,10 @@ cross-user window:
   arguments. It handles three states:
   - stdio with a principal (the configured ``user_name``): one uniform rule
     for every ``user_scoped`` tool;
-  - stdio with no usable ``user_name``: every ``user_scoped`` call is refused
-    with ``principal_required``;
+  - stdio with no usable ``user_name``: every ``user_scoped`` call that
+    reaches the resolver is refused with ``principal_required``
+    (``REFUSED_TOOLS`` such as ``delete_knowledge`` are refused earlier, with
+    ``tool_not_available``);
   - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
     per tool from the base revision ``d3688d5`` (``origin/develop``), so no
     network caller's behaviour changes.
