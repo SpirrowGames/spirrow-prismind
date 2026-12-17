@@ -1,0 +1,173 @@
+"""Who a tool call acts for (T-prismind-session-user-from-authenticated-principal).
+
+PR-1a of that thread (design r3 msg-520, amended by r4 msg-522, r5 msg-524,
+r6 msg-526, r7 msg-529 and r8 msg-531). It ships no credential (ruling B,
+msg-499). It builds the one place where a later phase closes the
+cross-user window:
+
+- Every registered tool is classified ``user_scoped`` or ``unscoped`` next to
+  its ``Tool(...)`` (``server.TOOLS``). A ``user_scoped`` tool selects a user
+  per call; an ``unscoped`` one never reads ``user`` from its arguments.
+- Each call carries a :class:`CallAuth` as an explicit argument (no
+  contextvar: tool bodies run on a worker thread). ``server._dispatch_tool``
+  is the one place a missing one is built, from the transport the server
+  answers on (``server._call_auth``); the layers below require it.
+- ``server._effective_user`` is the only code that reads ``user`` from the
+  arguments. It handles three states:
+  - stdio with a principal (the configured ``user_name``): one uniform rule
+    for every ``user_scoped`` tool;
+  - stdio with no usable ``user_name``: every ``user_scoped`` call that
+    reaches the resolver is refused with ``principal_required``
+    (``REFUSED_TOOLS`` such as ``delete_knowledge`` are refused earlier, with
+    ``tool_not_available``);
+  - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
+    per tool from the base revision ``d3688d5`` (``origin/develop``), so no
+    network caller's behaviour changes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+from mcp.types import Tool
+
+USER_SCOPED = "user_scoped"
+UNSCOPED = "unscoped"
+
+@dataclass(frozen=True)
+class ClassifiedTool:
+    """A ``Tool`` with its declared classification, before the inventory is built."""
+
+    scope: str
+    tool: Tool
+
+
+def user_scoped(tool: Tool) -> ClassifiedTool:
+    """Declare that ``tool`` selects a user per call."""
+    return ClassifiedTool(USER_SCOPED, tool)
+
+
+def unscoped(tool: Tool) -> ClassifiedTool:
+    """Declare that ``tool`` never reads ``user`` from its arguments."""
+    return ClassifiedTool(UNSCOPED, tool)
+
+
+def build_inventory(
+    classified: Iterable[ClassifiedTool],
+) -> tuple[list[Tool], dict[str, str]]:
+    """Return ``(tools, tool name -> scope)`` for one tool list.
+
+    Nothing is kept between calls, so building the list again (for example
+    on a module reload) starts from empty. A name declared twice in the same
+    list raises ``ValueError``. Pinned by
+    ``tests/test_call_auth.py::TestClassificationCoverage::test_inventory_rejects_duplicates_and_rebuilds``.
+    """
+    tools: list[Tool] = []
+    scopes: dict[str, str] = {}
+    for entry in classified:
+        if entry.tool.name in scopes:
+            raise ValueError(f"tool {entry.tool.name!r} classified twice")
+        scopes[entry.tool.name] = entry.scope
+        tools.append(entry.tool)
+    return tools, scopes
+
+
+MODE_STDIO = "stdio"
+MODE_LEGACY = "unauthenticated-legacy"
+
+
+@dataclass(frozen=True)
+class CallAuth:
+    """The caller of one tool call. Built fresh for every MCP message.
+
+    ``principal`` is the user the call acts for when the transport vouches
+    for one; ``None`` on the network app until it can (Phase 2). A stdio
+    CallAuth whose ``principal`` is ``None`` means no usable ``user_name``
+    is configured: its ``user_scoped`` calls are refused with
+    ``principal_required`` (``server._effective_user``).
+    """
+
+    principal: Optional[str]
+    mode: str
+
+    def __post_init__(self) -> None:
+        if self.mode == MODE_STDIO:
+            if self.principal is not None and not _usable(self.principal):
+                raise ValueError(
+                    "a stdio principal must be a non-blank string or None"
+                )
+        elif self.mode == MODE_LEGACY:
+            if self.principal is not None:
+                raise ValueError("an unauthenticated-legacy CallAuth has no principal")
+        else:
+            raise ValueError(f"unknown CallAuth mode {self.mode!r}")
+
+    @classmethod
+    def stdio(cls, user_name: Optional[str]) -> "CallAuth":
+        """The local operator interface: its principal is the configured user.
+
+        A missing, empty or whitespace-only ``user_name`` gives no principal.
+        """
+        return cls(
+            principal=user_name if _usable(user_name) else None, mode=MODE_STDIO
+        )
+
+    @classmethod
+    def legacy(cls) -> "CallAuth":
+        """The network app before Phase 2: no principal, legacy table applies."""
+        return cls(principal=None, mode=MODE_LEGACY)
+
+
+def _usable(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+# Legacy behaviour, frozen per tool from d3688d5 (design r4 B13, r8 A14 table).
+LEGACY_CONSUMES_USER = "consumes_user"  # base passes the caller's ``user`` on
+LEGACY_IGNORES_USER = "ignores_user"  # base never reads ``user``: the default applies
+
+#: Every ``user_scoped`` tool has exactly one entry
+#: (tests/test_call_auth.py::TestClassificationCoverage::test_legacy_table_covers_every_user_scoped_tool).
+#: Network compatibility with the base is pinned by tests/test_legacy_user_frozen.py.
+LEGACY_USER: dict[str, str] = {
+    "list_sessions": LEGACY_CONSUMES_USER,
+    "delete_session": LEGACY_CONSUMES_USER,
+    "get_identity": LEGACY_CONSUMES_USER,
+    "upsert_identity": LEGACY_CONSUMES_USER,
+    "update_task_status": LEGACY_CONSUMES_USER,
+    "add_task": LEGACY_CONSUMES_USER,
+    "get_task": LEGACY_CONSUMES_USER,
+    "delete_task": LEGACY_CONSUMES_USER,
+    "update_task": LEGACY_CONSUMES_USER,
+    "start_session": LEGACY_IGNORES_USER,
+    "end_session": LEGACY_IGNORES_USER,
+    "save_session": LEGACY_IGNORES_USER,
+    "update_session_progress": LEGACY_IGNORES_USER,
+    "list_context_authors": LEGACY_IGNORES_USER,
+}
+
+#: Tools refused on every transport before any user is resolved.
+#: ``delete_knowledge`` failed on every MCP call at d3688d5 (its dispatch
+#: branch named an undefined ``user``); PR-1a keeps that refusal explicit so
+#: the stdio resolver does not turn it into a working deletion (r8 B21).
+#: Restoring it is spirrow-prismind/T-prismind-delete-knowledge-restoration.
+#: Pinned by tests/test_call_auth.py::test_delete_knowledge_refused_pending_restoration.
+REFUSED_TOOLS: dict[str, str] = {
+    "delete_knowledge": (
+        "delete_knowledge is not available pending "
+        "T-prismind-delete-knowledge-restoration"
+    ),
+}
+
+
+class UserAuthError(Exception):
+    """A call refused for who it acts for, before any store access."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def response(self) -> dict[str, Any]:
+        return {"success": False, "error": self.code, "message": self.message}
