@@ -1,0 +1,194 @@
+"""The network app's ``user`` behaviour is frozen to the base revision.
+
+T-prismind-session-user-from-authenticated-principal, PR-1a (design r4 B13,
+r5 B17, r6 A12, r8 A14). Base: ``origin/develop`` at ``d3688d5``, which does
+not contain #49 (F1), so ``start_session`` and the three session writes
+ignore ``user`` there.
+
+Every call here goes through ``_handle_tool_call`` on a server that was never
+started on stdio, i.e. the ``unauthenticated-legacy`` CallAuth the SSE app
+gets. This module imports nothing PR-1a added, so it runs unchanged against
+the base revision too; the expected values were checked there (see the PR
+body).
+"""
+
+import asyncio
+import copy
+import json
+from datetime import datetime
+from unittest.mock import MagicMock
+
+import pytest
+
+from spirrow_prismind.integrations.memory_client import Identity, SessionState
+from spirrow_prismind.server import PrismindServer
+from spirrow_prismind.tools.session_tools import SessionTools
+from tests.mocks import MockMemoryClient, MockRAGClient
+from tests.test_session_thread_partition import FakeProjectTools
+
+PROJECT = "proj"
+DEFAULT_USER = "sgadmin"
+BOB = "Bob"
+AUTHOR = "Heisenberg"
+SESSION_PREFIXES = ("prismind:session:", "prismind:thread_session:")
+
+
+def _seed(store: MockMemoryClient, user: str, marker: str) -> None:
+    store.save_session_state(SessionState(
+        project=PROJECT, user=user, author=AUTHOR, thread="",
+        current_phase=f"phase-{marker}", current_task=f"task-{marker}",
+        last_completed="", blockers=[], notes=f"notes-{marker}",
+        last_summary=marker, next_action=f"next-{marker}",
+    ))
+
+
+def _session_snapshot(store: MockMemoryClient) -> dict:
+    return {
+        k: copy.deepcopy(e.value)
+        for k, e in store._storage.items()
+        if k.startswith(SESSION_PREFIXES)
+    }
+
+
+def _key(user: str) -> str:
+    return f"prismind:session:{PROJECT}:{user}:{AUTHOR}"
+
+
+@pytest.fixture
+def store():
+    s = MockMemoryClient()
+    _seed(s, DEFAULT_USER, "DEFAULT-MARKER")
+    _seed(s, BOB, "BOB-MARKER")
+    s.set_current_project(DEFAULT_USER, PROJECT)
+    return s
+
+
+@pytest.fixture
+def server(store):
+    tools = SessionTools(
+        rag_client=MockRAGClient(),
+        memory_client=store,
+        sheets_client=MagicMock(),
+        project_tools=FakeProjectTools(),
+        user_name=DEFAULT_USER,
+    )
+    srv = PrismindServer()
+    srv._initialized = True
+    srv._project_tools = tools.project_tools
+    srv._session_tools = tools
+    return srv
+
+
+def call(srv: PrismindServer, name: str, args: dict) -> dict:
+    out = asyncio.run(srv._handle_tool_call(name, args))
+    return json.loads(out[0].text)
+
+
+class TestStartSessionIgnoresUser:
+    """A12: a read, so which marker comes back shows the partition used."""
+
+    def test_returns_default_partition_marker_and_changes_no_session(self, server, store):
+        before = _session_snapshot(store)
+
+        out = call(server, "start_session", {
+            "project": PROJECT, "author": AUTHOR, "user": BOB,
+        })
+
+        assert out["success"] is True
+        assert out["last_summary"] == "DEFAULT-MARKER"
+        assert _session_snapshot(store) == before
+
+
+@pytest.mark.parametrize("tool, args", [
+    ("end_session", {"summary": "W"}),
+    ("save_session", {"summary": "W"}),
+    ("update_session_progress", {"current_task": "W"}),
+])
+class TestSessionWritesIgnoreUser:
+    """r5 B17: the base ignores ``user``, so the write lands in the default partition."""
+
+    def test_write_lands_in_default_partition_never_bob(self, server, store, tool, args):
+        before = _session_snapshot(store)
+
+        out = call(server, tool, {
+            **args, "project": PROJECT, "author": AUTHOR, "user": BOB,
+        })
+
+        assert out["success"] is True
+        after = _session_snapshot(store)
+        assert after[_key(BOB)] == before[_key(BOB)]
+        assert after[_key(DEFAULT_USER)] != before[_key(DEFAULT_USER)]
+        changed = {k for k in after if after[k] != before.get(k)}
+        assert changed == {_key(DEFAULT_USER)}
+
+
+class TestConsumingToolsUseCallerUser:
+    """The 9 tools that pass the caller's ``user`` on keep doing so (the window ruling B accepts)."""
+
+    def test_list_sessions_lists_bob(self, server):
+        out = call(server, "list_sessions", {"project": PROJECT, "user": BOB})
+        assert out["success"] is True
+        assert {s["user"] for s in out["sessions"]} == {BOB}
+
+    def test_delete_session_deletes_bobs(self, server, store):
+        out = call(server, "delete_session", {
+            "project": PROJECT, "author": AUTHOR, "user": BOB,
+        })
+        assert out["success"] is True
+        snap = _session_snapshot(store)
+        assert _key(BOB) not in snap
+        assert _key(DEFAULT_USER) in snap
+
+    def test_get_identity_reads_bobs(self, server, store):
+        store.save_identity(Identity(
+            identity_name="Fermi", user=BOB, independence_class="main-chain",
+        ))
+        out = call(server, "get_identity", {"identity_name": "Fermi", "user": BOB})
+        assert out["found"] is True
+        assert out["identity"]["user"] == BOB
+
+    def test_upsert_identity_writes_under_bob(self, server, store):
+        out = call(server, "upsert_identity", {
+            "identity_name": "Fermi", "independence_class": "main-chain",
+            "allowed_roles": ["proposer"], "user": BOB,
+        })
+        assert out["success"] is True
+        assert store.get_identity(BOB, "Fermi") is not None
+        assert store.get_identity(DEFAULT_USER, "Fermi") is None
+
+    @pytest.mark.parametrize("tool, args", [
+        ("update_task_status", {"task_id": "T1", "status": "done"}),
+        ("add_task", {"phase": "P", "task_id": "T1", "name": "n"}),
+        ("get_task", {"task_id": "T1"}),
+        ("delete_task", {"task_id": "T1"}),
+        ("update_task", {"task_id": "T1"}),
+    ])
+    def test_task_tools_pass_bob(self, server, tool, args):
+        progress = MagicMock()
+        server._progress_tools = progress
+        server._dispatch_tool_sync(tool, {**args, "user": BOB})
+        method = getattr(progress, tool)
+        assert method.call_count == 1
+        assert method.call_args.kwargs["user"] == BOB
+
+
+class TestListContextAuthorsIgnoresUser:
+    def test_output_same_with_and_without_user(self, server):
+        without = call(server, "list_context_authors", {"project": PROJECT})
+        with_bob = call(server, "list_context_authors", {"project": PROJECT, "user": BOB})
+        for out in (without, with_bob):
+            for a in out["authors"]:
+                a.pop("updated_at", None)
+        assert with_bob == without
+        assert {a["user"] for a in without["authors"]} == {DEFAULT_USER, BOB}
+
+
+class TestDeleteKnowledgeFailsOnNetwork:
+    """At d3688d5 every MCP delete_knowledge failed before reaching the tool."""
+
+    def test_refused_and_tool_not_called(self, server):
+        knowledge = MagicMock()
+        server._knowledge_tools = knowledge
+        out = call(server, "delete_knowledge", {"knowledge_id": "k1", "user": BOB})
+        assert out["success"] is False
+        assert knowledge.method_calls == []
