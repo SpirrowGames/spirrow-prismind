@@ -157,7 +157,12 @@ class MockRAGClient(RAGClient):
         doc_id: str,
         collection: Optional[str] = None,
     ) -> RAGLookupResult:
-        """Read a document by ID; the in-memory store always answers."""
+        """Read a document by ID; the in-memory store always answers.
+
+        An empty or non-string id is refused, as the real client does.
+        """
+        if not isinstance(doc_id, str) or not doc_id:
+            return RAGLookupResult(success=False, message="document id is empty")
         return RAGLookupResult(
             success=True, document=self.get_document(doc_id, collection)
         )

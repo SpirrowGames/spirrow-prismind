@@ -20,9 +20,41 @@ from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
 
-# The ``type`` metadata of a row get_knowledge returns: a knowledge row, or a
-# legacy row written before rows carried a type (absent or empty).
-KNOWLEDGE_RECORD_TYPES = frozenset({"knowledge", "", None})
+# Every knowledge id, new (``_new_knowledge_id``) or legacy
+# (``knowledge:{timestamp}``), starts with this.
+KNOWLEDGE_ID_PREFIX = "knowledge:"
+
+KNOWLEDGE_ELIGIBLE = "eligible"
+KNOWLEDGE_NOT_KNOWLEDGE = "not_knowledge"
+KNOWLEDGE_MALFORMED = "malformed"
+
+
+def knowledge_eligibility(doc_id: str, metadata: object) -> str:
+    """Whether a RAG row may be read or deleted as a knowledge entry.
+
+    The collection also holds project_config and catalog rows. A row is
+    eligible only on positive evidence: ``type`` is ``"knowledge"``, or the
+    row is untyped (no metadata, no ``type``, or ``""``) and its id is a
+    knowledge id (``knowledge:...``) -- the legacy rows written before rows
+    carried a type. Any other string type, or an untyped row under another
+    id, is ``not_knowledge``. Metadata that is not a mapping, or a ``type``
+    that is neither a string nor null, is ``malformed``.
+    Pinned by tests/test_knowledge_get_and_delete_guard.py::TestEligibility.
+    """
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        return KNOWLEDGE_MALFORMED
+    doc_type = metadata.get("type")
+    if doc_type is not None and not isinstance(doc_type, str):
+        return KNOWLEDGE_MALFORMED
+    if doc_type == "knowledge":
+        return KNOWLEDGE_ELIGIBLE
+    if doc_type in (None, "") and isinstance(doc_id, str) and doc_id.startswith(
+        KNOWLEDGE_ID_PREFIX
+    ):
+        return KNOWLEDGE_ELIGIBLE
+    return KNOWLEDGE_NOT_KNOWLEDGE
 
 
 def _parse_tags(value) -> list[str]:
@@ -734,14 +766,19 @@ class KnowledgeTools:
             )
 
         meta = doc.metadata or {}
-        # The collection also holds project_config and catalog rows, which
-        # are not knowledge. Only a knowledge row, or a legacy row written
-        # before rows carried a type, is returned; any other id is answered
-        # as "not found", so this tool cannot read another kind of record.
-        # Pinned by tests/test_knowledge_get_and_delete_guard.py::
-        # TestGetKnowledge::test_other_record_types_are_not_found.
-        doc_type = meta.get("type")
-        if doc_type not in KNOWLEDGE_RECORD_TYPES:
+        # Only a row knowledge_eligibility accepts is returned: any other
+        # row is "not found" and a malformed one is a failure, and neither
+        # carries the row's content. Pinned by
+        # tests/test_knowledge_get_and_delete_guard.py::TestGetKnowledge::
+        # test_other_record_types_are_not_found and
+        # test_malformed_type_is_a_failure_without_content.
+        eligibility = knowledge_eligibility(doc.doc_id, doc.metadata)
+        if eligibility == KNOWLEDGE_MALFORMED:
+            return GetKnowledgeResult(
+                success=False,
+                message=f"知見を読めませんでした: 記録の type が不正です: {knowledge_id}",
+            )
+        if eligibility != KNOWLEDGE_ELIGIBLE:
             return GetKnowledgeResult(
                 success=True,
                 found=False,
@@ -777,14 +814,26 @@ class KnowledgeTools:
             project: Project name for verification (optional safety check)
             user: User ID
             category: Category for verification (optional safety check).
-                When given, an entry whose category differs is not deleted.
-                Callers that pass a user-supplied id use it so the id alone
-                cannot reach a catalog row or another kind of record.
+                When given, the row must also be a knowledge entry
+                (:func:`knowledge_eligibility`, the rule get_knowledge
+                uses) and its category must equal ``category``; an empty
+                string is refused, not read as "no check". Callers that pass
+                a user-supplied id use it so the id alone cannot reach a
+                catalog row or another kind of record. Pinned by
+                tests/test_knowledge_get_and_delete_guard.py::
+                TestDeleteCategoryCheck.
 
         Returns:
             DeleteKnowledgeResult
         """
         user = user or self.user_name
+
+        if category is not None and (not isinstance(category, str) or not category):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message="category を指定するときは空でない文字列にしてください。",
+            )
 
         # Check if RAG is available
         if not self.rag.is_available:
@@ -807,8 +856,19 @@ class KnowledgeTools:
         doc_project = doc.metadata.get("project", "") if doc.metadata else ""
         doc_category = doc.metadata.get("category", "") if doc.metadata else ""
 
+        # With a category guard, only a knowledge entry may be deleted.
+        if category is not None and (
+            knowledge_eligibility(knowledge_id, doc.metadata) != KNOWLEDGE_ELIGIBLE
+        ):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message=f"知見ではない記録は削除できません: {knowledge_id}",
+            )
+
         # Verify category if specified (safety check). Unlike the project
-        # check below, an entry without a category does not pass.
+        # check below, an entry without a category does not pass: category
+        # is non-empty here, so a missing category ("") never equals it.
         if category is not None and doc_category != category:
             return DeleteKnowledgeResult(
                 success=False,

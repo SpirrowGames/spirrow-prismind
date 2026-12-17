@@ -156,3 +156,45 @@ def test_empty_id_is_refused_without_a_request(doc_id):
     result = client.lookup_document(doc_id)
     assert result.success is False
     assert requests == []
+
+
+# --- the lookup as get_knowledge sees it (prismind#58 gate round 1) ---
+
+SECRET = "private configuration"
+
+
+@pytest.mark.parametrize("body", [
+    {"documents": [SECRET], "metadatas": [{"type": "project_config"}]},
+    {"ids": None, "documents": [SECRET]},
+    {"ids": [], "documents": [SECRET]},
+    {"ids": ["project:other"], "documents": [SECRET]},
+    {"ids": [DOC_ID, "x"], "documents": [SECRET, SECRET]},
+    {"ids": [DOC_ID], "documents": [SECRET], "metadatas": [SECRET]},
+])
+def test_malformed_reply_never_carries_its_content_to_get_knowledge(body):
+    from spirrow_prismind.tools.knowledge_tools import KnowledgeTools
+
+    client, _ = _client(_json(body))
+    assert SECRET not in client.lookup_document(DOC_ID).message
+
+    tools = KnowledgeTools(rag_client=client, project_tools=None)
+    result = tools.get_knowledge(DOC_ID)
+    assert result.success is False
+    assert result.knowledge is None
+    assert SECRET not in result.message
+
+
+@pytest.mark.parametrize("reply_meta", [{}, {"metadatas": [None]}, {"metadatas": [{}]}])
+def test_untyped_reply_for_a_non_knowledge_id_is_not_returned(reply_meta):
+    from spirrow_prismind.tools.knowledge_tools import KnowledgeTools
+
+    doc_id = "project:secret"
+    client, _ = _client(_json({"ids": [doc_id], "documents": [SECRET], **reply_meta}))
+    tools = KnowledgeTools(rag_client=client, project_tools=None)
+
+    result = tools.get_knowledge(doc_id)
+
+    assert result.success is True
+    assert result.found is False
+    assert result.knowledge is None
+    assert SECRET not in result.message

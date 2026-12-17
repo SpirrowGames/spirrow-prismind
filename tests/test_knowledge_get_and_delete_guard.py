@@ -15,6 +15,7 @@ import pytest
 from spirrow_prismind.integrations.rag_client import RAGDocument, RAGLookupResult
 from spirrow_prismind.models import DeleteKnowledgeResult
 from spirrow_prismind.server import TOOLS, PrismindServer
+from spirrow_prismind.tools.knowledge_tools import knowledge_eligibility
 
 VOXEL = "voxel-mesh-inspection"
 
@@ -110,6 +111,37 @@ class TestGetKnowledge:
         assert result.knowledge is None
         assert "config body" not in result.message
 
+    @pytest.mark.parametrize("meta", [{}, {"type": ""}, {"category": "x"}])
+    def test_untyped_row_under_another_id_is_not_found(
+        self, knowledge_tools, mock_rag_client, meta
+    ):
+        row = RAGDocument(doc_id="project:secret", content="config body", metadata=meta)
+        with patch.object(
+            mock_rag_client, "lookup_document",
+            return_value=RAGLookupResult(success=True, document=row),
+        ):
+            result = knowledge_tools.get_knowledge("project:secret")
+        assert result.found is False
+        assert result.knowledge is None
+        assert "config body" not in result.message
+
+    @pytest.mark.parametrize("bad_type", [[], {}, 3, ["knowledge"]])
+    def test_malformed_type_is_a_failure_without_content(
+        self, knowledge_tools, mock_rag_client, bad_type
+    ):
+        row = RAGDocument(
+            doc_id="knowledge:abc", content="secret body", metadata={"type": bad_type}
+        )
+        with patch.object(
+            mock_rag_client, "lookup_document",
+            return_value=RAGLookupResult(success=True, document=row),
+        ):
+            result = knowledge_tools.get_knowledge("knowledge:abc")
+        assert result.success is False
+        assert result.found is False
+        assert result.knowledge is None
+        assert "secret body" not in result.message
+
     @pytest.mark.parametrize("meta", [{"type": "knowledge"}, {"type": ""}, {}])
     def test_knowledge_and_legacy_untyped_rows_are_found(
         self, knowledge_tools, mock_rag_client, meta
@@ -122,6 +154,28 @@ class TestGetKnowledge:
             result = knowledge_tools.get_knowledge("knowledge:old")
         assert result.found is True
         assert result.knowledge.content == "old body"
+
+
+class TestEligibility:
+    @pytest.mark.parametrize("doc_id, meta, expected", [
+        ("knowledge:a", {"type": "knowledge"}, "eligible"),
+        ("other:a", {"type": "knowledge"}, "eligible"),
+        ("knowledge:a", None, "eligible"),
+        ("knowledge:a", {}, "eligible"),
+        ("knowledge:a", {"type": ""}, "eligible"),
+        ("knowledge:a", {"type": None}, "eligible"),
+        ("project:a", None, "not_knowledge"),
+        ("project:a", {}, "not_knowledge"),
+        ("project:a", {"type": ""}, "not_knowledge"),
+        ("knowledge:a", {"type": "catalog"}, "not_knowledge"),
+        ("knowledge:a", {"type": "project_config"}, "not_knowledge"),
+        ("knowledge:a", {"type": []}, "malformed"),
+        ("knowledge:a", {"type": {}}, "malformed"),
+        ("knowledge:a", {"type": 1}, "malformed"),
+        ("knowledge:a", ["not a mapping"], "malformed"),
+    ])
+    def test_rule(self, doc_id, meta, expected):
+        assert knowledge_eligibility(doc_id, meta) == expected
 
 
 class TestDeleteKnowledgeResultFields:
@@ -183,6 +237,38 @@ class TestDeleteCategoryCheck:
         assert result.success is False
         assert mock_rag_client.get_document("doc_1") is not None
 
+    @pytest.mark.parametrize("doc_type", ["catalog", "project_config"])
+    def test_non_knowledge_row_with_matching_category_and_project_is_kept(
+        self, knowledge_tools, mock_rag_client, doc_type
+    ):
+        mock_rag_client.add_document(
+            "catalog:p:doc", "row",
+            {"type": doc_type, "category": "decision", "project": "p"},
+        )
+        result = knowledge_tools.delete_knowledge(
+            "catalog:p:doc", project="p", category="decision"
+        )
+        assert result.success is False
+        assert result.rag_deleted is False
+        assert mock_rag_client.get_document("catalog:p:doc") is not None
+
+    def test_untyped_row_outside_knowledge_ids_is_kept(
+        self, knowledge_tools, mock_rag_client
+    ):
+        mock_rag_client.add_document("doc_2", "raw", {"category": VOXEL})
+        result = knowledge_tools.delete_knowledge("doc_2", category=VOXEL)
+        assert result.success is False
+        assert mock_rag_client.get_document("doc_2") is not None
+
+    def test_empty_category_is_refused_even_for_an_uncategorised_entry(
+        self, knowledge_tools, mock_rag_client
+    ):
+        mock_rag_client.add_document("knowledge:legacy", "raw", {"tags": ""})
+        result = knowledge_tools.delete_knowledge("knowledge:legacy", category="")
+        assert result.success is False
+        assert result.rag_deleted is False
+        assert mock_rag_client.get_document("knowledge:legacy") is not None
+
     def test_without_category_behaves_as_before(
         self, knowledge_tools, project_tools, mock_rag_client
     ):
@@ -218,42 +304,6 @@ class TestDispatch:
         # the MCP tool is refused (REFUSED_TOOLS); its schema advertises no
         # new parameter until T-prismind-delete-knowledge-restoration
         assert "category" not in _schema("delete_knowledge")["properties"]
-
-    @pytest.mark.skip(reason=(
-        "delete_knowledge is refused on every transport (REFUSED_TOOLS, #54 r8 B21) "
-        "pending T-prismind-delete-knowledge-restoration; re-enable with it"
-    ))
-    def test_delete_forwards_category(self):
-        server, knowledge = _server_with_mock_knowledge()
-        knowledge.delete_knowledge.return_value = MagicMock(
-            success=True, knowledge_id="k1", project="p", category=VOXEL,
-            rag_deleted=True, cache_cleared=False, message="ok",
-        )
-
-        out = asyncio.run(server._dispatch_tool(
-            "delete_knowledge",
-            {"knowledge_id": "k1", "project": "p", "category": VOXEL},
-        ))
-
-        assert knowledge.delete_knowledge.call_args.kwargs["category"] == VOXEL
-        assert out["category"] == VOXEL
-
-    @pytest.mark.skip(reason=(
-        "delete_knowledge is refused on every transport (REFUSED_TOOLS, #54 r8 B21) "
-        "pending T-prismind-delete-knowledge-restoration; re-enable with it"
-    ))
-    def test_delete_with_empty_category_means_no_check(self):
-        server, knowledge = _server_with_mock_knowledge()
-        knowledge.delete_knowledge.return_value = MagicMock(
-            success=True, knowledge_id="k1", project="", category="",
-            rag_deleted=True, cache_cleared=False, message="ok",
-        )
-
-        asyncio.run(server._dispatch_tool(
-            "delete_knowledge", {"knowledge_id": "k1", "category": ""}
-        ))
-
-        assert knowledge.delete_knowledge.call_args.kwargs["category"] is None
 
     def test_get_knowledge_response_shape(self, knowledge_tools, project_tools):
         _setup(project_tools)
@@ -292,20 +342,17 @@ class TestDispatch:
         }
 
 
-class TestDeleteDispatchRegression:
-    """delete_knowledge's dispatch read an undefined ``user`` (since dadae15,
-    2026-02-04), so every MCP call answered ``name 'user' is not defined``
-    and nothing was ever deleted. Measured on the live server 2026-12-10
-    with a nonexistent id."""
+class TestDeleteDispatchRefused:
+    """delete_knowledge's MCP dispatch stays refused (REFUSED_TOOLS, #54 r8
+    B21) until T-prismind-delete-knowledge-restoration; tests of a working
+    dispatch belong with that restoration."""
 
-    @pytest.mark.skip(reason=(
-        "delete_knowledge is refused on every transport (REFUSED_TOOLS, #54 r8 B21) "
-        "pending T-prismind-delete-knowledge-restoration; re-enable with it"
-    ))
-    def test_delete_runs_through_dispatch(self, knowledge_tools, project_tools):
+    def test_delete_is_refused_and_nothing_is_deleted(
+        self, knowledge_tools, project_tools, mock_rag_client
+    ):
         _setup(project_tools)
         added = knowledge_tools.add_knowledge(
-            content="to be deleted", category=VOXEL, project="spirrow-voxelworld"
+            content="kept", category=VOXEL, project="spirrow-voxelworld"
         )
         server, _ = _server_with_mock_knowledge()
         server._knowledge_tools = knowledge_tools
@@ -315,6 +362,6 @@ class TestDeleteDispatchRegression:
             {"knowledge_id": added.knowledge_id, "category": VOXEL},
         ))
 
-        assert "error" not in out
-        assert out["success"] is True
-        assert out["rag_deleted"] is True
+        assert out["success"] is False
+        assert out["error"] == "tool_not_available"
+        assert mock_rag_client.get_document(added.knowledge_id) is not None

@@ -90,7 +90,7 @@ class GetKnowledgeResult:
     success: bool
     found: bool = False
     knowledge: Optional[KnowledgeEntry] = None
-    doc_type: str = ""  # metadata "type" ("knowledge", "catalog", ...); "" if absent
+    doc_type: str = ""  # metadata "type" of the returned row: "knowledge", or "" for a legacy untyped row
     message: str = ""
 
 

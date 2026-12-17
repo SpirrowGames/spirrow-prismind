@@ -529,7 +529,8 @@ class RAGClient:
         ids = result.get("ids") if isinstance(result, dict) else None
         if not isinstance(ids, list):
             return RAGLookupResult(
-                success=False, message=f"reply has no id list: {str(result)[:200]}"
+                # fixed text: the reply may carry a document's content
+                success=False, message="reply has no id list"
             )
         documents = result.get("documents")
         metadatas = result.get("metadatas")
@@ -547,7 +548,7 @@ class RAGClient:
             )
         if ids[0] != doc_id:
             return RAGLookupResult(
-                success=False, message=f"asked for {doc_id!r}, reply is for {ids[0]!r}"
+                success=False, message=f"asked for {doc_id!r}, reply is for another id"
             )
         if (
             not isinstance(documents, list)
