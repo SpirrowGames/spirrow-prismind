@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -396,9 +397,85 @@ class TestPrivilegeBits:
         assert list(tmp_path.iterdir()) == []
 
 
+class TestWindowsSecurityStubbed:
+    """The Windows permission comparison, with the descriptor read stubbed.
+
+    Runs on every platform: ``_IS_WINDOWS`` is forced on and
+    ``_windows_security`` returns a chosen SDDL string per file.
+    """
+
+    INHERITED = "O:S-1-5-21-1D:AI(A;ID;FA;;;SY)(A;ID;FA;;;S-1-5-21-1)"
+    PROTECTED_EMPTY = "O:S-1-5-21-1D:PAI"
+
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        monkeypatch.setattr(dl, "_IS_WINDOWS", True)
+        table = {}
+
+        def security(path):
+            path = Path(path)
+            if path.name in table:
+                return table[path.name]
+            return self.INHERITED  # a fresh temp file: the directory's
+
+        monkeypatch.setattr(dl, "_windows_security", security)
+        return table
+
+    def test_protected_dacl_without_any_ace_is_refused(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        windows["doc.md"] = self.PROTECTED_EMPTY
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_omitting_owner_of_does_not_skip_the_check(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        windows["doc.md"] = self.PROTECTED_EMPTY
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, doc.name, b"new\n")
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_equal_permissions_are_replaced(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n")
+        dl.replace_file(tmp, doc)
+        assert doc.read_bytes() == b"new\n"
+
+    def test_a_new_document_needs_no_check(self, tmp_path, windows):
+        tmp = dl.write_temp(tmp_path, "new.md", b"new\n")
+        dl.replace_file(tmp, tmp_path / "new.md")
+        assert (tmp_path / "new.md").read_bytes() == b"new\n"
+
+    def test_replace_file_checks_again(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n")
+        windows["doc.md"] = self.PROTECTED_EMPTY  # changed after the write
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.replace_file(tmp, doc)
+        assert doc.read_bytes() == b"old\n"
+
+    def test_unreadable_permissions_refuse(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(dl, "_IS_WINDOWS", True)
+
+        def fail(path):
+            raise PermissionError(errno.EPERM, "cannot read the file's permissions")
+
+        monkeypatch.setattr(dl, "_windows_security", fail)
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        with pytest.raises(PermissionError, match="cannot read"):
+            dl.write_temp(tmp_path, doc.name, b"new\n")
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md"]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DACLs")
 class TestWindowsDacl:
-    """A document with its own permissions is not replaced on Windows."""
+    """Real NTFS descriptors: only a document whose permissions equal a new
+    sibling's is replaced."""
 
     @staticmethod
     def _icacls(path, *args):
@@ -407,24 +484,47 @@ class TestWindowsDacl:
         subprocess.run(["icacls", str(path), *args], check=True,
                        capture_output=True)
 
-    def _doc(self, tmp_path):
-        doc = tmp_path / "doc.md"
+    def _doc(self, directory):
+        doc = directory / "doc.md"
         doc.write_bytes(b"restricted\n")
         return doc
 
     def test_inherited_permissions_are_replaced(self, tmp_path):
         doc = self._doc(tmp_path)
         tmp = dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
-        assert tmp.read_bytes() == b"new\n"
+        dl.replace_file(tmp, doc)
+        assert doc.read_bytes() == b"new\n"
 
-    @pytest.mark.parametrize("how", [
-        ("/inheritance:r", "/grant:r"),  # protected DACL
-        ("/grant",),                     # one explicit ACE added
-    ])
-    def test_own_permissions_are_refused(self, tmp_path, how):
+    @pytest.mark.parametrize("owner_given", [True, False])
+    def test_explicit_ace_is_refused(self, tmp_path, owner_given):
         doc = self._doc(tmp_path)
-        user = os.environ["USERNAME"] + ":F"
-        self._icacls(doc, *how[:-1], how[-1], user)
-        with pytest.raises(PermissionError, match="own"):
-            dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
+        self._icacls(doc, "/grant", os.environ["USERNAME"] + ":F")
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", 0o644,
+                          owner_of=doc if owner_given else None)
         assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_protected_dacl_without_any_ace_is_refused(self, tmp_path):
+        doc = self._doc(tmp_path)
+        # Drops every inherited ACE: an empty, protected DACL.
+        self._icacls(doc, "/inheritance:r")
+        try:
+            with pytest.raises(PermissionError, match="permissions"):
+                dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]
+        finally:
+            self._icacls(doc, "/reset")
+
+    def test_inherited_aces_from_another_directory_are_refused(self, tmp_path):
+        narrow = tmp_path / "narrow"
+        wide = tmp_path / "wide"
+        narrow.mkdir()
+        wide.mkdir()
+        self._icacls(narrow, "/inheritance:r", "/grant:r",
+                     os.environ["USERNAME"] + ":(OI)(CI)F")
+        doc = self._doc(narrow)
+        moved = wide / doc.name
+        os.rename(doc, moved)  # same volume: keeps its "inherited" ACEs
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(wide, moved.name, b"new\n", 0o644, owner_of=moved)
+        assert sorted(p.name for p in wide.iterdir()) == ["doc.md"]
