@@ -541,8 +541,11 @@ def write_temp(
 
     On Windows, the empty temp file's owner and DACL are compared, before
     any content is written, with those of ``directory / target_name``
-    whenever it exists, and also with ``owner_of``'s when that names
-    another file (which must exist); a difference, or a lookup that fails
+    whenever it exists, and also with ``owner_of``'s whenever it is given
+    (it must exist; it is checked on its own even when it names the
+    destination, pinned by ``tests/test_doc_lock_safety.py::
+    TestWindowsSecurityStubbed::test_case_distinct_owner_of_is_checked``);
+    a difference, or a lookup that fails
     for any reason but absence, is refused with ``PermissionError``
     (:func:`_require_same_windows_security`, :func:`_exists_for_security`).
     """
@@ -552,14 +555,17 @@ def write_temp(
             f"refusing to replace a setuid/setgid file (mode {mode:o})",
         )
     # Windows: every file whose permissions the replacement must equal --
-    # the actual destination whenever it exists, and a separately named
-    # ``owner_of``, which must exist.
+    # the actual destination whenever it exists, and any ``owner_of``,
+    # which must exist.
     must_match: list[Path] = []
     if _IS_WINDOWS:
         destination = directory / target_name
         if _exists_for_security(destination):
             must_match.append(destination)
-        if owner_of is not None and owner_of != destination:
+        # Checked on its own even when it looks like the destination:
+        # Windows path equality folds case, which a case-sensitive
+        # directory does not.
+        if owner_of is not None:
             if not _exists_for_security(owner_of):
                 raise PermissionError(
                     errno.EPERM,

@@ -507,6 +507,18 @@ class TestWindowsSecurityStubbed:
             dl.write_temp(tmp_path, "new.md", b"new\n", owner_of=source)
         assert sorted(x.name for x in tmp_path.iterdir()) == ["source.md"]
 
+    def test_case_distinct_owner_of_is_checked(self, tmp_path, windows):
+        # A case-sensitive directory may hold a restricted ``Report.md`` and
+        # a permissive ``report.md``; Windows path equality folds case, so
+        # the source must not be skipped as "the destination".
+        source = tmp_path / "Report.md"
+        source.write_bytes(b"secret\n")
+        windows["Report.md"] = self.PROTECTED_EMPTY
+        windows["report.md"] = self.INHERITED
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, "report.md", b"secret\n", owner_of=source)
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["Report.md"]
+
     def test_missing_owner_of_refuses(self, tmp_path, windows):
         doc = tmp_path / "doc.md"
         doc.write_bytes(b"old\n")
