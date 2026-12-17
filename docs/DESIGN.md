@@ -1270,6 +1270,31 @@ class KnowledgeEntry:
 
 ---
 
+## 条件付き書き込み（filesystem store, R3）
+
+出どころは spirrow-prismind/T-prismind-conditional-write-and-sources-index（設計は msg-216・msg-218・msg-220・msg-222・msg-224）です。実装は `integrations/filesystem_document_store.py` と `integrations/doc_lock.py` にあります。
+
+- **revision**：`"sha256:" + hex(sha256(ファイルの生バイト列))` です。frontmatter と本文の両方を含みます。`get_document` / `read` / `scan` は、ファイルを 1 回だけ読んだバイト列から本文・frontmatter・revision を作ります。Google store の revision は常に `None` で、`expected_revision` と `frontmatter` の指定は何も書かずに断ります（`ConditionalWriteUnsupported`）。
+- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `$SPIRROW_PRISMIND_LOCK_DIR`（絶対パス）に置き、未設定なら `<tempdir>/spirrow-prismind-locks/` に置きます。プロセス間の排他が成り立つのは、同じロックディレクトリを同じファイルシステム上で解決し、文書を同じパスで見ているプロセスの間だけです。`TMPDIR` が違う、または systemd の `PrivateTmp=` で `/tmp` が分かれていると、別のロックファイルを取ってしまいます。そのため、同じ docs ツリーに書くプロセス（MCP サーバ、sync ジョブ）は、`<tempdir>` を共有していると分かっている場合を除き、すべて同じ `SPIRROW_PRISMIND_LOCK_DIR` を設定してください。POSIX では、このディレクトリはサービスの uid だけのものでなければなりません（0o700 で作る。既にあるものは、symlink でない・所有者が実効 uid であることを確かめ、広ければ 0o700 に狭める。満たさなければ `LockDirUnsafe` で書き込みを断る）。ロックファイルは symlink をたどらずに開き、実効 uid の通常ファイルであることを確かめます。同じ docs ツリーに書くプロセスは、すべて同じユーザーで動かしてください。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
+- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの tmp に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。lock の中で読んだバイト列から id を求め（索引と同じ規則）、頼まれた id と違えば、同じ名前に別の文書が来ているので `DocumentNotFound` で失敗させます（更新・アーカイブ・完全削除・移動のすべて）。書き込み権限の無いファイル（`0o444` など）は置き換えずに `PermissionError` で断ります。`os.replace` の直前にも、対象がまだ書き込めること、POSIX では mode・所有者・グループが tmp と同じで ACL が無いことを確かめ、tmp を用意した後に変わっていれば `PermissionError` で断ります（置き換えで元の設定に戻してしまわないため）。アーカイブも同じ手順（読み直しと最後の検査を含む）で置き換えます。置き換えるファイルの所有者とグループは、内容を書く前に tmp へ引き継ぎます。引き継げないとき（別ユーザーのファイル、サービスが属していないグループ）や POSIX ACL があるときは、書かずに `PermissionError` で断ります。tmp の名前は `.<文書名の sha256 の先頭 16 桁>.<16 桁の乱数>.tmp`（文書名によらず 38 バイト）です。1 時間より古い同じ文書の tmp（この形と完全に一致するものだけ）は、その文書の更新かアーカイブが置き換えに成功した後に消します。新規作成と移動は掃除しません。
+- **新規作成**：書き切った tmp を上書き禁止の `os.link` で公開します。名前が埋まっていれば `DocumentAlreadyExists` を投げます。同じ相対パスの canonical 文書がある場合も同じです。
+- **移動**（段階 2b-1。段階 2b-2 で新しい `move` に置き換わります）：同じホスト、同じロックディレクトリで `doc_lock` の規約に参加する `write`、`archive`、`move` は、取得対象のロックキーが重なる場合、そのキーを保持する処理区間を相互排他で実行します。`move` は移動元と移動先の両方のロックを保持して存在確認と `rename` を実行します。キーが重ならない操作は同時に実行され得ます。ロックを取る前の処理も、キーが重なる操作の間で並行し得ます。移動元と移動先のロックキーが同じになる `move` は、ロックを取る前に拒否します。ロックの中で、移動元のバイト列が頼まれた id の文書であることを確かめ（違えば、または無くなっていれば `DocumentNotFound`）、frontmatter に `id` が無く移動先で仮の id が変わる文書の `move` は拒否します。ロックの中で確認した時点で移動先に既にあるディレクトリエントリ（リンク先の無いシンボリックリンクを含む。`lstat` で確かめます）への `move` は拒否します。約束しないこと：ロックの中で確認した後に、規約に参加していない外部のエディタが移動先を作った場合、POSIX の `rename` はそれを上書きし得ます。同じく、確認の後に規約の外で移動元が差し替えられても検出しません。差し替えの検出と上書きしない公開の手段は、この段階の `move` にはまだありません。
+
+保証の範囲（msg-222、保証 1 は msg-224 の文）。保証の文はここだけに置きます。`FilesystemDocumentStore.write` の docstring はここを指すだけです：
+
+1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと `os.replace` 直前の読み直しのどちらでも）が `expected_revision` と違えば、`RevisionMismatch` で失敗し、何も書きません。同じ revision をもとにした更新が競合したときは、先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が保たれていれば、後の更新は失敗します。先の更新が同じバイト列を書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合（ABA）は、ハッシュが同じなので後の更新も成功します。
+2. 無条件の更新：`expected_revision` の無い更新は、lock の順番に従って実行され、先の更新を上書きしえます。条件付き更新が先に終わっていた場合も、その後に来た無条件の更新は成功しえます。
+3. lock を取らない直接の保存（外部のエディタなど）：比べる対象は保存したという操作ではなく、観測したバイト列です。
+   - lock の中の最初の読み取りか、`os.replace` の直前の読み直しで、`expected_revision` と違うバイト列が見えれば conflict になり、何も書きません。
+   - 同じバイト列で保存し直した場合と、いったん変えてから元のバイト列に戻した場合は、内容のハッシュでは見分けられないので、conflict にはなりません。
+   - 直前の読み直しから `os.replace` までの間に保存された版は、上書きされえます。
+4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです（上書き禁止の link で公開します）。
+5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・frontmatter・revision は 1 回だけ読んだバイト列から作ります。外部のエディタがファイルをその場で書き換えている最中の読み取りは、この保証の外です。
+
+MCP の口（予定。ここに書いた store の契約を MCP から使えるようにするのは段階 2c の PR #60 で、この段階ではまだ使えません）：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。条件付きの更新と移動を同時に指定すると `update_document` が断ります。
+
+---
+
 ## 今後のTODO
 
 - [x] Prismindのツール設計
