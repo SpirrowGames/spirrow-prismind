@@ -13,6 +13,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 from .document_store import (
+    ConditionalWriteUnsupported,
     DocumentNotFound,
     DocumentStore,
     DocumentStoreError,
@@ -187,14 +188,34 @@ class GoogleDocumentStore(DocumentStore):
             frontmatter={},
         )
 
-    def write(self, doc_id: str, content: str, *, append: bool = False) -> None:
+    def write(
+        self,
+        doc_id: str,
+        content: Optional[str],
+        *,
+        append: bool = False,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
         """Rewrite a document body, branching on its mimeType.
 
         Native Google Docs go through the Docs API (structured body).
         Non-native text files (text/markdown, text/plain, ...) are rejected
         by the Docs API with HTTP 400 and must be replaced via a Drive
         media upload, which keeps the same fileId.
+
+        Conditional writes and frontmatter replacement are refused with
+        :class:`ConditionalWriteUnsupported` before any API call: Drive gives
+        this store no revision over the bytes and no frontmatter to replace
+        (pinned by ``tests/test_google_document_store.py::
+        TestConditionalWriteRefused``).
         """
+        if expected_revision is not None:
+            raise ConditionalWriteUnsupported(doc_id, "expected_revision")
+        if frontmatter is not None:
+            raise ConditionalWriteUnsupported(doc_id, "frontmatter")
+        if content is None:
+            return None
         try:
             file_mime = self.drive.get_file_info(doc_id).mime_type
         except Exception as e:
@@ -211,7 +232,7 @@ class GoogleDocumentStore(DocumentStore):
                 self.docs.append_text(doc_id, content)
             else:
                 self.docs.replace_all_text(doc_id, content)
-            return
+            return None
 
         if file_mime.startswith(NATIVE_MIME_PREFIX):
             # Another Google-native type (Sheets/Slides/...). Fail before
@@ -235,6 +256,7 @@ class GoogleDocumentStore(DocumentStore):
             new_content = content
 
         self.drive.update_file_content(doc_id, new_content, mime_type=file_mime)
+        return None
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
         target_folder_id = self._resolve_folder_id(project_id, folder_path)
