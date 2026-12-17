@@ -621,8 +621,14 @@ _SOURCE_MATCH_FIELDS: dict[str, tuple[str, ...]] = {
 # enum, validation and indexing cannot drift apart.
 SOURCE_KINDS: tuple[str, ...] = tuple(_SOURCE_MATCH_FIELDS)
 
-# matched_by values, in the fixed order they are reported in.
-MATCHED_BY_ORDER: tuple[str, ...] = ("citation", "decides")
+# matched_by values, in the fixed order they are reported in. ``decides``
+# is not one of them: a page's frontmatter (decides included) is not
+# returned to the reader of its body (get_document returns the body only),
+# so a match through decides would tell a caller what the page does not
+# show it (ruling msg-2878 via msg-504; narrowed in
+# T-prismind-memory-server-url-hits-mcp-proxy msg-569).
+# Pinned by tests/test_doc_links_sources.py::TestDecidesDoNotAffectLookup.
+MATCHED_BY_ORDER: tuple[str, ...] = ("citation",)
 
 
 @dataclass
@@ -641,8 +647,6 @@ class SourceRef:
     ingested: Optional[str] = None
     # msgs cited in the body as ``<key>#msg-N``; empty when key is repeated
     cited_msgs: frozenset[str] = frozenset()
-    # string ``decides[].msg`` and ``decides[].context`` of this item only
-    decide_msgs: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -663,22 +667,6 @@ def _ingested_text(value: Any) -> Optional[str]:
     if isinstance(value, str):
         return value
     return None
-
-
-def _decide_msgs(item: dict[str, Any]) -> frozenset[str]:
-    out: set[str] = set()
-    decides = item.get("decides")
-    if not isinstance(decides, list):
-        return frozenset()
-    for el in decides:
-        if not isinstance(el, dict):
-            continue
-        if isinstance(el.get("msg"), str):
-            out.add(el["msg"])
-        ctx = el.get("context")
-        if isinstance(ctx, list):
-            out.update(c for c in ctx if isinstance(c, str))
-    return frozenset(out)
 
 
 def source_refs(
@@ -764,7 +752,6 @@ def source_refs(
             lm = item.get("last_msg_id")
             ref.last_msg_id = lm if isinstance(lm, str) else None
             ref.cited_msgs = frozenset(cited.get(key, ()))
-            ref.decide_msgs = _decide_msgs(item)
         else:
             ref.knowledge_id = item["id"]
         refs.append(ref)
@@ -858,11 +845,12 @@ def find_by_source(
     ``last_msg_id`` for a thread, sorted by doc_id, key, then position.
 
     With ``msg_id`` (thread only) an item matches only through
-    ``citation`` (a body ``<key>#msg-N`` of that page, key not repeated) or
-    ``decides`` (that item's own ``decides[].msg`` / ``decides[].context``);
-    ``matched_by`` lists the routes in the order citation, decides, and an
-    item with neither is left out. ``last_msg_id`` alone never matches.
-    Without ``msg_id``, and for knowledge, ``matched_by`` is ``[]``.
+    ``citation``: a body ``<key>#msg-N`` of that page, key not repeated.
+    ``matched_by`` is then ``["citation"]``, and an item without such a
+    citation is left out. ``decides`` is never read here, so it changes
+    neither ``matches`` nor ``skipped`` (see ``MATCHED_BY_ORDER``).
+    ``last_msg_id`` alone never matches. Without ``msg_id``, and for
+    knowledge, ``matched_by`` is ``[]``.
 
     Dead pages (archived / superseded) and their skipped entries are left
     out unless ``include_dead``. Raises ValueError on a bad query (see
@@ -888,10 +876,7 @@ def find_by_source(
                 continue
             matched_by: list[str] = []
             if msg_id is not None:
-                routes = {
-                    "citation": msg_id in ref.cited_msgs,
-                    "decides": msg_id in ref.decide_msgs,
-                }
+                routes = {"citation": msg_id in ref.cited_msgs}
                 matched_by = [m for m in MATCHED_BY_ORDER if routes[m]]
                 if not matched_by:
                     continue

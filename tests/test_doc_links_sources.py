@@ -261,35 +261,13 @@ class TestFindBySource:
         ],
         ids=["decides-msg", "decides-context"],
     )
-    def test_3_decides_msg_and_context_match(self, decides):
+    def test_3_decides_msg_and_context_do_not_match(self, decides):
+        # narrowed (msg-569): decides is frontmatter, which the body's
+        # reader does not get, so it is no route
         d = wiki("p:wiki-a", [thread_item("s1", decides=decides)])
         r = find([d], msg_id="msg-20")
-        assert ids(r) == [("p:wiki-a", "s1")]
-        assert r["matches"][0]["matched_by"] == ["decides"]
-
-    def test_3_another_items_decides_does_not_count(self):
-        d = wiki(
-            "p:wiki-a",
-            [
-                thread_item("s1", thread_id="T-A"),
-                thread_item("s2", thread_id="T-B",
-                            decides=[{"msg": "msg-20", "context": ["msg-21"]}]),
-            ],
-        )
-        assert ids(find([d], thread_id="T-A", msg_id="msg-20")) == []
-        assert ids(find([d], thread_id="T-A", msg_id="msg-21")) == []
-        assert ids(find([d], thread_id="T-B", msg_id="msg-21")) == [
-            ("p:wiki-a", "s2")
-        ]
-
-    def test_3_non_string_decides_elements_do_not_count(self):
-        d = wiki(
-            "p:wiki-a",
-            [thread_item("s1", decides=[{"msg": 20, "context": [20, "msg-9"]},
-                                        "msg-20"])],
-        )
-        assert ids(find([d], msg_id="msg-20")) == []
-        assert ids(find([d], msg_id="msg-9")) == [("p:wiki-a", "s1")]
+        assert ids(r) == []
+        assert r["skipped"] == []
 
     def test_4_within_last_msg_id_alone_does_not_match(self):
         d = wiki(
@@ -321,9 +299,9 @@ class TestFindBySource:
             body="A. (src: s1#msg-20)\n",
         )
         assert ids(find([d], thread_id="T-A", msg_id="msg-20")) == []
+        # the citation is disabled and decides is no route: nothing matches
         r = find([d], thread_id="T-B", msg_id="msg-20")
-        assert ids(r) == [("p:wiki-a", "s1")]
-        assert r["matches"][0]["matched_by"] == ["decides"]
+        assert ids(r) == []
         # recorded once per key, and the items stay indexed
         assert r["skipped"] == [
             {
@@ -334,6 +312,7 @@ class TestFindBySource:
             }
         ]
         assert ids(find([d], thread_id="T-A")) == [("p:wiki-a", "s1")]
+        assert ids(find([d], thread_id="T-B")) == [("p:wiki-a", "s1")]
 
     def test_6_repeat_across_kinds_also_disables_citation(self):
         d = wiki(
@@ -346,7 +325,7 @@ class TestFindBySource:
             ("p:wiki-a", "s1")
         ]
 
-    def test_7_both_routes_give_one_result(self):
+    def test_7_citation_and_decides_give_one_citation_result(self):
         d = wiki(
             "p:wiki-a",
             [thread_item("s1", decides=[{"msg": "msg-20"}])],
@@ -354,7 +333,7 @@ class TestFindBySource:
         )
         r = find([d], msg_id="msg-20")
         assert ids(r) == [("p:wiki-a", "s1")]
-        assert r["matches"][0]["matched_by"] == ["citation", "decides"]
+        assert r["matches"][0]["matched_by"] == ["citation"]
 
     def test_citation_in_code_is_not_a_citation(self):
         d = wiki(
@@ -399,3 +378,82 @@ class TestFindBySource:
     def test_bad_query_is_refused(self, query, needle):
         with pytest.raises(ValueError, match=needle):
             find_by_source(build_source_index([]), **query)
+
+
+# --- decides never shapes the answer (msg-569 condition 1, msg-571 Obj-5-2) ---
+
+# The four states of an item's decides: absent, holding the queried msg,
+# holding only other msgs, and malformed in the shapes invalid_decides
+# reports (not a list; non-mapping elements; non-string msg / context).
+_DECIDES_STATES = {
+    "absent": None,
+    "matching": [{"msg": "msg-20", "sha": "x", "context": ["msg-20"],
+                  "context_sha": "y"}],
+    "non-matching": [{"msg": "msg-15", "context": ["msg-3"]}],
+    "malformed": [{"msg": 20, "context": "msg-20"}, "msg-20", None],
+    "malformed-not-list": "msg-20",
+}
+
+_BODIES = {
+    "cited": "A. (src: s1#msg-20)\n",
+    "not-cited": "A. (src: s1#msg-10)\n",
+}
+
+
+class TestDecidesDoNotAffectLookup:
+    """Only the body (what get_document returns) shapes find_by_source.
+
+    For one page, with the body and every other frontmatter field held
+    fixed, each decides state gives the same whole result -- matches,
+    matched_by, skipped and their counts -- as the page without decides.
+    """
+
+    @staticmethod
+    def _page(body_state, decides_state):
+        extra = {}
+        if _DECIDES_STATES[decides_state] is not None:
+            extra["decides"] = _DECIDES_STATES[decides_state]
+        return wiki(
+            "p:wiki-a",
+            [thread_item("s1", **extra), "junk"],
+            body=_BODIES[body_state],
+        )
+
+    @pytest.mark.parametrize("body_state", sorted(_BODIES))
+    @pytest.mark.parametrize("decides_state", sorted(_DECIDES_STATES))
+    @pytest.mark.parametrize("msg_id", ["msg-20", None])
+    @pytest.mark.parametrize("include_dead", [False, True])
+    def test_whole_result_is_independent_of_decides(
+        self, body_state, decides_state, msg_id, include_dead
+    ):
+        baseline = find(
+            [self._page(body_state, "absent")],
+            msg_id=msg_id,
+            include_dead=include_dead,
+        )
+        r = find(
+            [self._page(body_state, decides_state)],
+            msg_id=msg_id,
+            include_dead=include_dead,
+        )
+        assert r == baseline
+        assert len(r["matches"]) == len(baseline["matches"])
+        assert len(r["skipped"]) == len(baseline["skipped"])
+
+    @pytest.mark.parametrize("decides_state", sorted(_DECIDES_STATES))
+    def test_cited_page_matches_by_citation_only(self, decides_state):
+        r = find([self._page("cited", decides_state)], msg_id="msg-20")
+        assert ids(r) == [("p:wiki-a", "s1")]
+        assert r["matches"][0]["matched_by"] == ["citation"]
+        # the one skipped entry is the "junk" item, never decides
+        assert r["skipped"] == [
+            {"doc_id": "p:wiki-a", "location": "sources[1]", "reason": "not_mapping"}
+        ]
+
+    @pytest.mark.parametrize("decides_state", sorted(_DECIDES_STATES))
+    def test_uncited_page_never_matches(self, decides_state):
+        r = find([self._page("not-cited", decides_state)], msg_id="msg-20")
+        assert r["matches"] == []
+        assert r["skipped"] == [
+            {"doc_id": "p:wiki-a", "location": "sources[1]", "reason": "not_mapping"}
+        ]
