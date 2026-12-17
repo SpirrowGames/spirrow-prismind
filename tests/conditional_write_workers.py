@@ -22,9 +22,23 @@ def _store(root: str) -> FilesystemDocumentStore:
     )
 
 
+def _ready(root, barrier, results, index):
+    """Build the store and wait for the others; on failure, report and
+    break the barrier so the others stop waiting too."""
+    try:
+        store = _store(root)
+        barrier.wait()
+        return store
+    except Exception as e:  # pragma: no cover - reported to the parent
+        barrier.abort()
+        results.put(("error", f"{index}: {e!r}"))
+        return None
+
+
 def create_worker(root, barrier, results, index):
-    store = _store(root)
-    barrier.wait()
+    store = _ready(root, barrier, results, index)
+    if store is None:  # pragma: no cover - reported to the parent
+        return
     try:
         store.create(
             project_id="spirrow-docs",
@@ -40,8 +54,9 @@ def create_worker(root, barrier, results, index):
 
 
 def update_worker(root, doc_id, expected, barrier, results, index):
-    store = _store(root)
-    barrier.wait()
+    store = _ready(root, barrier, results, index)
+    if store is None:  # pragma: no cover - reported to the parent
+        return
     try:
         store.write(doc_id, f"writer {index}\n", expected_revision=expected)
         results.put(("ok", index))
@@ -85,3 +100,17 @@ def hold_id_lock_worker(doc_id, path, held, release):
         held.set()
         if not release.wait(60):  # pragma: no cover - parent gave up
             raise SystemExit(2)
+
+
+def update_worker_own_tmpdir(root, doc_id, expected, tmpdir, barrier, results, index):
+    """update_worker with a temp directory of its own (PR #60 finding 3).
+
+    The lock directory comes from SPIRROW_PRISMIND_LOCK_DIR, inherited from
+    the parent; only the temp directory differs between workers.
+    """
+    import os
+    import tempfile
+
+    os.environ["TMPDIR"] = os.environ["TEMP"] = os.environ["TMP"] = tmpdir
+    tempfile.tempdir = tmpdir
+    update_worker(root, doc_id, expected, barrier, results, index)

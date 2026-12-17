@@ -6,6 +6,7 @@ Google or filesystem behaviour use the real classes instead --
 ``test_google_document_store.py`` and ``test_filesystem_document_store.py``.
 """
 
+import hashlib
 from typing import Any, Optional
 
 from spirrow_prismind.integrations.document_store import (
@@ -26,9 +27,9 @@ class MockDocumentStore(DocumentStore):
         self.folders: set[tuple[str, str]] = set()
         self.deleted: list[tuple[str, bool]] = []
         self.moves: list[tuple[str, str, str]] = []
-        self.writes: list[tuple[str, str, bool]] = []
-        # Keyword arguments of each write that passed any (R3 conditional
-        # write / frontmatter), in call order.
+        self.writes: list[tuple[str, Optional[str], bool]] = []
+        # Keyword arguments of every write, in call order: write_kwargs[i]
+        # belongs to the same call as writes[i].
         self.write_kwargs: list[dict[str, Any]] = []
         # Names whose create should report a taken name.
         self.taken_names: set[str] = set()
@@ -79,10 +80,9 @@ class MockDocumentStore(DocumentStore):
         frontmatter: Optional[dict[str, Any]] = None,
     ) -> Optional[str]:
         self.writes.append((doc_id, content, append))
-        if expected_revision is not None or frontmatter is not None:
-            self.write_kwargs.append(
-                {"expected_revision": expected_revision, "frontmatter": frontmatter}
-            )
+        self.write_kwargs.append(
+            {"expected_revision": expected_revision, "frontmatter": frontmatter}
+        )
         doc = self.docs.get(doc_id)
         if expected_revision is not None:
             current = doc.revision if doc is not None else None
@@ -102,6 +102,13 @@ class MockDocumentStore(DocumentStore):
             doc.body = (doc.body + content) if append else content
         if frontmatter is not None:
             doc.frontmatter = dict(frontmatter)
+        if doc.revision is not None:
+            # Like the real store, a write produces a new revision, so a test
+            # can tell the store's post-write revision from an echo of
+            # expected_revision (PR #56 gate round 1, advisory 11).
+            doc.revision = "sha256:" + hashlib.sha256(
+                (doc.body + repr(sorted((doc.frontmatter or {}).items()))).encode()
+            ).hexdigest()
         return doc.revision
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:

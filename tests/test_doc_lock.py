@@ -21,6 +21,18 @@ else:  # pragma: no cover - platform branch
     import fcntl
 
 
+def _key_is_held(key):
+    """Whether some thread of this process holds ``key``'s thread lock.
+
+    ``_thread_lock`` is a ref-counted context manager since stage 2a (an
+    entry exists only while a lock is held or waited for), so a probe reads
+    the entry instead of trying to acquire a ``threading.Lock``.
+    """
+    with dl._THREAD_LOCKS_GUARD:
+        entry = dl._THREAD_LOCKS.get(key)
+        return entry is not None and entry[0].locked()
+
+
 def _symlink_or_skip(link, target, directory=False):
     try:
         os.symlink(target, link, target_is_directory=directory)
@@ -42,8 +54,7 @@ def test_path_key_is_the_same_through_a_symlinked_directory(tmp_path):
         )
 
     with dl.doc_lock(real / "docs" / "a.md"):
-        other = dl._thread_lock(dl._path_key(alias / "docs" / "a.md"))
-        assert not other.acquire(blocking=False)
+        assert _key_is_held(dl._path_key(alias / "docs" / "a.md"))
 
 
 def test_document_symlink_keeps_its_key_across_replace(tmp_path):
@@ -69,13 +80,9 @@ def test_id_keys_and_path_keys_do_not_collide(tmp_path):
 
 def test_id_lock_excludes_the_same_id_only():
     with dl.id_lock("p:doc"):
-        assert not dl._thread_lock(dl._id_key("p:doc")).acquire(blocking=False)
-        other = dl._thread_lock(dl._id_key("p:other"))
-        assert other.acquire(blocking=False)
-        other.release()
-    probe = dl._thread_lock(dl._id_key("p:doc"))
-    assert probe.acquire(blocking=False)
-    probe.release()
+        assert _key_is_held(dl._id_key("p:doc"))
+        assert not _key_is_held(dl._id_key("p:other"))
+    assert not _key_is_held(dl._id_key("p:doc"))
 
 
 def test_hold_releases_every_key_on_an_exception(tmp_path):
@@ -84,9 +91,8 @@ def test_hold_releases_every_key_on_an_exception(tmp_path):
         with dl.doc_lock(*paths), dl.id_lock("p:doc"):
             raise RuntimeError("boom")
     for key in [dl._path_key(p) for p in paths] + [dl._id_key("p:doc")]:
-        lock = dl._thread_lock(key)
-        assert lock.acquire(blocking=False), key
-        lock.release()
+        assert not _key_is_held(key), key
+        assert key not in dl._THREAD_LOCKS, key
 
 
 @pytest.mark.skipif(
