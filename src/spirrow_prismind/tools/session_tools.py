@@ -37,6 +37,7 @@ from ..integrations.memory_client import (
 from ..partition_resolver import (
     PartitionNotFoundError,
     check_identity_set,
+    normalize_author,
     resolve_in,
     resolve_partition,
 )
@@ -1287,6 +1288,38 @@ class SessionTools:
                     "allowed_roles と keep_allowed_roles=True は同時に指定できません。"
                 ),
             )
+
+        # PR-1b of T-prismind-session-user-from-authenticated-principal (r10
+        # §2 msg-600, r11 §2 msg-602), on every transport. A supplied
+        # ``allowed_roles`` must be a list of strings: a bare string would
+        # otherwise pass the membership test below and be split into
+        # characters by ``list()``. Omitted and ``None`` stay the existing
+        # "not supplied" branch (keep, or refused below). Then B31, ADR-25
+        # D-6: role ``human`` is granted only to the identity whose ADR-11
+        # key is ``human``. Both run before any store access. Pinned by
+        # tests/test_identity_network_refusal.py::TestStdioAllowedRolesInput
+        # and ::TestHumanRoleGrant.
+        if allowed_roles is not None:
+            if not isinstance(allowed_roles, list) or not all(
+                isinstance(r, str) for r in allowed_roles
+            ):
+                return UpsertIdentityResult(
+                    success=False,
+                    error="invalid_allowed_roles",
+                    message="allowed_roles は文字列のリストで指定してください。",
+                )
+            if "human" in allowed_roles and not (
+                isinstance(identity_name, str)
+                and normalize_author(identity_name) == "human"
+            ):
+                return UpsertIdentityResult(
+                    success=False,
+                    error="human_role_grant_not_allowed",
+                    message=(
+                        f"role 'human' は identity 'human' にだけ付与できます "
+                        f"({identity_name!r} には付与できません、ADR-2026-11-28-25 D-6)。"
+                    ),
+                )
 
         owner = user or self.user_name
 
