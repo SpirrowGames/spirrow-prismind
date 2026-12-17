@@ -1149,6 +1149,12 @@ class FilesystemDocumentStore(DocumentStore):
         ``::test_source_rewritten_before_link_is_undone`` and
         ``::test_failed_early_undo_is_reported``). Lookup errors are left
         to :meth:`_remove_moved_source`, which reports them.
+
+        The destination is removed only if, after the byte comparison, the
+        source still names ``linked`` too: a source removed or replaced
+        meanwhile may leave the destination as the only copy, so it is kept
+        and both paths are reported (PR #63 gate round 2, finding 1; pinned
+        by ``TestMoveRollback::test_source_gone_during_early_check_keeps_destination``).
         """
         try:
             linked = _file_identity(destination)
@@ -1162,6 +1168,20 @@ class FilesystemDocumentStore(DocumentStore):
         if not changed:
             return
         why = f"the source '{path}' changed while it was being moved"
+        try:
+            source_now = _file_identity(path)
+        except OSError as inspect_error:
+            raise _two_paths(
+                doc_id, path, destination,
+                f"{why}, and it could not be inspected again "
+                f"({inspect_error!r}), so the destination was kept",
+            ) from inspect_error
+        if source_now != linked:
+            raise _two_paths(
+                doc_id, path, destination,
+                f"{why}, and it is no longer the file the destination names "
+                "(removed or replaced), so the destination was kept",
+            )
         raise _roll_back(
             doc_id, path, destination, why,
             lambda: _file_identity(destination) == linked,

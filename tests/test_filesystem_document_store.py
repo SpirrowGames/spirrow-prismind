@@ -1645,6 +1645,96 @@ class TestMoveRollback:
         assert source.read_bytes() == before
         assert not self._dest(root).exists()
 
+    def test_source_gone_during_early_check_keeps_destination(
+        self, store, root, monkeypatch
+    ):
+        """PR #63 gate round 2, finding 1: the source is rewritten in place
+        before the link and removed while the destination is being read;
+        the destination, the last copy, is kept and both paths reported."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_link, real_read = os.link, fsds.read_bytes
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            with open(src, "r+b") as f:
+                f.truncate(0)
+                f.write(OTHER_DOC.encode("utf-8"))
+            real_link(src, dst, *args, **kwargs)
+
+        def read_bytes(path):
+            if Path(path) == dest and source.exists():
+                os.remove(source)
+            return real_read(path)
+
+        monkeypatch.setattr(os, "link", editor_then_link)
+        monkeypatch.setattr(fsds, "read_bytes", read_bytes)
+        with pytest.raises(DocumentStoreError) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        message = str(excinfo.value)
+        assert "destination was kept" in message
+        assert str(source) in message and str(dest) in message
+        assert not source.exists()
+        assert dest.read_text(encoding="utf-8") == OTHER_DOC
+
+    @pytest.mark.parametrize(
+        "error", [PermissionError(errno.EACCES, "denied"), KeyboardInterrupt()],
+        ids=["error", "interrupt"],
+    )
+    @pytest.mark.parametrize("source_state", ["replaced", "uninspectable"])
+    def test_unclear_source_after_failed_unlink_keeps_both(
+        self, store, root, monkeypatch, error, source_state
+    ):
+        """PR #63 gate round 2, finding 2: after the source's unlink raises,
+        a source that is now another file, or that cannot be inspected, keeps
+        both paths; an error gets the two-path report, an interrupt is
+        re-raised as it is."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_unlink, real_identity = Path.unlink, fsds._file_identity
+        failed = {"unlink": False}
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source and not failed["unlink"]:
+                failed["unlink"] = True
+                if source_state == "replaced":
+                    tmp = source.with_name("editor.tmp")
+                    tmp.write_text("editor's file\n", encoding="utf-8")
+                    os.replace(tmp, source)
+                raise error
+            return real_unlink(self_, *args, **kwargs)
+
+        def identity(path):
+            if failed["unlink"] and source_state == "uninspectable" and (
+                Path(path) == source
+            ):
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_identity(path)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        monkeypatch.setattr(fsds, "_file_identity", identity)
+        expected = (
+            KeyboardInterrupt if isinstance(error, KeyboardInterrupt)
+            else DocumentStoreError
+        )
+        with pytest.raises(expected) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        monkeypatch.setattr(fsds, "_file_identity", real_identity)
+        assert failed["unlink"]
+        if expected is DocumentStoreError:
+            message = str(excinfo.value)
+            assert str(source) in message and str(dest) in message
+            assert excinfo.value.__cause__ is error
+        else:
+            assert excinfo.value is error
+        assert source.exists()
+        if source_state == "replaced":
+            assert source.read_text(encoding="utf-8") == "editor's file\n"
+        assert dest.read_bytes() == before
+
     def test_source_removed_during_unlink_keeps_destination(
         self, store, root, monkeypatch
     ):
