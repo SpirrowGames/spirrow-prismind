@@ -72,6 +72,33 @@ class TestPrivateLockDir:
                 pytest.fail("lock taken through a symlinked lock file")
         assert victim.read_text() == "x"
 
+    def test_directory_swapped_after_the_check_is_not_used(
+        self, private_tmp, monkeypatch
+    ):
+        """The lock file is opened relative to the checked directory's
+        descriptor, so a directory renamed in after the check is unused."""
+        real = dl._ensure_private_dir
+        moved = private_tmp.with_name("moved")
+
+        def check_then_swap(directory):
+            fd = real(directory)
+            os.rename(directory, moved)
+            os.mkdir(directory, 0o700)
+            return fd
+
+        monkeypatch.setattr(dl, "_ensure_private_dir", check_then_swap)
+        with dl.doc_lock(private_tmp.parent / "a.md"):
+            pass
+        assert len(list(moved.iterdir())) == 1
+        assert list(private_tmp.iterdir()) == []
+
+    def test_undecodable_path_bytes_are_lockable(self, private_tmp, tmp_path):
+        name = os.fsdecode(b"report-\xff.md")
+        with dl.doc_lock(tmp_path / name):
+            pass
+        tmp = dl.write_temp(tmp_path, name, b"x")
+        assert dl._is_temp_of(tmp.name, name)
+
     def test_refusal_releases_the_process_local_lock(self, private_tmp, tmp_path):
         private_tmp.symlink_to(tmp_path, target_is_directory=True)
         target = tmp_path / "a.md"
@@ -244,6 +271,12 @@ class TestLockDirConfig:
         monkeypatch.setenv(dl.LOCK_DIR_ENV, str(tmp_path / "shared"))
         assert dl.lock_dir() == tmp_path / "shared"
 
+    def test_empty_env_var_is_refused(self, monkeypatch):
+        """Set but empty is a configuration error, not "use tempdir"."""
+        monkeypatch.setenv(dl.LOCK_DIR_ENV, "")
+        with pytest.raises(dl.LockDirUnsafe):
+            dl.lock_dir()
+
     def test_relative_env_var_is_refused(self, monkeypatch):
         monkeypatch.setenv(dl.LOCK_DIR_ENV, "relative/locks")
         with pytest.raises(dl.LockDirUnsafe):
@@ -271,6 +304,12 @@ class TestOwnershipCarriedOver:
             return st
 
         monkeypatch.setattr(dl.os, "stat", fake_stat)
+
+    @pytest.fixture(autouse=True)
+    def _no_acls(self, monkeypatch):
+        """Ownership is under test here, not ACL support: enumeration
+        succeeds and finds none (tests that want an ACL override it)."""
+        monkeypatch.setattr(dl.os, "listxattr", lambda t: [], raising=False)
 
     def test_group_that_cannot_be_given_is_refused(self, tmp_path, monkeypatch):
         if os.geteuid() == 0:
@@ -344,3 +383,48 @@ class TestOwnershipCarriedOver:
         doc.write_bytes(b"x\n")
         tmp = dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
         assert tmp.read_bytes() == b"new\n"
+
+
+@posix_only
+class TestPrivilegeBits:
+    """setuid/setgid documents are not replaced with caller bytes."""
+
+    @pytest.mark.parametrize("mode", [0o4755, 0o2755, 0o6644])
+    def test_refused_before_any_file_exists(self, tmp_path, mode):
+        with pytest.raises(PermissionError, match="setuid"):
+            dl.write_temp(tmp_path, "doc.md", b"#!/bin/sh\n", mode)
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DACLs")
+class TestWindowsDacl:
+    """A document with its own permissions is not replaced on Windows."""
+
+    @staticmethod
+    def _icacls(path, *args):
+        import subprocess
+
+        subprocess.run(["icacls", str(path), *args], check=True,
+                       capture_output=True)
+
+    def _doc(self, tmp_path):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"restricted\n")
+        return doc
+
+    def test_inherited_permissions_are_replaced(self, tmp_path):
+        doc = self._doc(tmp_path)
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
+        assert tmp.read_bytes() == b"new\n"
+
+    @pytest.mark.parametrize("how", [
+        ("/inheritance:r", "/grant:r"),  # protected DACL
+        ("/grant",),                     # one explicit ACE added
+    ])
+    def test_own_permissions_are_refused(self, tmp_path, how):
+        doc = self._doc(tmp_path)
+        user = os.environ["USERNAME"] + ":F"
+        self._icacls(doc, *how[:-1], how[-1], user)
+        with pytest.raises(PermissionError, match="own"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", 0o644, owner_of=doc)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]

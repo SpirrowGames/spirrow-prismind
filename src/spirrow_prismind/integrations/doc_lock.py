@@ -10,31 +10,37 @@ index) needs the revision comparison and the write in one exclusive section
   ``msvcrt.locking`` on Windows), so separate processes -- the MCP server and
   the sync job, two servers -- do not either.
 
-Lock files live in ``<lock dir>/<sha256(path)>.lock``, never in the docs
-tree or a Git work tree. No dependency is added. ``<lock dir>`` is
-``$SPIRROW_PRISMIND_LOCK_DIR`` when that is set (an absolute path), else
-``<tempdir>/spirrow-prismind-locks``.
+Lock files live in ``<lock dir>/<sha256(path)>.lock``. No dependency is
+added. ``<lock dir>`` is ``$SPIRROW_PRISMIND_LOCK_DIR`` when that is set
+(it must be an absolute path; set but empty or relative raises
+:class:`LockDirUnsafe`), else ``<tempdir>/spirrow-prismind-locks``. That a
+configured directory lies outside the docs tree and every Git work tree is
+an operator requirement: this module has no way to check it, and it will
+narrow the directory it is given to ``0o700``.
 
 Exclusion between processes holds only between processes that resolve the
 same lock directory on the same filesystem and see the documents under the
 same paths. Two writers with different ``TMPDIR`` values, or with separate
 private ``/tmp`` mounts (systemd ``PrivateTmp=``), would lock different
-files and could both publish from one revision (PR #60 gate round 1,
-finding 3). Every process that writes one docs tree -- the MCP server, the
-sync job -- must therefore set ``SPIRROW_PRISMIND_LOCK_DIR`` to the same
+files and could both publish from one revision. Every process that
+writes one docs tree -- the MCP server, the sync job -- must therefore set ``SPIRROW_PRISMIND_LOCK_DIR`` to the same
 directory, unless they are known to share ``<tempdir>`` (pinned by
 ``tests/test_filesystem_document_store.py::TestConditionalWrite::
 test_shared_lock_dir_excludes_writers_with_distinct_tmpdirs``).
 
 On POSIX that directory must be private to the service identity, because
-the exclusion is only as good as every writer opening the same inode (PR
-#56 gate round 1, finding 6). It is created ``0o700``; an existing one must
+the exclusion is only as good as every writer opening the same inode. It
+is created ``0o700``; an existing one must
 be a real directory (not a symlink) owned by the effective uid, and is
 narrowed to ``0o700`` if it is wider. Anything else raises
 :class:`LockDirUnsafe` and the write does not happen. Each lock file is
 opened without following a symlink and must be a regular file owned by the
-effective uid (pinned by ``tests/test_doc_lock_safety.py::
-TestPrivateLockDir``). Every process that writes one docs tree must
+effective uid, and is opened relative to a descriptor of the directory
+just checked, so a directory swapped in afterwards is not used (pinned by
+``tests/test_doc_lock_safety.py::TestPrivateLockDir``). The directories
+above the lock directory must not be renamable by other users -- ``/tmp``
+itself is sticky, so this holds for the default -- since the directory
+is found by path when it is checked. Every process that writes one docs tree must
 therefore run as the same user. On Windows ``<tempdir>`` is already the
 user's own profile directory, and these checks are not made.
 
@@ -82,7 +88,7 @@ if _IS_WINDOWS:  # pragma: no cover - platform branch
 
 # key -> [lock, number of callers holding or waiting for it]. An entry is
 # removed when its count drops to zero, so the map holds only keys in use
-# (PR #60 gate round 1, advisory 9; pinned by tests/test_doc_lock_safety.py::
+# (pinned by tests/test_doc_lock_safety.py::
 # TestThreadLockRegistry).
 _THREAD_LOCKS: dict[str, list] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -99,7 +105,7 @@ _WIN_RETRY_SLEEP = 0.005
 # ``OSError`` with errno EDEADLOCK: that, and only that, means "another
 # holder". It is retried this many times (about 5 minutes) and then raised
 # as a TimeoutError; any other OSError is permanent and raised at once
-# (PR #56 gate round 1, finding 7; pinned by tests/test_doc_lock_safety.py::
+# (pinned by tests/test_doc_lock_safety.py::
 # TestWindowsLockRetry).
 _WIN_LOCK_ATTEMPTS = 30
 _WIN_CONTENTION_ERRNOS = frozenset(
@@ -130,7 +136,7 @@ def lock_dir() -> Path:
     every writer of a tree must resolve the same one.
     """
     configured = os.environ.get(LOCK_DIR_ENV)
-    if configured:
+    if configured is not None:  # set but empty is an error, not "unset"
         if not os.path.isabs(configured):
             raise LockDirUnsafe(
                 f"{LOCK_DIR_ENV} must be an absolute path, got {configured!r}"
@@ -139,10 +145,15 @@ def lock_dir() -> Path:
     return Path(tempfile.gettempdir()) / "spirrow-prismind-locks"
 
 
-def _ensure_private_dir(directory: Path) -> None:
+def _ensure_private_dir(directory: Path) -> int:
     """Create ``directory`` 0o700, or check an existing one is ours alone.
 
     POSIX only; see the module docstring. Raises :class:`LockDirUnsafe`.
+    Returns an open descriptor of the checked directory; the caller opens
+    the lock file relative to it (``dir_fd``) and closes it, so a
+    directory renamed away and replaced after the check is not the one
+    used (pinned by ``tests/test_doc_lock_safety.py::TestPrivateLockDir::
+    test_directory_swapped_after_the_check_is_not_used``).
     """
     directory.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -174,15 +185,22 @@ def _ensure_private_dir(directory: Path) -> None:
         if stat.S_IMODE(st.st_mode) & 0o077:
             # Ours, but open to others: narrow it.
             os.fchmod(fd, 0o700)
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    return fd
 
 
-def _open_lock_file(path: Path) -> int:
-    """Open (creating) one lock file, refusing anything not ours."""
+def _open_lock_file(path: Path, dir_fd: Optional[int] = None) -> int:
+    """Open (creating) one lock file, refusing anything not ours.
+
+    On POSIX ``path`` is a bare name opened relative to ``dir_fd``.
+    """
     if _IS_WINDOWS:  # pragma: no cover - platform branch
         return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd
+    )
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
@@ -238,12 +256,17 @@ def _thread_lock(key: str) -> Iterator[None]:
 @contextlib.contextmanager
 def _file_lock(key: str) -> Iterator[None]:
     directory = lock_dir()
+    # fsencode: a POSIX path may hold bytes that are not UTF-8.
+    name = hashlib.sha256(os.fsencode(key)).hexdigest() + ".lock"
     if _IS_WINDOWS:  # pragma: no cover - platform branch
         directory.mkdir(parents=True, exist_ok=True)
+        fd = _open_lock_file(directory / name)
     else:  # pragma: no cover - platform branch
-        _ensure_private_dir(directory)
-    name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock"
-    fd = _open_lock_file(directory / name)
+        dir_fd = _ensure_private_dir(directory)
+        try:
+            fd = _open_lock_file(Path(name), dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
     try:
         if _IS_WINDOWS:  # pragma: no cover - platform branch
             _win_lock(fd)
@@ -304,7 +327,7 @@ def mode_of(path: Path) -> int:
 
 def _name_digest(target_name: str) -> str:
     """16 hex digits of sha256 of the target's name, for its temp names."""
-    return hashlib.sha256(target_name.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(os.fsencode(target_name)).hexdigest()[:16]
 
 
 def temp_name_for(target_name: str) -> str:
@@ -313,7 +336,7 @@ def temp_name_for(target_name: str) -> str:
     ``.<16-hex digest of the name>.<16 random hex>.tmp``: 38 bytes whatever
     the target is called, so a document whose own name is near the
     filesystem's component limit (255 bytes; fewer characters in Japanese)
-    still gets a temp file (PR #60 gate round 1, finding 7; pinned by
+    still gets a temp file (pinned by
     ``tests/test_doc_lock_safety.py::TestTempNames``).
     """
     return f".{_name_digest(target_name)}.{secrets.token_hex(8)}.tmp"
@@ -328,9 +351,8 @@ _ACL_UNSUPPORTED = frozenset(
 def _refuse_access_acl(target: Union[int, str], what: str) -> None:
     """Raise ``PermissionError`` unless ``target`` surely has no access ACL.
 
-    ``target`` is a path or an open descriptor. Fails closed (PR #60 gate
-    round 2, findings 1 and 2; pinned by ``tests/test_doc_lock_safety.py::
-    TestOwnershipCarriedOver``): an ACL present, an enumeration error, or
+    ``target`` is a path or an open descriptor. Fails closed (pinned by
+    ``tests/test_doc_lock_safety.py::TestOwnershipCarriedOver``): an ACL present, an enumeration error, or
     a platform without ``os.listxattr`` all refuse. Only ENOTSUP /
     EOPNOTSUPP -- a filesystem without extended attributes, which
     therefore holds no ACL -- counts as "none".
@@ -356,13 +378,74 @@ def _refuse_access_acl(target: Union[int, str], what: str) -> None:
         )
 
 
+def _refuse_explicit_dacl(path: Path) -> None:
+    """Windows: refuse unless ``path``'s DACL is wholly inherited.
+
+    A temp file created beside the document inherits the directory's
+    permissions. If the document's DACL is also all inherited and not
+    protected, the two grant the same access and replacing loses nothing.
+    An explicit (non-inherited) ACE or a protected DACL may be narrower
+    than what the temp would get, so the write is refused with
+    ``PermissionError``, as is any failure to read the DACL (pinned by
+    ``tests/test_doc_lock_safety.py::TestWindowsDacl``).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 4
+    err = advapi32.GetNamedSecurityInfoW(
+        wintypes.LPCWSTR(str(path)), 1, 4, None, None,
+        ctypes.byref(dacl), None, ctypes.byref(sd),
+    )
+    if err:
+        raise PermissionError(
+            errno.EPERM, f"cannot read the document's DACL (error {err})", str(path)
+        )
+    try:
+        control = wintypes.WORD()
+        revision = wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(
+            sd, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise PermissionError(
+                errno.EPERM, "cannot read the document's DACL", str(path)
+            )
+        explicit = bool(control.value & 0x1000)  # SE_DACL_PROTECTED
+        if dacl.value and not explicit:
+            # ACL header: BYTE rev, BYTE sbz1, WORD size, WORD count, WORD sbz2
+            count = ctypes.cast(dacl, ctypes.POINTER(wintypes.WORD))[2]
+            for i in range(count):
+                ace = ctypes.c_void_p()
+                if not advapi32.GetAce(dacl, i, ctypes.byref(ace)):
+                    raise PermissionError(
+                        errno.EPERM, "cannot read the document's DACL", str(path)
+                    )
+                # ACE header: BYTE type, BYTE flags; INHERITED_ACE = 0x10
+                if not ctypes.cast(ace, ctypes.POINTER(ctypes.c_ubyte))[1] & 0x10:
+                    explicit = True
+                    break
+    finally:
+        kernel32.LocalFree(sd)
+    if explicit:
+        raise PermissionError(
+            errno.EPERM,
+            "the document has its own (explicit or protected) permissions, "
+            "which a replacement would not keep; refusing to replace it",
+            str(path),
+        )
+
+
 def _reproduce_owner(fd: int, owner_of: Path) -> None:
     """Give the temp file ``owner_of``'s owner and group, or refuse.
 
     POSIX only. A new inode takes the creating user and the directory's
     group (a setgid directory's, say), and copying only the permission
     bits onto it could hand a ``0o640`` document of group ``restricted``
-    to the members of another group (PR #60 gate round 1, finding 5). So
+    to the members of another group. So
     the uid and gid are carried over with ``fchown`` before any content is
     written; where that is not permitted (another user's file, a group the
     service is not in) the write is refused with ``PermissionError``. A
@@ -423,12 +506,26 @@ def write_temp(
     the first byte is written, so the content is only ever written into a
     file whose rwx bits are already the final ones (pinned by ``tests/
     test_filesystem_document_store.py::TestTempFilePermissions``). The full
-    ``mode``, setuid/setgid/sticky included, is applied again through the
-    descriptor after the last write and before fsync (pinned by ``tests/
-    test_filesystem_document_store.py::TestTempFilePermissions::
-    test_setuid_bit_survives_the_write``). ``mode``
-    is applied on POSIX only; on Windows it is ignored.
+    ``mode``, sticky bit included, is applied again through the descriptor
+    after the last write and before fsync. ``mode`` is applied on POSIX
+    only; on Windows it is ignored.
+
+    A ``mode`` with setuid or setgid is refused with ``PermissionError``
+    before any file is created: carrying those bits onto new content would
+    let whoever supplies the bytes publish a privileged executable (pinned
+    by ``tests/test_doc_lock_safety.py::TestPrivilegeBits``).
+
+    On Windows, ``owner_of`` with an explicit or protected DACL is refused
+    (:func:`_refuse_explicit_dacl`): the temp file can only inherit the
+    directory's permissions, which may be wider than the document's.
     """
+    if mode is not None and not _IS_WINDOWS and mode & 0o6000:
+        raise PermissionError(
+            errno.EPERM,
+            f"refusing to replace a setuid/setgid file (mode {mode:o})",
+        )
+    if _IS_WINDOWS and owner_of is not None:  # pragma: no cover - platform
+        _refuse_explicit_dacl(owner_of)
     tmp = directory / temp_name_for(target_name)
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
@@ -456,9 +553,8 @@ def write_temp(
                 written = os.write(fd, view)
                 view = view[written:]
             if posix_mode:
-                # After the last write: the full mode, setuid/setgid/sticky
-                # included. A write by a process without CAP_FSETID may
-                # clear setuid/setgid, so they are applied only now.
+                # After the last write: the full mode (sticky included;
+                # setuid/setgid were refused above).
                 os.fchmod(fd, mode)
             os.fsync(fd)
         finally:
@@ -489,7 +585,7 @@ def _is_temp_of(name: str, target_name: str) -> bool:
 
     ``.<digest of target_name>.<16 lowercase hex>.tmp``, compared literally
     -- no glob, so ``[``, ``*`` or ``?`` in a document name cannot widen
-    the match (PR #56 gate round 1, finding 8).
+    the match.
     """
     prefix = f".{_name_digest(target_name)}."
     if not (name.startswith(prefix) and name.endswith(".tmp")):
