@@ -319,6 +319,43 @@ def temp_name_for(target_name: str) -> str:
     return f".{_name_digest(target_name)}.{secrets.token_hex(8)}.tmp"
 
 
+_ACL_UNSUPPORTED = frozenset(
+    e for e in (getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None))
+    if e is not None
+)
+
+
+def _refuse_access_acl(target: Union[int, str], what: str) -> None:
+    """Raise ``PermissionError`` unless ``target`` surely has no access ACL.
+
+    ``target`` is a path or an open descriptor. Fails closed (PR #60 gate
+    round 2, findings 1 and 2; pinned by ``tests/test_doc_lock_safety.py::
+    TestOwnershipCarriedOver``): an ACL present, an enumeration error, or
+    a platform without ``os.listxattr`` all refuse. Only ENOTSUP /
+    EOPNOTSUPP -- a filesystem without extended attributes, which
+    therefore holds no ACL -- counts as "none".
+    """
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        raise PermissionError(
+            errno.EPERM, f"cannot check the {what} for a POSIX ACL here"
+        )
+    try:
+        names = listxattr(target)
+    except OSError as e:
+        if e.errno in _ACL_UNSUPPORTED:
+            return
+        raise PermissionError(
+            errno.EPERM, f"cannot check the {what} for a POSIX ACL ({e.strerror})"
+        ) from e
+    if "system.posix_acl_access" in names:
+        raise PermissionError(
+            errno.EPERM,
+            f"the {what} carries a POSIX ACL, which this store does not "
+            "reproduce; refusing to replace the document",
+        )
+
+
 def _reproduce_owner(fd: int, owner_of: Path) -> None:
     """Give the temp file ``owner_of``'s owner and group, or refuse.
 
@@ -329,24 +366,12 @@ def _reproduce_owner(fd: int, owner_of: Path) -> None:
     the uid and gid are carried over with ``fchown`` before any content is
     written; where that is not permitted (another user's file, a group the
     service is not in) the write is refused with ``PermissionError``. A
-    document with a POSIX ACL (``system.posix_acl_access``) is refused
-    too, since the ACL is not reproduced (pinned by ``tests/
+    document with a POSIX ACL is refused too (:func:`_refuse_access_acl`),
+    since the ACL is not reproduced (pinned by ``tests/
     test_doc_lock_safety.py::TestOwnershipCarriedOver``).
     """
     st = os.stat(owner_of)
-    listxattr = getattr(os, "listxattr", None)
-    if listxattr is not None:
-        try:
-            names = listxattr(str(owner_of))
-        except OSError:
-            names = []
-        if "system.posix_acl_access" in names:
-            raise PermissionError(
-                errno.EPERM,
-                "document carries a POSIX ACL, which a replacement would "
-                "not keep; refusing to replace it",
-                str(owner_of),
-            )
+    _refuse_access_acl(str(owner_of), "document")
     mine = os.fstat(fd)
     if (mine.st_uid, mine.st_gid) == (st.st_uid, st.st_gid):
         return
@@ -415,6 +440,10 @@ def write_temp(
     fd = os.open(str(tmp), flags, (mode & 0o700) if posix_mode else 0o666)
     try:
         try:
+            if posix_mode:
+                # A directory's default ACL can give the new inode an access
+                # ACL whose named entries fchmod below would re-enable.
+                _refuse_access_acl(fd, "temp file (inherited ACL)")
             if posix_mode and owner_of is not None:
                 _reproduce_owner(fd, owner_of)
             if posix_mode:

@@ -214,23 +214,27 @@ class TestThreadLockRegistry:
         assert set(dl._THREAD_LOCKS) == before
 
     def test_entry_is_kept_while_another_thread_waits(self, private_tmp, tmp_path):
+        """The entry counts the waiter while it waits and goes after both."""
         import threading
 
         path = tmp_path / "shared.md"
-        order = []
+        key = dl._key(path)
 
         def second():
             with dl.doc_lock(path):
-                order.append("second")
+                pass
 
         with dl.doc_lock(path):
             t = threading.Thread(target=second)
             t.start()
-            time.sleep(0.2)  # the second thread is now waiting on the lock
-            order.append("first")
+            deadline = time.time() + 10
+            while dl._THREAD_LOCKS[key][1] < 2 and time.time() < deadline:
+                time.sleep(0.001)
+            # Both callers are registered on one entry: the holder and the
+            # waiter blocked on its threading.Lock.
+            assert dl._THREAD_LOCKS[key][1] == 2
         t.join(timeout=10)
-        assert order == ["first", "second"]
-        assert set(dl._THREAD_LOCKS) == set()
+        assert key not in dl._THREAD_LOCKS
 
 
 class TestLockDirConfig:
@@ -291,13 +295,52 @@ class TestOwnershipCarriedOver:
         assert os.stat(tmp).st_gid == others[0]
         assert os.stat(tmp).st_mode & 0o777 == 0o640
 
-    @pytest.mark.skipif(not hasattr(os, "listxattr"), reason="no xattrs")
-    def test_document_with_acl_is_refused(self, tmp_path, monkeypatch):
+    @staticmethod
+    def _xattrs(monkeypatch, answer):
+        """listxattr stand-in: ``answer(target)`` returns names or raises."""
+        monkeypatch.setattr(dl.os, "listxattr", answer, raising=False)
+
+    def _refused(self, tmp_path, match):
         doc = tmp_path / "doc.md"
         doc.write_bytes(b"restricted\n")
-        monkeypatch.setattr(
-            dl.os, "listxattr", lambda p: ["system.posix_acl_access"]
-        )
-        with pytest.raises(PermissionError, match="ACL"):
+        with pytest.raises(PermissionError, match=match):
             dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
         assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_document_with_acl_is_refused(self, tmp_path, monkeypatch):
+        self._xattrs(monkeypatch, lambda t: [] if isinstance(t, int) else
+                     ["system.posix_acl_access"])
+        self._refused(tmp_path, "document carries")
+
+    def test_inherited_default_acl_on_the_temp_is_refused(
+        self, tmp_path, monkeypatch
+    ):
+        """Round 2 finding 1: the temp inode's own ACL (from a directory
+        default ACL) is checked, on the descriptor, before fchmod."""
+        self._xattrs(monkeypatch, lambda t: ["system.posix_acl_access"]
+                     if isinstance(t, int) else [])
+        self._refused(tmp_path, "inherited ACL")
+
+    def test_enumeration_failure_is_refused(self, tmp_path, monkeypatch):
+        """Round 2 finding 2: an error is not "no ACL"."""
+        def fail(t):
+            raise OSError(errno.EIO, "I/O error")
+
+        self._xattrs(monkeypatch, fail)
+        self._refused(tmp_path, "cannot check")
+
+    def test_platform_without_listxattr_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.delattr(dl.os, "listxattr", raising=False)
+        self._refused(tmp_path, "cannot check")
+
+    def test_filesystem_without_xattrs_counts_as_no_acl(
+        self, tmp_path, monkeypatch
+    ):
+        def unsupported(t):
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        self._xattrs(monkeypatch, unsupported)
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"x\n")
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
+        assert tmp.read_bytes() == b"new\n"
