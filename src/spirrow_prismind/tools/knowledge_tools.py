@@ -8,6 +8,7 @@ from typing import Optional
 
 from ..integrations import MemoryClient, RAGClient
 from ..integrations.lexora_rerank import LexoraReranker
+from ..integrations.rag_client import KNOWLEDGE_ID_PREFIX
 from ..models import (
     AddKnowledgeResult,
     DeleteKnowledgeResult,
@@ -20,9 +21,6 @@ from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
 
-# Every knowledge id, new (``_new_knowledge_id``) or legacy
-# (``knowledge:{timestamp}``), starts with this.
-KNOWLEDGE_ID_PREFIX = "knowledge:"
 
 KNOWLEDGE_ELIGIBLE = "eligible"
 KNOWLEDGE_NOT_KNOWLEDGE = "not_knowledge"
@@ -852,11 +850,11 @@ class KnowledgeTools:
                 message=f"知見が見つかりません: {knowledge_id}",
             )
 
-        # Get document's project and category from metadata
-        doc_project = doc.metadata.get("project", "") if doc.metadata else ""
-        doc_category = doc.metadata.get("category", "") if doc.metadata else ""
-
-        # With a category guard, only a knowledge entry may be deleted.
+        # With a category guard, only a knowledge entry may be deleted. This
+        # runs before any metadata field is read, so malformed metadata is
+        # a refusal, not an exception. Pinned by
+        # tests/test_knowledge_get_and_delete_guard.py::TestDeleteCategoryCheck::
+        # test_malformed_metadata_is_refused_without_an_exception.
         if category is not None and (
             knowledge_eligibility(knowledge_id, doc.metadata) != KNOWLEDGE_ELIGIBLE
         ):
@@ -865,6 +863,11 @@ class KnowledgeTools:
                 knowledge_id=knowledge_id,
                 message=f"知見ではない記録は削除できません: {knowledge_id}",
             )
+
+        # Get document's project and category from metadata
+        meta = doc.metadata if isinstance(doc.metadata, dict) else {}
+        doc_project = meta.get("project", "")
+        doc_category = meta.get("category", "")
 
         # Verify category if specified (safety check). Unlike the project
         # check below, an entry without a category does not pass: category

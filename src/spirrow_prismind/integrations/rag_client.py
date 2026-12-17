@@ -20,6 +20,12 @@ DOCUMENT_TYPES_COLLECTION = "document_types"
 DEFAULT_SIMILARITY_THRESHOLD = 0.45
 
 
+# Every knowledge id, new (``_new_knowledge_id``) or legacy
+# (``knowledge:{timestamp}``), starts with this. KnowledgeTools'
+# knowledge_eligibility reads it to recognise legacy untyped rows.
+KNOWLEDGE_ID_PREFIX = "knowledge:"
+
+
 def _new_knowledge_id() -> str:
     """Return a fresh knowledge document id.
 
@@ -43,7 +49,7 @@ def _new_knowledge_id() -> str:
     new forms coexist.
     """
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')
-    return f"knowledge:{stamp}-{uuid.uuid4().hex[:8]}"
+    return f"{KNOWLEDGE_ID_PREFIX}{stamp}-{uuid.uuid4().hex[:8]}"
 
 
 def _knowledge_where(

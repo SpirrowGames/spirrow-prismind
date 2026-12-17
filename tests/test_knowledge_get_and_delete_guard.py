@@ -230,12 +230,33 @@ class TestDeleteCategoryCheck:
         self, knowledge_tools, mock_rag_client
     ):
         # A row written straight to the RAG server can lack the key entirely.
-        mock_rag_client.add_document("doc_1", "raw row", {"tags": "a,b"})
+        # Eligible (typed knowledge, and a knowledge id), so the category
+        # check itself is what refuses it.
+        for kid, meta in (
+            ("doc_1", {"type": "knowledge", "tags": "a,b"}),
+            ("knowledge:doc_2", {"tags": "a,b"}),
+        ):
+            mock_rag_client.add_document(kid, "raw row", meta)
 
-        result = knowledge_tools.delete_knowledge("doc_1", category=VOXEL)
+            result = knowledge_tools.delete_knowledge(kid, category=VOXEL)
+
+            assert result.success is False
+            assert result.rag_deleted is False
+            assert "カテゴリが一致しません" in result.message
+            assert mock_rag_client.get_document(kid) is not None
+
+    @pytest.mark.parametrize("meta", [["not a mapping"], "text", 3])
+    def test_malformed_metadata_is_refused_without_an_exception(
+        self, knowledge_tools, mock_rag_client, meta
+    ):
+        mock_rag_client.add_document("knowledge:bad", "row", {})
+        mock_rag_client.get_document("knowledge:bad").metadata = meta
+
+        result = knowledge_tools.delete_knowledge("knowledge:bad", category=VOXEL)
 
         assert result.success is False
-        assert mock_rag_client.get_document("doc_1") is not None
+        assert result.rag_deleted is False
+        assert mock_rag_client.get_document("knowledge:bad") is not None
 
     @pytest.mark.parametrize("doc_type", ["catalog", "project_config"])
     def test_non_knowledge_row_with_matching_category_and_project_is_kept(
