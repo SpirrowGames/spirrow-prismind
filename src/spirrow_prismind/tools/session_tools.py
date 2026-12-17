@@ -3,7 +3,7 @@
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from ..integrations import (
     GoogleSheetsClient,
@@ -33,7 +33,12 @@ from ..integrations.memory_client import (
     validate_embodiment,
     validate_session_partition,
 )
-from ..partition_resolver import resolve_partition
+from ..partition_resolver import (
+    PartitionNotFoundError,
+    check_identity_set,
+    resolve_in,
+    resolve_partition,
+)
 from ..models.session import (
     THREAD_STATE_FOUND,
     THREAD_STATE_NONE,
@@ -138,21 +143,25 @@ class SessionTools:
         )
 
     def _canonicalize_author(self, part: SessionPartition) -> SessionPartition:
-        """Resolve a threaded call's author to its canonical identity name.
+        """Resolve the call's author to its canonical identity name.
 
-        Second stage of partition resolution (design revision 4, msg-201 §2):
-        it runs after the input checks and the early exits (no project / no
-        project config), and before any session key is read or written. The
-        key and the ``partition`` echo are both built from what it returns.
+        Second stage of partition resolution (design revision 4, msg-201 §2;
+        extended to the legacy namespace by thread
+        T-prismind-adr11-resolver-remaining-paths rev3 §1, msg-554): it runs
+        after the input checks and the early exits (no project / no project
+        config), and before any session key is read or written. The key and
+        the ``partition`` echo are both built from what it returns.
 
-        Calls without a thread return ``part`` unchanged: the legacy key keeps
-        the raw author, and the identity store is not read
-        (``tests/test_session_thread_partition.py::TestT18LegacyKeepsRawAuthor``).
-        An author that does not resolve raises
-        ``partition_resolver.PartitionNotFoundError`` before any session key
-        is touched (``TestT16UnknownAuthorRejected``).
+        A call with an empty author returns ``part`` unchanged: the default
+        partition, with no identity read
+        (``tests/test_session_thread_partition.py::TestLegacyDefaultPartition``).
+        A non-empty author, with or without a thread, that does not resolve
+        raises ``partition_resolver.PartitionNotFoundError`` before any
+        session key is touched (``TestT16UnknownAuthorRejected``,
+        ``TestLegacyAuthorResolution``). There is no fallback to a key built
+        from the raw author.
         """
-        if not part.thread:
+        if not part.author:
             return part
         canonical = resolve_partition(self.memory, part.user, part.author)
         return SessionPartition(user=part.user, author=canonical, thread=part.thread)
@@ -311,7 +320,7 @@ class SessionTools:
                 if threaded
                 else None
             ),
-            partition=part if threaded else None,
+            partition=part,
         )
 
     def end_session(
@@ -417,7 +426,7 @@ class SessionTools:
             session_duration=duration,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def save_session(
@@ -513,7 +522,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def update_progress(
@@ -607,7 +616,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def update_summary(
@@ -1014,6 +1023,18 @@ class SessionTools:
         caller can avoid duplicates from naming variations and can verify
         whether their own author's context exists.
 
+        One entry per raw ``(user, author)`` pair, as stored: spelling
+        variants are not merged, so the variation itself stays visible
+        (rev3 §3, msg-554). Each non-empty author is resolved once with the
+        ADR-11 resolver (``partition_resolver.resolve_in``) against its
+        user's identity set, which is read once per user per call.
+        ``canonical_author`` and the ``identity`` join both come from that one
+        result. An author that does not resolve is not an error here (the
+        listing is read-only): it gets ``canonical_author=None``,
+        ``identity=None`` and ``unresolved_reason`` ``"not_found"`` or
+        ``"collision"``. Pinned by
+        ``tests/test_session_thread_partition.py::TestListContextAuthorsResolution``.
+
         Args:
             project: Project to inspect.
             user: Optional user filter (None = all users for the project).
@@ -1028,7 +1049,10 @@ class SessionTools:
             )
 
         try:
-            raw = self.memory.list_context_authors(project, user or "")
+            raw = self.memory.list_context_authors(
+                project, user or "", join_identity=False,
+            )
+            identities_by_user: dict[str, dict[str, Any]] = {}
             authors = []
             for entry in raw:
                 updated_at = None
@@ -1040,25 +1064,48 @@ class SessionTools:
                         pass
                 elif isinstance(value, datetime):
                     updated_at = value
+
+                entry_author = entry.get("author", "")
+                entry_user = entry.get("user", "")
+                canonical: Optional[str] = None
+                reason: Optional[str] = None
                 identity_info = None
-                ident_raw = entry.get("identity")
-                if isinstance(ident_raw, dict):
-                    identity_info = IdentityInfo(
-                        identity_name=ident_raw.get("identity_name", ""),
-                        user=ident_raw.get("user", ""),
-                        allowed_roles=list(ident_raw.get("allowed_roles") or []),
-                        independence_class=ident_raw.get("independence_class", ""),
-                        persona_description=ident_raw.get("persona_description", ""),
-                        created_at=ident_raw.get("created_at", ""),
-                        updated_at=ident_raw.get("updated_at", ""),
-                    )
+                if entry_author:
+                    if entry_user not in identities_by_user:
+                        identities_by_user[entry_user] = (
+                            {
+                                i.identity_name: i
+                                for i in self.memory.list_identities(entry_user)
+                                if i.identity_name
+                            }
+                            if entry_user
+                            else {}
+                        )
+                    by_name = identities_by_user[entry_user]
+                    try:
+                        canonical = resolve_in(list(by_name), entry_author)
+                    except PartitionNotFoundError as e:
+                        reason = "collision" if e.collisions else "not_found"
+                    else:
+                        ident = by_name[canonical]
+                        identity_info = IdentityInfo(
+                            identity_name=ident.identity_name,
+                            user=ident.user,
+                            allowed_roles=list(ident.allowed_roles),
+                            independence_class=ident.independence_class,
+                            persona_description=ident.persona_description,
+                            created_at=ident.created_at,
+                            updated_at=ident.updated_at,
+                        )
                 authors.append(ContextAuthor(
-                    author=entry.get("author", ""),
-                    user=entry.get("user", ""),
+                    author=entry_author,
+                    user=entry_user,
                     current_phase=entry.get("current_phase", ""),
                     current_task=entry.get("current_task", ""),
                     updated_at=updated_at,
                     identity=identity_info,
+                    canonical_author=canonical,
+                    unresolved_reason=reason,
                 ))
 
             return ContextAuthorsResult(
@@ -1231,6 +1278,42 @@ class SessionTools:
             )
 
         owner = user or self.user_name
+
+        # ADR-11 injectivity before any write (rev3 §2 msg-554, as amended by
+        # rev3.1 Obj-3-1 msg-556): judge the identity set as it would be after
+        # this write, with the resolver's own rule (``check_identity_set``),
+        # so the order of registration does not matter. A collision that
+        # involves ``identity_name`` refuses the write; a different spelling
+        # is never treated as an update of the existing record. A set that
+        # cannot be read refuses too (fail-closed). The check and the write
+        # are not atomic (best-effort); atomic identity creation is tracked
+        # on T-prismind-identity-create-atomic. Pinned by
+        # ``tests/test_session_thread_partition.py::TestUpsertIdentityInjectivity``.
+        try:
+            registered = [
+                i.identity_name for i in self.memory.list_identities(owner)
+                if i.identity_name
+            ]
+        except Exception as e:
+            logger.error(f"Failed to list identities: {e}")
+            return UpsertIdentityResult(
+                success=False,
+                message=f"identity一覧を読めないため保存しませんでした: {e}",
+            )
+        collisions = [
+            c for c in check_identity_set(set(registered) | {identity_name})
+            if identity_name in c.names
+        ]
+        if collisions:
+            names = sorted({n for c in collisions for n in c.names})
+            return UpsertIdentityResult(
+                success=False,
+                message=(
+                    f"identity '{identity_name}' は既存の identity と正規化後の名前が衝突するため"
+                    f"保存しませんでした (衝突: {', '.join(names)})。"
+                ),
+            )
+
         existing = self.memory.get_identity(owner, identity_name)
 
         if keep_allowed_roles:

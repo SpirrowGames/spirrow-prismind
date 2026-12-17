@@ -62,6 +62,14 @@ def store():
     _seed(s, DEFAULT_USER, "DEFAULT-MARKER")
     _seed(s, BOB, "BOB-MARKER")
     s.set_current_project(DEFAULT_USER, PROJECT)
+    # AUTHOR is a registered identity of both users, so the legacy session
+    # tools resolve it (ADR-11 resolver on legacy keys, thread
+    # T-prismind-adr11-resolver-remaining-paths rev3 §1). Registering it is
+    # harmless on the base revision too.
+    for user in (DEFAULT_USER, BOB):
+        s.save_identity(Identity(
+            identity_name=AUTHOR, user=user, independence_class="main-chain",
+        ))
     return s
 
 

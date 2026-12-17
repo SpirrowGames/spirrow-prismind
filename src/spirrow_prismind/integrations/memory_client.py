@@ -1573,6 +1573,7 @@ class MemoryClient:
         self,
         project: str,
         user: str = "",
+        join_identity: bool = True,
     ) -> list[dict[str, Any]]:
         """List the distinct context authors that have saved state for a project.
 
@@ -1583,6 +1584,9 @@ class MemoryClient:
         Args:
             project: Project to inspect.
             user: Optional user filter (empty = all users for the project).
+            join_identity: When False, ``identity`` is left None and no
+                identity record is read; ``SessionTools.list_context_authors``
+                passes False and joins on the resolved name itself.
 
         Returns:
             One dict per distinct author, each with ``author`` (empty string for
@@ -1615,7 +1619,7 @@ class MemoryClient:
             # lets callers see allowed_roles / persona_description without a
             # second round-trip. Authors that pre-date identity records simply
             # carry identity=None.
-            if s.author and s.user:
+            if join_identity and s.author and s.user:
                 ident = self.get_identity(s.user, s.author)
                 if ident is not None:
                     entry["identity"] = _identity_to_response_dict(ident)
