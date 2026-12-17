@@ -68,10 +68,18 @@ def _normalize_excludes(
     spirrow-prismind T-prismind-search-knowledge-exclude-categories, msg-429
     §1).
 
+    A bare string is one category, not an iterable of characters:
+    ``"task"`` gives ``("task",)``, never ``("t", "a", "s", "k")`` (PR #56
+    gate round 1, finding 1; pinned by
+    ``tests/test_rag_client_knowledge_where.py::test_bare_string_is_one_category``
+    and ``::test_bare_string_excludes_that_category_only``).
+
     Pinned by ``tests/test_rag_client_knowledge_where.py::test_normalize_excludes``.
     """
     if not exclude_categories:
         return ()
+    if isinstance(exclude_categories, str):
+        exclude_categories = (exclude_categories,)
     seen: dict[str, None] = {}
     for raw in exclude_categories:
         if not isinstance(raw, str):

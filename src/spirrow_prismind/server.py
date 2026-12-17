@@ -1288,7 +1288,9 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Categories to leave out. Omitted or empty excludes "
+                        "Categories to leave out. Each name is matched after "
+                        "trimming surrounding whitespace, and blank names are "
+                        "ignored. Omitted or empty excludes "
                         "nothing; entries without a category are never "
                         "excluded. The exclusion is sent to the RAG server "
                         "with the search, and results are filtered again "

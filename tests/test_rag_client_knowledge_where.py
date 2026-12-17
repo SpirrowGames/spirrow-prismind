@@ -240,3 +240,36 @@ def test_post_filter_drops_excluded_even_if_server_ignores_nin():
 
     assert [d.doc_id for d in result.documents] == ["a", "b", "c"]
     assert result.total_count == 3
+
+
+# ---------------------------------------------------------------------------
+# A bare string is one category (PR #56 gate round 1, finding 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("task", ("task",)), (" task ", ("task",)), ("   ", ()), ("a", ("a",))],
+)
+def test_bare_string_is_one_category(raw, expected):
+    """``Iterable[str]`` admits ``str``; iterating it would exclude each
+    character instead of the category."""
+    assert _normalize_excludes(raw) == expected
+
+
+def test_bare_string_excludes_that_category_only():
+    """``"task"`` drops the ``task`` row and keeps an unrelated ``a`` row,
+    in both the ``$nin`` clause and the post-filter."""
+    rows = [_doc("t", category="task"), _doc("s", category="a"), _doc("n")]
+    client = RAGClient(base_url="http://rag.invalid")
+    with patch.object(
+        RAGClient,
+        "search",
+        return_value=RAGSearchResult(success=True, documents=rows),
+    ) as search:
+        result = client.search_knowledge(
+            query="fold", n_results=5, exclude_categories="task"
+        )
+
+    assert search.call_args.kwargs["where"] == {"category": {"$nin": ["task"]}}
+    assert [d.doc_id for d in result.documents] == ["s", "n"]
