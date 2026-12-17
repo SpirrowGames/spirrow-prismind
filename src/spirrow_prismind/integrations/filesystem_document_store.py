@@ -104,6 +104,56 @@ CANONICAL = "canonical"
 STALE_TEMP_SECONDS = 3600.0
 
 
+def _file_identity(path: Path) -> Optional[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of ``path`` itself, or None if it is gone.
+
+    Only absence is None; any other lookup error propagates (PR #62 gate
+    round 1, finding 8).
+    """
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+def _two_paths(
+    doc_id: str, path: Path, destination: Path, why: str
+) -> "DocumentStoreError":
+    """The error of a move that may have left a document at both paths."""
+    return DocumentStoreError(
+        f"Moving '{doc_id}' failed: {why}. Both paths may now hold a "
+        f"document ('{path}', '{destination}'); resolve them by hand."
+    )
+
+
+def _roll_back(
+    doc_id: str, path: Path, destination: Path, why: str, still_published: Any
+) -> Optional["DocumentStoreError"]:
+    """Remove the destination a move published; the source stays.
+
+    ``still_published()`` must confirm the destination is still the file
+    the move put there; otherwise, or if removing it fails, it is left
+    alone and a two-path error is returned. None means it was removed.
+    """
+    try:
+        if not still_published():
+            return _two_paths(
+                doc_id, path, destination,
+                f"{why}, and the destination is no longer the file this "
+                "move published, so it was left alone",
+            )
+        destination.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as rollback_error:
+        return _two_paths(
+            doc_id, path, destination,
+            f"{why}, and removing the destination again failed too "
+            f"({rollback_error!r})",
+        )
+    return None
+
+
 # The registry's own repository. It is the one place real infra values belong,
 # so it is neither substituted on write nor reported by the §3.1 check.
 DOCS_REPO = "spirrow-docs"
@@ -953,30 +1003,48 @@ class FilesystemDocumentStore(DocumentStore):
             self._require_same_access(target, tmp, "document")
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
-        """Rename a working-tier document under the source's and the
-        destination's locks.
+        """Move a working-tier document, without overwriting the destination.
 
-        Stage 2b-1's move: develop's ``rename``, made to take part in the
-        lock protocol of :meth:`write` and archive (thread
-        T-prismind-memory-server-url-hits-mcp-proxy msg-676 / msg-678). A
-        move whose two lock keys are equal is refused before any lock is
-        taken. Under both locks the source's bytes must still be ``doc_id``
-        (:meth:`_check_identity`; pinned by ``tests/
-        test_filesystem_document_store.py::TestReusedPath::
-        test_move_does_not_move_b``), the id must not change at the
-        destination (pinned by ``tests/test_filesystem_document_store.py::
-        TestMoveStage2b1::test_provisional_id_move_is_refused``), and no
-        directory entry may exist at the destination, a dangling symlink
-        included (``lstat``; pinned by ``tests/
-        test_filesystem_document_store.py::TestMoveStage2b1::
-        test_dangling_symlink_destination_is_refused``); then the source is
-        renamed. A destination created after that check by something
-        outside the lock protocol can still be overwritten by POSIX
-        ``rename``, and a source replaced between the read and the rename
-        by something outside it is not detected: stage 2b-2 replaces this
-        with the full move. The lock behaviour is pinned by ``tests/
-        test_document_tools_store_rejections.py`` (the ``test_move_*``
-        lock tests).
+        Source and destination are locked together (in a fixed order, so
+        two moves cannot deadlock), and a write that read the source before
+        the move finds it gone and fails instead of recreating it at the old
+        path (pinned by ``tests/test_filesystem_document_store.py::
+        TestConditionalWrite::test_write_after_move_does_not_recreate``).
+
+        Stage 2b-2 keeps every check of the stage 2b-1 move (thread
+        T-prismind-memory-server-url-hits-mcp-proxy msg-690):
+
+        - a move whose two lock keys are equal is refused before any lock is
+          taken (``tests/test_document_tools_store_rejections.py::
+          test_move_onto_itself_is_refused_before_locking``);
+        - the locks are the ones write and archive take, so a move of, or
+          onto, a document being published waits for it (``tests/
+          test_document_tools_store_rejections.py::
+          test_move_of_the_target_waits_for_the_publisher`` and
+          ``::test_move_onto_the_target_waits_and_is_refused``);
+        - under both locks the source's bytes must still be ``doc_id``
+          (``tests/test_filesystem_document_store.py::TestReusedPath::
+          test_move_does_not_move_b``) and the id must not change at the
+          destination: a document without frontmatter ``id`` derives its id
+          from its path, so moving it is refused (PR #62 gate round 1,
+          finding 7; ``TestMoveStage2b1::test_provisional_id_move_is_refused``);
+        - an occupied destination name is refused, a dangling symlink
+          included (``lstat``; ``TestMoveStage2b1::
+          test_dangling_symlink_destination_is_refused``), and the link that
+          publishes the document refuses a name taken after that check
+          (``TestMoveRollback::test_destination_taken_after_check_is_kept``).
+
+        The bytes and the inode are read from one open descriptor (PR #62
+        gate round 1, finding 3). Right after the link the destination must
+        be that inode holding those bytes; a source replaced (``TestMoveRollback::
+        test_source_swapped_before_link_is_undone``) or rewritten in place
+        (PR #63 gate round 1, finding 2; ``TestMoveRollback::
+        test_source_rewritten_before_link_is_undone``) after the read has its
+        extra name removed again and the move fails.
+
+        A move across a mount boundary (``EXDEV``) is refused and the source
+        is left as it was: no copy is made (PR #63 gate round 1, findings 1
+        and 7, cut; ``TestMoveRollback::test_cross_device_move_is_refused``).
         """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
@@ -999,18 +1067,9 @@ class FilesystemDocumentStore(DocumentStore):
             )
 
         with doc_lock(path, destination):
+            raw, published = self._read_for_move(doc_id, repo, path, destination)
             try:
-                raw = read_bytes(path)
-            except FileNotFoundError:
-                raise DocumentNotFound(doc_id) from None
-            frontmatter = self._check_identity(doc_id, path, raw)
-            if self._doc_id_for(repo, destination, frontmatter) != doc_id:
-                raise DocumentStoreError(
-                    f"Cannot move '{doc_id}': it has no frontmatter 'id' and "
-                    "its provisional id would change at the destination. "
-                    "Add an 'id' first."
-                )
-            try:
+                # lstat, not exists(): a dangling symlink occupies the name.
                 destination.lstat()
             except FileNotFoundError:
                 pass
@@ -1018,9 +1077,253 @@ class FilesystemDocumentStore(DocumentStore):
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
                 )
-            path.rename(destination)
+            try:
+                # link refuses to overwrite on every platform; rename would
+                # silently replace on POSIX.
+                os.link(path, destination)
+            except FileExistsError:
+                raise DocumentStoreError(
+                    f"Cannot move '{doc_id}': '{destination}' already exists"
+                ) from None
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                raise DocumentStoreError(
+                    f"Cannot move '{doc_id}': '{destination}' is on another "
+                    "filesystem or mount than the document, and moving "
+                    "across mounts is not supported; the document was not "
+                    "moved."
+                ) from e
+            self._undo_if_source_changed(doc_id, path, destination, published, raw)
+            self._remove_moved_source(doc_id, path, destination, published, raw)
             self._index_cache = None
         return doc_id
+
+    def _read_for_move(
+        self, doc_id: str, repo: str, path: Path, destination: Path
+    ) -> tuple[bytes, tuple[int, int]]:
+        """The source's bytes and ``(st_dev, st_ino)``, from one descriptor.
+
+        Refuses unless the bytes are ``doc_id`` and would still be
+        ``doc_id`` at ``destination``.
+        """
+        try:
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            raise DocumentNotFound(doc_id) from None
+        try:
+            st = os.fstat(fd)
+            chunks = []
+            while chunk := os.read(fd, 1 << 20):
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        raw = b"".join(chunks)
+        frontmatter = self._check_identity(doc_id, path, raw)
+        if self._doc_id_for(repo, destination, frontmatter) != doc_id:
+            raise DocumentStoreError(
+                f"Cannot move '{doc_id}': it has no frontmatter 'id' and "
+                "its provisional id would change at the destination. "
+                "Add an 'id' first."
+            )
+        return raw, (st.st_dev, st.st_ino)
+
+    @staticmethod
+    def _undo_if_source_changed(
+        doc_id: str,
+        path: Path,
+        destination: Path,
+        published: tuple[int, int],
+        raw: bytes,
+    ) -> None:
+        """Take the link back if it published something other than ``raw``.
+
+        The link names the source's *current* file. If that is no longer
+        the file read (replaced, PR #62 gate round 1, finding 3) or no
+        longer holds the bytes read (rewritten in place, PR #63 gate round
+        1, finding 2), the destination is only an extra name for the
+        source's current file, so removing it loses nothing; that goes
+        through :func:`_roll_back` like every other rollback (finding 6;
+        pinned by ``tests/test_filesystem_document_store.py::
+        TestMoveRollback::test_source_swapped_before_link_is_undone``,
+        ``::test_source_rewritten_before_link_is_undone`` and
+        ``::test_failed_early_undo_is_reported``). Lookup errors are left
+        to :meth:`_remove_moved_source`, which reports them.
+
+        The destination is removed only if, after the byte comparison, the
+        source still names ``linked`` too: a source removed or replaced
+        meanwhile may leave the destination as the only copy, so it is kept
+        and both paths are reported (PR #63 gate round 2, finding 1; pinned
+        by ``TestMoveRollback::test_source_gone_during_early_check_keeps_destination``).
+        """
+        try:
+            linked = _file_identity(destination)
+            changed = (
+                linked is not None
+                and linked == _file_identity(path)
+                and (linked != published or read_bytes(destination) != raw)
+            )
+        except OSError:
+            return
+        if not changed:
+            return
+        why = f"the source '{path}' changed while it was being moved"
+        try:
+            source_now = _file_identity(path)
+        except OSError as inspect_error:
+            raise _two_paths(
+                doc_id, path, destination,
+                f"{why}, and it could not be inspected again "
+                f"({inspect_error!r}), so the destination was kept",
+            ) from inspect_error
+        if source_now != linked:
+            raise _two_paths(
+                doc_id, path, destination,
+                f"{why}, and it is no longer the file the destination names "
+                "(removed or replaced), so the destination was kept",
+            )
+        raise _roll_back(
+            doc_id, path, destination, why,
+            lambda: _file_identity(destination) == linked,
+        ) or DocumentStoreError(
+            f"Moving '{doc_id}' failed: {why}. The move was undone; retry it."
+        )
+
+    @staticmethod
+    def _remove_moved_source(
+        doc_id: str,
+        path: Path,
+        destination: Path,
+        published: tuple[int, int],
+        raw: bytes,
+    ) -> None:
+        """Remove a move's source once the destination is published.
+
+        ``published`` is the ``(st_dev, st_ino)`` the move read the source
+        from and linked at ``destination``; ``raw`` the bytes it read.
+
+        Before the source is removed (PR #60 gate round 3, findings 3 and
+        4):
+
+        - the destination must still be the published file holding ``raw``.
+          If not, the source is kept and the move fails with a
+          :class:`DocumentStoreError` naming both paths (pinned by
+          ``tests/test_filesystem_document_store.py::TestMoveRollback::
+          test_destination_replaced_before_unlink_keeps_source``);
+        - the source must still be that file holding ``raw``. If not, it is
+          kept, the published destination is removed again, and the move
+          fails (``TestMoveRollback::test_source_replaced_after_link_is_kept``).
+
+        A source that is gone -- found missing, or missing when unlinked --
+        leaves the destination as the only copy, so it is kept
+        (``TestMoveRollback::test_source_removed_after_link_keeps_destination``
+        and ``::test_source_removed_during_unlink_keeps_destination``). A
+        file that cannot be inspected (any error but absence) is reported
+        with both paths and nothing is removed (``TestMoveRollback::
+        test_uninspectable_source_keeps_both``).
+
+        These checks run just before the unlink; an editor acting between
+        them and the unlink is not detected, the store's locks do not
+        exclude editors.
+
+        If unlinking the source fails, the destination is removed again only
+        if the source is demonstrably still the published file (the unlink
+        may have taken effect before the error, PR #63 gate round 1,
+        finding 3) and the destination still is too; the original error
+        propagates (``TestMoveRollback::
+        test_source_unlink_failure_removes_destination``). A source that is
+        gone after a failed unlink keeps the destination, and an interrupt
+        such as ``KeyboardInterrupt`` is re-raised as it is
+        (``TestMoveRollback::test_error_after_unlink_keeps_destination``
+        and ``::test_interrupt_before_unlink_rolls_back_and_reraises``).
+        Otherwise both
+        paths are reported (``TestMoveRollback::
+        test_replaced_destination_is_not_removed``,
+        ``::test_failed_rollback_is_reported``).
+        """
+        def still_published() -> bool:
+            if _file_identity(destination) != published:
+                return False
+            try:
+                return read_bytes(destination) == raw
+            except FileNotFoundError:
+                return False
+
+        def source_gone() -> DocumentStoreError:
+            return DocumentStoreError(
+                f"Moving '{doc_id}' failed: the source '{path}' was removed "
+                "by someone else while it was being moved; the document is "
+                f"kept at '{destination}'."
+            )
+
+        try:
+            if not still_published():
+                raise _two_paths(
+                    doc_id, path, destination,
+                    f"the destination '{destination}' was replaced or changed "
+                    "after this move published it, so the source was kept and "
+                    "the destination left alone",
+                )
+            now = _file_identity(path)
+            if now is None:
+                raise source_gone()
+            # Only the source is read here, so absence is the source's.
+            changed = now != published or read_bytes(path) != raw
+        except FileNotFoundError:
+            raise source_gone() from None
+        except OSError as inspect_error:
+            raise _two_paths(
+                doc_id, path, destination,
+                f"the files could not be inspected ({inspect_error!r}), so "
+                "nothing was removed",
+            ) from inspect_error
+        if changed:
+            why = f"the source '{path}' changed while it was being moved"
+            raise _roll_back(
+                doc_id, path, destination, why, still_published
+            ) or DocumentStoreError(
+                f"Moving '{doc_id}' failed: {why}. The source was kept and "
+                "the move was undone; retry it."
+            )
+
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            raise source_gone() from None
+        except BaseException as unlink_error:
+            interrupted = not isinstance(unlink_error, Exception)
+            why = f"the source could not be removed ({unlink_error!r})"
+            try:
+                now = _file_identity(path)
+            except OSError as inspect_error:
+                if interrupted:
+                    raise unlink_error
+                raise _two_paths(
+                    doc_id, path, destination,
+                    f"{why}, and it could not be inspected afterwards "
+                    f"({inspect_error!r}), so nothing more was removed",
+                ) from unlink_error
+            if now is None:
+                # The unlink took effect: the destination is the only copy.
+                if interrupted:
+                    raise unlink_error
+                raise DocumentStoreError(
+                    f"Moving '{doc_id}': removing the source reported "
+                    f"{unlink_error!r}, but the source is gone; the document "
+                    f"is kept at '{destination}'."
+                ) from unlink_error
+            if now != published:
+                if interrupted:
+                    raise unlink_error
+                raise _two_paths(
+                    doc_id, path, destination,
+                    f"{why}, and it is now another file, so the destination "
+                    "was kept",
+                ) from unlink_error
+            error = _roll_back(doc_id, path, destination, why, still_published)
+            if error is not None and not interrupted:
+                raise error from unlink_error
+            raise
 
     def delete(self, doc_id: str, *, permanent: bool = False) -> None:
         """Archive by default (design §6.3), unlink only when asked.
