@@ -471,8 +471,10 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
         },
     )),
     user_scoped(Tool(
+        # The reachability note in this description is pinned by
+        # tests/test_session_thread_partition.py::TestListContextAuthorsResolution::test_listed_variant_is_not_reachable_through_its_canonical_name.
         name="list_context_authors",
-        description="List the distinct context authors/roles that have saved session state for a project. Use this to avoid creating duplicate contexts from naming variations and to check whether your own author's context already exists. Each entry carries an 'identity' object (or null) joined from the cross-project identity record (see upsert_identity), so callers see allowed_roles without a second lookup. The author is resolved to its registered identity (ADR-2026-05-29-11: normalised spelling or explicit alias); 'canonical_author' is that name (null when unresolved), the identity is joined on it, and 'unresolved_reason' is null, 'not_found' or 'collision'. Spelling variants stay separate entries.",
+        description="List the distinct context authors/roles that have saved session state for a project. Use this to avoid creating duplicate contexts from naming variations and to check whether your own author's context already exists. Each entry carries an 'identity' object (or null) joined from the cross-project identity record (see upsert_identity), so callers see allowed_roles without a second lookup. The author is resolved to its registered identity (ADR-2026-05-29-11: normalised spelling or explicit alias); 'canonical_author' is that name (null when unresolved), the identity is joined on it, and 'unresolved_reason' is null, 'not_found' or 'collision'. Spelling variants stay separate entries. A resolved canonical_author does not mean the listed state is reachable under that name: session tools read only the key built from the canonical name, so an entry stored under another spelling (e.g. 'bohr' when 'Bohr' is registered) is listed with canonical_author 'Bohr' but is not returned by start_session for either spelling.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -529,10 +531,14 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "independence_class is required on every upsert (re-declared, not preserved) -- "
             "this is the '書き忘れ不能' guarantee. allowed_roles is required unless "
             "keep_allowed_roles=True. persona_description defaults to preserve-on-omit. "
-            "A name that would collide with a registered identity of the same user after "
+            "Before writing, the name is checked against the user's identity set as read "
+            "at that moment: a name that would collide with a registered identity after "
             "normalisation (case / whitespace / '_' / '-') or through an explicit alias is "
-            "refused (success=false, nothing written); a different spelling never updates "
-            "the existing record. "
+            "refused (success=false, nothing written), and a different spelling never "
+            "updates the existing record. This check is best-effort, not atomic: two "
+            "concurrent registrations of colliding names can both pass it and both be "
+            "written (atomic creation is tracked separately); the resolver then refuses "
+            "the ambiguous name rather than picking one. "
             "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
             "step (iii) G1); the runtime form is self-declared on session state. A "
             "non-null embodiment argument is refused and nothing is written."

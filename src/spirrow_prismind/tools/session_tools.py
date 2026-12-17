@@ -30,6 +30,7 @@ from ..models import (
     UpsertIdentityResult,
 )
 from ..integrations.memory_client import (
+    _identity_to_response_dict,
     validate_embodiment,
     validate_session_partition,
 )
@@ -47,6 +48,20 @@ from ..models.session import (
 from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
+
+
+def _identity_info_from_response_dict(ident_raw: dict[str, Any]) -> IdentityInfo:
+    """Map an identity response dict (``_identity_to_response_dict``) to
+    ``IdentityInfo``: the one mapping ``list_context_authors`` uses."""
+    return IdentityInfo(
+        identity_name=ident_raw.get("identity_name", ""),
+        user=ident_raw.get("user", ""),
+        allowed_roles=list(ident_raw.get("allowed_roles") or []),
+        independence_class=ident_raw.get("independence_class", ""),
+        persona_description=ident_raw.get("persona_description", ""),
+        created_at=ident_raw.get("created_at", ""),
+        updated_at=ident_raw.get("updated_at", ""),
+    )
 
 
 class SessionPartitionError(ValueError):
@@ -1083,19 +1098,15 @@ class SessionTools:
                         )
                     by_name = identities_by_user[entry_user]
                     try:
-                        canonical = resolve_in(list(by_name), entry_author)
+                        canonical = resolve_in(by_name, entry_author)
                     except PartitionNotFoundError as e:
                         reason = "collision" if e.collisions else "not_found"
                     else:
-                        ident = by_name[canonical]
-                        identity_info = IdentityInfo(
-                            identity_name=ident.identity_name,
-                            user=ident.user,
-                            allowed_roles=list(ident.allowed_roles),
-                            independence_class=ident.independence_class,
-                            persona_description=ident.persona_description,
-                            created_at=ident.created_at,
-                            updated_at=ident.updated_at,
+                        # The same conversion boundary the low-level join
+                        # uses (``_identity_to_response_dict``), then the
+                        # one dict -> IdentityInfo mapping below.
+                        identity_info = _identity_info_from_response_dict(
+                            _identity_to_response_dict(by_name[canonical])
                         )
                 authors.append(ContextAuthor(
                     author=entry_author,

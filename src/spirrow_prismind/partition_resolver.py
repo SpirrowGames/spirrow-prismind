@@ -168,7 +168,8 @@ def resolve_partition(memory: Any, user: str, author: str) -> str:
 def resolve_in(names: Iterable[str], author: str) -> str:
     """Return the canonical name ``author`` resolves to within ``names``.
 
-    ``names`` is one user's registered identity set. Order (msg-201 §1):
+    ``names`` is one user's registered identity set (any iterable of names,
+    e.g. a dict keyed by name). Order (msg-201 §1):
       1. the normalised author equals the normalised name of exactly one
          name -> that name;
       2. otherwise ``EXPLICIT_ALIASES`` -> its target, only if that target is

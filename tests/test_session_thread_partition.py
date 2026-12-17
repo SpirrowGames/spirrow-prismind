@@ -1003,6 +1003,48 @@ class TestListContextAuthorsResolution:
             k for k in store.get_all_entries() if k.startswith(IDENTITY_PREFIX)
         )
 
+    def test_alias_entry_carries_the_full_identity_payload(self, server, store):
+        # Gate round 1 Obj-2: the joined identity of an alias entry keeps the
+        # whole payload, field for field, through the dispatched JSON.
+        store.save_identity(Identity(
+            identity_name="Bohr", user=DEFAULT_USER,
+            allowed_roles=["proposer", "reviewer"],
+            independence_class="main-chain",
+            persona_description="Bohr persona",
+        ))
+        stored = store.get_identity(DEFAULT_USER, "Bohr")
+        assert stored.created_at and stored.updated_at
+        self._seed_raw(store, "bohr_main")
+
+        out = call(server, "list_context_authors", {"project": PROJECT})
+
+        json.dumps(out)  # serializable as a whole
+        (entry,) = [a for a in out["authors"] if a["author"] == "bohr_main"]
+        assert entry["canonical_author"] == "Bohr"
+        assert entry["unresolved_reason"] is None
+        assert entry["identity"] == {
+            "identity_name": "Bohr",
+            "user": DEFAULT_USER,
+            "allowed_roles": ["proposer", "reviewer"],
+            "independence_class": "main-chain",
+            "persona_description": "Bohr persona",
+            "created_at": stored.created_at,
+            "updated_at": stored.updated_at,
+        }
+
+    def test_listed_variant_is_not_reachable_through_its_canonical_name(
+        self, server, tools, store,
+    ):
+        # Gate round 1 Obj-5: a record stored under another spelling is
+        # listed with its canonical identity, but session tools read only the
+        # canonical key, so neither spelling returns it.
+        self._seed_raw(store, "bohr")
+        listed = call(server, "list_context_authors", {"project": PROJECT})
+        (entry,) = [a for a in listed["authors"] if a["author"] == "bohr"]
+        assert entry["canonical_author"] == "Bohr"
+        for spelling in ("bohr", "Bohr"):
+            assert tools.start_session(project=PROJECT, author=spelling).last_summary == ""
+
     def test_dispatch_carries_the_resolution(self, server, store):
         self._seed_raw(store, "bohr_main", "main")
         out = call(server, "list_context_authors", {"project": PROJECT})
