@@ -21,9 +21,23 @@ def _store(root: str) -> FilesystemDocumentStore:
     )
 
 
+def _ready(root, barrier, results, index):
+    """Build the store and wait for the others; on failure, report and
+    break the barrier so the others stop waiting too."""
+    try:
+        store = _store(root)
+        barrier.wait()
+        return store
+    except Exception as e:  # pragma: no cover - reported to the parent
+        barrier.abort()
+        results.put(("error", f"{index}: {e!r}"))
+        return None
+
+
 def create_worker(root, barrier, results, index):
-    store = _store(root)
-    barrier.wait()
+    store = _ready(root, barrier, results, index)
+    if store is None:  # pragma: no cover - reported to the parent
+        return
     try:
         store.create(
             project_id="spirrow-docs",
@@ -39,8 +53,9 @@ def create_worker(root, barrier, results, index):
 
 
 def update_worker(root, doc_id, expected, barrier, results, index):
-    store = _store(root)
-    barrier.wait()
+    store = _ready(root, barrier, results, index)
+    if store is None:  # pragma: no cover - reported to the parent
+        return
     try:
         store.write(doc_id, f"writer {index}\n", expected_revision=expected)
         results.put(("ok", index))

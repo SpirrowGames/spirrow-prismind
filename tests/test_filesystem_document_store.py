@@ -691,6 +691,7 @@ class TestStaleIndexAfterExternalRemoval:
 # index, msg-216 / msg-218 / msg-220 / msg-222 / msg-224)
 # ----------------------------------------------------------------------
 
+import hashlib
 import multiprocessing
 import threading
 
@@ -723,6 +724,29 @@ def _working_copy(store, root, body="v0\n"):
     return store.write(DESIGN_ID, body)
 
 
+def _run_workers(target, args_for, n=4):
+    """Run n spawn workers; always stop and join them (PR #62 gate round 1,
+    advisory 11). Workers wait at a bounded barrier and abort it if they
+    fail before reaching it, so one failure cannot strand the others."""
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(n, timeout=60)
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=target, args=(*args_for(i), barrier, queue, i))
+        for i in range(n)
+    ]
+    try:
+        for p in procs:
+            p.start()
+        return [queue.get(timeout=120) for _ in procs]
+    finally:
+        for p in procs:
+            p.join(timeout=10)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=10)
+
+
 def _run_threads(n, target):
     barrier = threading.Barrier(n)
     results: list = [None] * n
@@ -746,9 +770,20 @@ class TestRevision:
     """(a) revision covers frontmatter and body: sha256 of the raw bytes."""
 
     def test_read_revision_is_sha256_of_the_file(self, store, root):
-        doc = store.read(DESIGN_ID)
-        assert doc.revision == revision_of(_canonical_design(root).read_bytes())
-        assert doc.revision.startswith("sha256:")
+        """Against hashlib directly, not revision_of (PR #62 gate round 1,
+        finding 9): byte-distinct LF and CRLF files, same frontmatter."""
+        path = _canonical_design(root)
+        lf = path.read_bytes()
+        crlf = lf.replace(b"\n", b"\r\n")
+        revisions = []
+        for raw in (lf, crlf):
+            path.write_bytes(raw)
+            store._index_cache = None
+            doc = store.read(DESIGN_ID)
+            assert doc.revision == "sha256:" + hashlib.sha256(raw).hexdigest()
+            revisions.append((doc.revision, doc.frontmatter))
+        assert revisions[0][0] != revisions[1][0]
+        assert revisions[0][1] == revisions[1][1]
 
     def test_frontmatter_only_change_changes_revision(self, store, root):
         before = store.read(DESIGN_ID)
@@ -785,21 +820,9 @@ class TestConditionalCreate:
         assert _tmp_files(path.parent) == []
 
     def test_concurrent_creates_across_processes_one_wins(self, root):
-        ctx = multiprocessing.get_context("spawn")
-        barrier = ctx.Barrier(4)
-        queue = ctx.Queue()
-        procs = [
-            ctx.Process(
-                target=workers.create_worker,
-                args=(str(root), barrier, queue, i),
-            )
-            for i in range(4)
-        ]
-        for p in procs:
-            p.start()
-        outcomes = [queue.get(timeout=120) for _ in procs]
-        for p in procs:
-            p.join(timeout=60)
+        outcomes = _run_workers(
+            workers.create_worker, lambda i: (str(root),)
+        )
         kinds = [o[0] for o in outcomes]
         assert kinds.count("ok") == 1, outcomes
         assert kinds.count("exists") == 3, outcomes
@@ -916,21 +939,9 @@ class TestConditionalWrite:
         self, store, root
     ):
         rev = _working_copy(store, root)
-        ctx = multiprocessing.get_context("spawn")
-        barrier = ctx.Barrier(4)
-        queue = ctx.Queue()
-        procs = [
-            ctx.Process(
-                target=workers.update_worker,
-                args=(str(root), DESIGN_ID, rev, barrier, queue, i),
-            )
-            for i in range(4)
-        ]
-        for p in procs:
-            p.start()
-        outcomes = [queue.get(timeout=120) for _ in procs]
-        for p in procs:
-            p.join(timeout=60)
+        outcomes = _run_workers(
+            workers.update_worker, lambda i: (str(root), DESIGN_ID, rev)
+        )
         kinds = [o[0] for o in outcomes]
         assert kinds.count("ok") == 1, outcomes
         assert kinds.count("mismatch") == 3, outcomes
@@ -946,26 +957,15 @@ class TestConditionalWrite:
 
         monkeypatch.setenv(LOCK_DIR_ENV, str(tmp_path / "shared-locks"))
         rev = _working_copy(store, root)
-        ctx = multiprocessing.get_context("spawn")
-        barrier = ctx.Barrier(4)
-        queue = ctx.Queue()
         tmpdirs = []
         for i in range(4):
             d = tmp_path / f"tmp{i}"
             d.mkdir()
             tmpdirs.append(str(d))
-        procs = [
-            ctx.Process(
-                target=workers.update_worker_own_tmpdir,
-                args=(str(root), DESIGN_ID, rev, tmpdirs[i], barrier, queue, i),
-            )
-            for i in range(4)
-        ]
-        for p in procs:
-            p.start()
-        outcomes = [queue.get(timeout=120) for _ in procs]
-        for p in procs:
-            p.join(timeout=60)
+        outcomes = _run_workers(
+            workers.update_worker_own_tmpdir,
+            lambda i: (str(root), DESIGN_ID, rev, tmpdirs[i]),
+        )
         kinds = [o[0] for o in outcomes]
         assert kinds.count("ok") == 1, outcomes
         assert kinds.count("mismatch") == 3, outcomes
@@ -1280,165 +1280,21 @@ class TestFrontmatterWrite:
         assert not (root / "_work/spirrow-docs/docs/platform/draft.md").exists()
         assert provisional.read_text(encoding="utf-8") == self.PROVISIONAL
 
+    def test_frontmatter_shaped_body_is_refused(self, store, root, provisional):
+        """PR #62 gate round 1, finding 2: the rendered bytes are checked,
+        so a body starting with a frontmatter block cannot change the id."""
+        doc_id = "spirrow-docs:platform/plain"
+        with pytest.raises(DocumentStoreError, match="change the id"):
+            store.write(doc_id, "---\nid: other:document\n---\nreplacement\n")
+        assert not (root / "_work/spirrow-docs/docs/platform/plain.md").exists()
+        assert store.read(doc_id).body == NO_FRONTMATTER_DOC
+
     def test_provisional_id_kept_is_accepted(self, store, provisional):
         doc_id = "platform:platform/draft"
         store.write(doc_id, None, frontmatter={"product": "platform", "title": "T"})
         assert store.read(doc_id).frontmatter["title"] == "T"
         store.write(doc_id, None, frontmatter={"id": doc_id, "title": "U"})
         assert store.read(doc_id).frontmatter == {"id": doc_id, "title": "U"}
-
-
-class TestMoveAcrossMounts:
-    """move's EXDEV fallback: copy, publish without overwriting, then unlink."""
-
-    @staticmethod
-    def _exdev_for(monkeypatch, source):
-        real_link = os.link
-
-        def link(src, dst, *args, **kwargs):
-            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
-                raise OSError(errno.EXDEV, "Invalid cross-device link")
-            return real_link(src, dst, *args, **kwargs)
-
-        monkeypatch.setattr(os, "link", link)
-
-    def _dest(self, root):
-        return root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
-
-    def test_exdev_move_copies_and_removes_source(self, store, root, monkeypatch):
-        _working_copy(store, root, "v0\n")
-        source = _working_design(root)
-        raw = source.read_bytes()
-        if sys.platform != "win32":
-            os.chmod(source, 0o600)
-        self._exdev_for(monkeypatch, source)
-
-        assert store.move(
-            DESIGN_ID, project_id="spirrow-docs", folder_path="moved"
-        ) == DESIGN_ID
-        dest = self._dest(root)
-        assert dest.read_bytes() == raw
-        assert not source.exists()
-        if sys.platform != "win32":
-            assert stat.S_IMODE(dest.stat().st_mode) == 0o600
-        assert _tmp_files(dest.parent) == []
-        assert store.read(DESIGN_ID).body == "v0\n"
-
-    def test_exdev_source_swapped_during_link_is_refused(
-        self, store, root, monkeypatch
-    ):
-        """Round 2 finding 5: the bytes copied are checked, not only the
-        bytes read before the link attempt."""
-        _working_copy(store, root)
-        source = _working_design(root)
-        real_link = os.link
-
-        def swap_then_exdev(src, dst, *args, **kwargs):
-            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
-                source.write_text(OTHER_DOC, encoding="utf-8")
-                raise OSError(errno.EXDEV, "Invalid cross-device link")
-            return real_link(src, dst, *args, **kwargs)
-
-        monkeypatch.setattr(os, "link", swap_then_exdev)
-        with pytest.raises(DocumentNotFound):
-            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
-        assert source.read_text(encoding="utf-8") == OTHER_DOC
-        assert not self._dest(root).exists()
-
-    def test_exdev_source_replaced_after_copy_is_kept(
-        self, store, root, monkeypatch
-    ):
-        """PR #60 gate round 3, finding 3: the source rewritten in place
-        after the copy was read keeps its new bytes; the copy is removed."""
-        _working_copy(store, root)
-        source = _working_design(root)
-        dest = self._dest(root)
-        real_link = os.link
-
-        def link(src, dst, *args, **kwargs):
-            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
-                raise OSError(errno.EXDEV, "Invalid cross-device link")
-            real_link(src, dst, *args, **kwargs)
-            with open(source, "ab") as f:  # same inode, new bytes
-                f.write(b"editor's line\n")
-
-        monkeypatch.setattr(os, "link", link)
-        with pytest.raises(DocumentStoreError, match="changed while"):
-            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
-        assert source.read_bytes().endswith(b"editor's line\n")
-        assert not dest.exists()
-        assert _tmp_files(dest.parent) == []
-
-    def test_exdev_publish_failure_leaves_source(self, store, root, monkeypatch):
-        _working_copy(store, root)
-        source = _working_design(root)
-        before = source.read_bytes()
-        real_link = os.link
-
-        def link(src, dst, *args, **kwargs):
-            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
-                raise OSError(errno.EXDEV, "Invalid cross-device link")
-            raise OSError(errno.EIO, "I/O error")
-
-        monkeypatch.setattr(os, "link", link)
-        with pytest.raises(OSError):
-            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
-        monkeypatch.setattr(os, "link", real_link)
-        dest = self._dest(root)
-        assert source.read_bytes() == before
-        assert not dest.exists()
-        assert _tmp_files(dest.parent) == []
-
-    def test_exdev_source_unlink_failure_removes_copy(
-        self, store, root, monkeypatch
-    ):
-        _working_copy(store, root)
-        source = _working_design(root)
-        before = source.read_bytes()
-        self._exdev_for(monkeypatch, source)
-        real_unlink = Path.unlink
-
-        def unlink(self_, *args, **kwargs):
-            if self_ == source:
-                raise PermissionError("in use")
-            return real_unlink(self_, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "unlink", unlink)
-        with pytest.raises(PermissionError):
-            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
-        monkeypatch.setattr(Path, "unlink", real_unlink)
-        dest = self._dest(root)
-        assert source.read_bytes() == before
-        assert not dest.exists()
-        assert _tmp_files(dest.parent) == []
-
-    def test_exdev_move_refuses_to_overwrite(self, store, root, monkeypatch):
-        _working_copy(store, root)
-        source = _working_design(root)
-        dest = self._dest(root)
-        dest.parent.mkdir(parents=True)
-        self._exdev_for(monkeypatch, source)
-
-        real_exists = Path.exists
-        calls = {"n": 0}
-
-        # The destination appears after move's own exists() check, so only
-        # the no-overwrite link stands between it and the copy.
-        def exists(self_):
-            if self_ == dest and calls["n"] == 0:
-                calls["n"] += 1
-                result = real_exists(self_)
-                dest.write_text("someone else's\n", encoding="utf-8")
-                return result
-            return real_exists(self_)
-
-        monkeypatch.setattr(Path, "exists", exists)
-        with pytest.raises(DocumentStoreError):
-            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
-        monkeypatch.setattr(Path, "exists", real_exists)
-        assert dest.read_text(encoding="utf-8") == "someone else's\n"
-        assert source.exists()
-        assert _tmp_files(dest.parent) == []
 
 
 class TestMoveRollback:
@@ -1450,6 +1306,55 @@ class TestMoveRollback:
 
     def _dest(self, root):
         return root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
+
+    def test_cross_device_move_is_refused(self, store, root, monkeypatch):
+        """PR #63 gate round 1, findings 1 and 7 (cut): no copy across a
+        mount boundary; the source stays and nothing lands beside the
+        destination."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if Path(src) == source:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", link)
+        with pytest.raises(DocumentStoreError, match="across mounts"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_bytes() == before
+        assert list(self._dest(root).parent.iterdir()) == []
+
+    def test_destination_taken_after_check_is_kept(
+        self, store, root, monkeypatch
+    ):
+        """A name taken after move's own lstat() check is refused by the
+        no-overwrite link, not replaced."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        dest.parent.mkdir(parents=True)
+        real_lstat = Path.lstat
+        calls = {"n": 0}
+
+        def lstat(self_):
+            if self_ == dest and calls["n"] == 0:
+                calls["n"] += 1
+                try:
+                    return real_lstat(self_)
+                finally:
+                    dest.write_text("someone else's\n", encoding="utf-8")
+            return real_lstat(self_)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        with pytest.raises(DocumentStoreError, match="already exists"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "lstat", real_lstat)
+        assert calls["n"] == 1
+        assert dest.read_text(encoding="utf-8") == "someone else's\n"
+        assert source.exists()
 
     def test_source_unlink_failure_removes_destination(
         self, store, root, monkeypatch
@@ -1609,24 +1514,285 @@ class TestMoveRollback:
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert dest.read_bytes() == before
 
-    def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
+    def test_source_swapped_before_link_is_undone(self, store, root, monkeypatch):
+        """PR #62 gate round 1, finding 3: B replacing A between the read and
+        the link is linked, found, and the extra name removed again."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        real_link = os.link
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            tmp = Path(src).with_name("editor.tmp")
+            tmp.write_text(OTHER_DOC, encoding="utf-8")
+            os.replace(tmp, src)
+            real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", editor_then_link)
+        with pytest.raises(DocumentStoreError, match="changed while"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_text(encoding="utf-8") == OTHER_DOC
+        assert not self._dest(root).exists()
+
+    def test_source_rewritten_before_link_is_undone(
+        self, store, root, monkeypatch
+    ):
+        """PR #63 gate round 1, finding 2: B written into A's file in place
+        (same inode) between the read and the link is not moved as A."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        ino = os.stat(source).st_ino
+        real_link = os.link
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            with open(src, "r+b") as f:
+                f.truncate(0)
+                f.write(OTHER_DOC.encode("utf-8"))
+            real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", editor_then_link)
+        with pytest.raises(DocumentStoreError, match="changed while"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert os.stat(source).st_ino == ino
+        assert source.read_text(encoding="utf-8") == OTHER_DOC
+        assert not self._dest(root).exists()
+
+    def test_failed_early_undo_is_reported(self, store, root, monkeypatch):
+        """PR #63 gate round 1, finding 6: when the extra name cannot be
+        removed, the caller gets the two-path report, not a bare error."""
         _working_copy(store, root)
         source = _working_design(root)
         dest = self._dest(root)
-        TestMoveAcrossMounts._exdev_for(monkeypatch, source)
-        real_unlink = Path.unlink
+        real_link, real_unlink = os.link, Path.unlink
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            tmp = Path(src).with_name("editor.tmp")
+            tmp.write_text(OTHER_DOC, encoding="utf-8")
+            os.replace(tmp, src)
+            real_link(src, dst, *args, **kwargs)
 
         def unlink(self_, *args, **kwargs):
-            if self_ in (source, dest):
+            if self_ == dest:
                 raise PermissionError("denied")
             return real_unlink(self_, *args, **kwargs)
 
+        monkeypatch.setattr(os, "link", editor_then_link)
         monkeypatch.setattr(Path, "unlink", unlink)
         with pytest.raises(DocumentStoreError) as excinfo:
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         monkeypatch.setattr(Path, "unlink", real_unlink)
-        assert str(dest) in str(excinfo.value)
-        assert _tmp_files(dest.parent) == []
+        message = str(excinfo.value)
+        assert "changed while" in message
+        assert str(source) in message and str(dest) in message
+        assert source.read_text(encoding="utf-8") == OTHER_DOC
+        assert dest.read_text(encoding="utf-8") == OTHER_DOC
+
+    @pytest.mark.parametrize(
+        "error", [KeyboardInterrupt(), OSError(errno.EIO, "I/O error")],
+        ids=["interrupt", "error"],
+    )
+    def test_error_after_unlink_keeps_destination(
+        self, store, root, monkeypatch, error
+    ):
+        """PR #63 gate round 1, finding 3: the source's unlink took effect
+        and then raised; the destination, now the only copy, is kept, and
+        an interrupt is re-raised as it is."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                real_unlink(self_)
+                raise error
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        expected = (
+            KeyboardInterrupt if isinstance(error, KeyboardInterrupt)
+            else DocumentStoreError
+        )
+        with pytest.raises(expected) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        if expected is DocumentStoreError:
+            assert "kept at" in str(excinfo.value)
+            assert excinfo.value.__cause__ is error
+        else:
+            assert excinfo.value is error
+        assert not source.exists()
+        assert self._dest(root).read_bytes() == before
+
+    def test_interrupt_before_unlink_rolls_back_and_reraises(
+        self, store, root, monkeypatch
+    ):
+        """An interrupt that leaves the source in place undoes the move and
+        is still re-raised."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                raise KeyboardInterrupt()
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(KeyboardInterrupt):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert source.read_bytes() == before
+        assert not self._dest(root).exists()
+
+    @pytest.mark.parametrize("source_state", ["removed", "uninspectable"])
+    def test_source_gone_during_early_check_keeps_destination(
+        self, store, root, monkeypatch, source_state
+    ):
+        """PR #63 gate round 2, finding 1 (and round 3, finding 1): the
+        source is rewritten in place before the link, and while the
+        destination is being read it is removed, or its inspection starts
+        failing; the destination is kept and both paths reported."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_link, real_read = os.link, fsds.read_bytes
+        real_identity = fsds._file_identity
+        denied = PermissionError(errno.EACCES, "denied", str(source))
+        read_dest = {"done": False}
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            with open(src, "r+b") as f:
+                f.truncate(0)
+                f.write(OTHER_DOC.encode("utf-8"))
+            real_link(src, dst, *args, **kwargs)
+
+        def read_bytes(path):
+            if Path(path) == dest and not read_dest["done"]:
+                read_dest["done"] = True
+                if source_state == "removed":
+                    os.remove(source)
+            return real_read(path)
+
+        def identity(path):
+            if source_state == "uninspectable" and read_dest["done"] and (
+                Path(path) == source
+            ):
+                raise denied
+            return real_identity(path)
+
+        monkeypatch.setattr(os, "link", editor_then_link)
+        monkeypatch.setattr(fsds, "read_bytes", read_bytes)
+        monkeypatch.setattr(fsds, "_file_identity", identity)
+        with pytest.raises(DocumentStoreError) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(fsds, "_file_identity", real_identity)
+        assert read_dest["done"]
+        message = str(excinfo.value)
+        assert "destination was kept" in message
+        assert str(source) in message and str(dest) in message
+        assert dest.read_text(encoding="utf-8") == OTHER_DOC
+        if source_state == "removed":
+            assert not source.exists()
+        else:
+            assert "could not be inspected again" in message
+            assert excinfo.value.__cause__ is denied
+            assert source.read_text(encoding="utf-8") == OTHER_DOC
+
+    @pytest.mark.parametrize(
+        "error", [PermissionError(errno.EACCES, "denied"), KeyboardInterrupt()],
+        ids=["error", "interrupt"],
+    )
+    @pytest.mark.parametrize("source_state", ["replaced", "uninspectable"])
+    def test_unclear_source_after_failed_unlink_keeps_both(
+        self, store, root, monkeypatch, error, source_state
+    ):
+        """PR #63 gate round 2, finding 2: after the source's unlink raises,
+        a source that is now another file, or that cannot be inspected, keeps
+        both paths; an error gets the two-path report, an interrupt is
+        re-raised as it is."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_unlink, real_identity = Path.unlink, fsds._file_identity
+        failed = {"unlink": False}
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source and not failed["unlink"]:
+                failed["unlink"] = True
+                if source_state == "replaced":
+                    tmp = source.with_name("editor.tmp")
+                    tmp.write_text("editor's file\n", encoding="utf-8")
+                    os.replace(tmp, source)
+                raise error
+            return real_unlink(self_, *args, **kwargs)
+
+        def identity(path):
+            if failed["unlink"] and source_state == "uninspectable" and (
+                Path(path) == source
+            ):
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_identity(path)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        monkeypatch.setattr(fsds, "_file_identity", identity)
+        expected = (
+            KeyboardInterrupt if isinstance(error, KeyboardInterrupt)
+            else DocumentStoreError
+        )
+        with pytest.raises(expected) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        monkeypatch.setattr(fsds, "_file_identity", real_identity)
+        assert failed["unlink"]
+        if expected is DocumentStoreError:
+            message = str(excinfo.value)
+            assert str(source) in message and str(dest) in message
+            assert excinfo.value.__cause__ is error
+        else:
+            assert excinfo.value is error
+        assert source.exists()
+        if source_state == "replaced":
+            assert source.read_text(encoding="utf-8") == "editor's file\n"
+        assert dest.read_bytes() == before
+
+    def test_source_removed_during_unlink_keeps_destination(
+        self, store, root, monkeypatch
+    ):
+        """Finding 4: the unlink itself finding the source gone keeps the
+        destination."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                real_unlink(self_)
+                raise FileNotFoundError(errno.ENOENT, "gone", str(self_))
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError, match="removed by someone else"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert self._dest(root).read_bytes() == before
+
+    def test_uninspectable_source_keeps_both(self, store, root, monkeypatch):
+        """Finding 8: a lookup error is not taken for absence."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        real_identity = fsds._file_identity
+
+        def identity(path):
+            if Path(path) == source:
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_identity(path)
+
+        monkeypatch.setattr(fsds, "_file_identity", identity)
+        with pytest.raises(DocumentStoreError, match="could not be inspected"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.exists() and self._dest(root).exists()
 
 
 OTHER_DOC = """---
@@ -1673,12 +1839,12 @@ class TestReusedPath:
         assert reused.read_text(encoding="utf-8") == OTHER_DOC
 
     def test_move_does_not_move_b(self, store, root, reused):
+        """PR #62 gate round 2, finding 1: move checks the id like the rest."""
         with pytest.raises(DocumentNotFound):
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="again")
         assert reused.read_text(encoding="utf-8") == OTHER_DOC
-        assert not (root / "_work/spirrow-docs/docs/again").exists() or not any(
-            (root / "_work/spirrow-docs/docs/again").iterdir()
-        )
+        again = root / "_work/spirrow-docs/docs/again"
+        assert not again.exists() or not any(again.iterdir())
 
     def test_b_replacing_a_before_the_recheck_is_refused(
         self, store, root, monkeypatch
@@ -1720,6 +1886,42 @@ class TestReusedPath:
             store.delete(DESIGN_ID)
         assert path.read_text(encoding="utf-8") == OTHER_DOC
         assert _tmp_files(path.parent) == []
+
+
+class TestMoveStage2b1:
+    """PR #62 gate round 2: the stage 2b-1 move's checks under its locks."""
+
+    def test_provisional_id_move_is_refused(self, store, root):
+        """Finding 2: a working copy without an explicit id, with a canonical
+        counterpart, would get another id at the destination."""
+        canonical = root / "spirrow-docs/docs/platform/draft.md"
+        canonical.write_text(TestFrontmatterWrite.PROVISIONAL, encoding="utf-8")
+        doc_id = "platform:platform/draft"
+        store.write(doc_id, "v1\n")
+        working = root / "_work/spirrow-docs/docs/platform/draft.md"
+        assert working.exists()
+        with pytest.raises(DocumentStoreError, match="no frontmatter 'id'"):
+            store.move(doc_id, project_id="spirrow-docs", folder_path="moved")
+        assert working.exists()
+        assert not (root / "_work/spirrow-docs/docs/moved/draft.md").exists()
+        assert canonical.read_text(encoding="utf-8") == (
+            TestFrontmatterWrite.PROVISIONAL
+        )
+        assert store.read(doc_id).body.strip() == "v1"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_dangling_symlink_destination_is_refused(self, store, root):
+        """Finding 3: an occupied destination name is refused even when it
+        is a symlink whose target does not exist."""
+        _working_copy(store, root)
+        dest = root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
+        dest.parent.mkdir(parents=True)
+        os.symlink(root / "nowhere.md", dest)
+        with pytest.raises(DocumentStoreError, match="already exists"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert dest.is_symlink()
+        assert os.readlink(dest) == str(root / "nowhere.md")
+        assert _working_design(root).exists()
 
 
 class TestAccessChangedDuringWrite:
@@ -1954,20 +2156,6 @@ class TestTempFilePermissions:
         os.chmod(_working_design(root), 0o600)
         seen = self._record(monkeypatch)
         store.delete(DESIGN_ID)
-        assert seen
-        for at_create, at_first_write in seen.values():
-            assert at_create == 0o600
-            assert at_first_write == 0o600
-
-    def test_restricted_exdev_copy_never_writes_into_open_file(
-        self, store, root, monkeypatch, umask
-    ):
-        _working_copy(store, root)
-        source = _working_design(root)
-        os.chmod(source, 0o600)
-        TestMoveAcrossMounts._exdev_for(monkeypatch, source)
-        seen = self._record(monkeypatch)
-        store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert seen
         for at_create, at_first_write in seen.values():
             assert at_create == 0o600

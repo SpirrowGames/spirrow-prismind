@@ -519,7 +519,21 @@ class DocumentTools:
                             folder_path=doc_type_obj.folder_name,
                         )
                     except Exception as e:
+                        # Reported, not swallowed: the store refuses a move
+                        # it cannot finish safely, and a success here would
+                        # hide that the document is not where the caller
+                        # asked (thread T-prismind-memory-server-url-hits-
+                        # mcp-proxy msg-665 step 2; pinned by tests/
+                        # test_document_tools_store_rejections.py::
+                        # test_move_onto_the_target_waits_and_is_refused
+                        # and ::test_move_onto_itself_is_refused_before_locking).
                         logger.warning(f"Failed to move document to new folder: {e}")
+                        return UpdateDocumentResult(
+                            success=False,
+                            doc_id=doc_id,
+                            updated_fields=updated_fields,
+                            message=f"ドキュメントの移動に失敗しました: {e}",
+                        )
 
                 # Update doc_type in metadata (will be stored in the display name)
                 metadata["doc_type"] = doc_type_obj.name
