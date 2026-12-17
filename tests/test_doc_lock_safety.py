@@ -458,6 +458,83 @@ class TestWindowsSecurityStubbed:
             dl.replace_file(tmp, doc)
         assert doc.read_bytes() == b"old\n"
 
+    @staticmethod
+    def _failing_lstat(monkeypatch, name):
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if Path(path).name == name:
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(dl.os, "lstat", lstat)
+
+    def test_failed_lookup_refuses(self, tmp_path, windows, monkeypatch):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        windows["doc.md"] = self.PROTECTED_EMPTY
+        self._failing_lstat(monkeypatch, "doc.md")
+        with pytest.raises(PermissionError, match="cannot tell"):
+            dl.write_temp(tmp_path, doc.name, b"new\n")
+        monkeypatch.undo()
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_failed_lookup_refuses_the_swap(self, tmp_path, windows, monkeypatch):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n")
+        self._failing_lstat(monkeypatch, "doc.md")
+        with pytest.raises(PermissionError, match="cannot tell"):
+            dl.replace_file(tmp, doc)
+        monkeypatch.undo()
+        assert doc.read_bytes() == b"old\n"
+
+    def test_permissive_owner_of_does_not_hide_the_target(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        windows["doc.md"] = self.PROTECTED_EMPTY
+        sibling = tmp_path / "open.md"
+        sibling.write_bytes(b"x\n")  # the directory's permissions
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", owner_of=sibling)
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md", "open.md"]
+
+    def test_restricted_owner_of_is_checked_too(self, tmp_path, windows):
+        source = tmp_path / "source.md"
+        source.write_bytes(b"x\n")
+        windows["source.md"] = self.PROTECTED_EMPTY
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.write_temp(tmp_path, "new.md", b"new\n", owner_of=source)
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["source.md"]
+
+    def test_missing_owner_of_refuses(self, tmp_path, windows):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        with pytest.raises(PermissionError, match="does not exist"):
+            dl.write_temp(tmp_path, doc.name, b"new\n",
+                          owner_of=tmp_path / "gone.md")
+        assert sorted(x.name for x in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_each_retry_checks_again(self, tmp_path, windows, monkeypatch):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"old\n")
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n")
+        calls = []
+
+        def replace(src, dst):
+            calls.append(dst)
+            # A sharing error, and meanwhile the target is narrowed.
+            windows["doc.md"] = self.PROTECTED_EMPTY
+            raise PermissionError(errno.EACCES, "sharing violation")
+
+        monkeypatch.setattr(dl.os, "replace", replace)
+        monkeypatch.setattr(dl, "_WIN_RETRY_SLEEP", 0)
+        with pytest.raises(PermissionError, match="permissions"):
+            dl.replace_file(tmp, doc)
+        assert len(calls) == 1  # the refusal is not retried
+        monkeypatch.undo()
+        assert doc.read_bytes() == b"old\n"
+
     def test_unreadable_permissions_refuse(self, tmp_path, monkeypatch):
         monkeypatch.setattr(dl, "_IS_WINDOWS", True)
 

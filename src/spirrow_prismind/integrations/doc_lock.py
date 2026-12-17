@@ -417,6 +417,30 @@ def _windows_security(path: Path) -> str:
         kernel32.LocalFree(sd)
 
 
+def _exists_for_security(path: Path) -> bool:
+    """Whether ``path`` exists, for a permission check that must not guess.
+
+    Only ``FileNotFoundError`` from ``os.lstat`` means absent; any other
+    failure (an access error, say) raises ``PermissionError`` instead of
+    reading as "no file", so a check that depends on the answer is never
+    skipped by a lookup that failed (pinned by ``tests/
+    test_doc_lock_safety.py::TestWindowsSecurityStubbed::
+    test_failed_lookup_refuses``).
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise PermissionError(
+            errno.EPERM,
+            f"cannot tell whether the file exists ({e.strerror}); "
+            "refusing to write",
+            str(path),
+        ) from e
+    return True
+
+
 def _require_same_windows_security(document: Path, tmp: Path) -> None:
     """Windows: refuse unless ``tmp`` has exactly ``document``'s permissions.
 
@@ -515,21 +539,35 @@ def write_temp(
     let whoever supplies the bytes publish a privileged executable (pinned
     by ``tests/test_doc_lock_safety.py::TestPrivilegeBits``).
 
-    On Windows, when the document being replaced exists (``owner_of``, or
-    else ``directory / target_name``), the empty temp file's owner and DACL
-    are compared with the document's before any content is written, and a
-    difference is refused (:func:`_require_same_windows_security`).
+    On Windows, the empty temp file's owner and DACL are compared, before
+    any content is written, with those of ``directory / target_name``
+    whenever it exists, and also with ``owner_of``'s when that names
+    another file (which must exist); a difference, or a lookup that fails
+    for any reason but absence, is refused with ``PermissionError``
+    (:func:`_require_same_windows_security`, :func:`_exists_for_security`).
     """
     if mode is not None and not _IS_WINDOWS and mode & 0o6000:
         raise PermissionError(
             errno.EPERM,
             f"refusing to replace a setuid/setgid file (mode {mode:o})",
         )
-    existing: Optional[Path] = None
+    # Windows: every file whose permissions the replacement must equal --
+    # the actual destination whenever it exists, and a separately named
+    # ``owner_of``, which must exist.
+    must_match: list[Path] = []
     if _IS_WINDOWS:
-        existing = owner_of if owner_of is not None else directory / target_name
-        if not os.path.lexists(existing):
-            existing = None
+        destination = directory / target_name
+        if _exists_for_security(destination):
+            must_match.append(destination)
+        if owner_of is not None and owner_of != destination:
+            if not _exists_for_security(owner_of):
+                raise PermissionError(
+                    errno.EPERM,
+                    "the file whose permissions the replacement should "
+                    "take does not exist; refusing to write",
+                    str(owner_of),
+                )
+            must_match.append(owner_of)
     tmp = directory / temp_name_for(target_name)
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
@@ -541,7 +579,7 @@ def write_temp(
     fd = os.open(str(tmp), flags, (mode & 0o700) if posix_mode else 0o666)
     try:
         try:
-            if existing is not None:
+            for existing in must_match:
                 # Still empty: nothing has been written that could leak.
                 _require_same_windows_security(existing, tmp)
             if posix_mode:
@@ -578,12 +616,16 @@ def replace_file(tmp: Path, target: Path) -> None:
 
     On Windows an existing ``target`` whose owner or DACL differ from
     ``tmp``'s is refused with ``PermissionError`` before the swap
-    (:func:`_require_same_windows_security`), whoever wrote ``tmp``.
+    (:func:`_require_same_windows_security`), whoever wrote ``tmp``. The
+    check is repeated before every attempt, so a retry after a sharing
+    error never relies on an earlier answer, and its own refusal is not
+    retried (pinned by ``tests/test_doc_lock_safety.py::
+    TestWindowsSecurityStubbed::test_each_retry_checks_again``).
     """
-    if _IS_WINDOWS and os.path.lexists(target):
-        _require_same_windows_security(target, tmp)
     attempt = 0
     while True:
+        if _IS_WINDOWS and _exists_for_security(target):
+            _require_same_windows_security(target, tmp)
         try:
             os.replace(tmp, target)
             return
