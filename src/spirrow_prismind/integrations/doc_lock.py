@@ -69,10 +69,13 @@ __all__ = [
 
 _IS_WINDOWS = sys.platform == "win32"
 
+# fcntl is imported where it is used (_file_lock), not here: importing the
+# package -- which imports this module through filesystem_document_store --
+# must work where fcntl is unavailable, so the rest / mcp memory backends
+# still load there. Pinned by tests/test_memory_backends.py::
+# TestFileModeNeedsPosix::test_rest_and_mcp_load_and_start_without_fcntl.
 if _IS_WINDOWS:  # pragma: no cover - platform branch
     import msvcrt
-else:  # pragma: no cover - platform branch
-    import fcntl
 
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -156,6 +159,8 @@ def _file_lock(key: str) -> Iterator[None]:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:  # pragma: no cover - platform branch
+            import fcntl
+
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
