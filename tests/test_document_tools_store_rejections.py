@@ -263,8 +263,11 @@ def _race(held, publish, move, contested):
         held.release.set()
         for t in started:
             t.join(WAIT)
-    for t in started:
-        assert not t.is_alive()
+        # Checked here, not after the block, so a stalled thread is
+        # reported even when an assertion above already failed; that
+        # failure stays chained as __context__ (gate round 3, advisory 2).
+        alive = [t.name for t in started if t.is_alive()]
+        assert not alive, f"threads still running after {WAIT} s: {alive}"
     return results
 
 

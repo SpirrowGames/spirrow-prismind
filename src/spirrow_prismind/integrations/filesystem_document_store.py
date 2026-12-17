@@ -400,7 +400,9 @@ class FilesystemDocumentStore(DocumentStore):
         )
         return provisional
 
-    def _check_identity(self, doc_id: str, path: Path, raw: bytes) -> None:
+    def _check_identity(
+        self, doc_id: str, path: Path, raw: bytes
+    ) -> dict[str, Any]:
         """Refuse to touch ``path`` unless the bytes there are ``doc_id``.
 
         Called under the path's lock, on the bytes just read, before every
@@ -412,12 +414,14 @@ class FilesystemDocumentStore(DocumentStore):
         index derives it (:meth:`_doc_id_for`). A mismatch is
         :class:`DocumentNotFound`: the requested document is not at that
         path any more (pinned by ``tests/test_filesystem_document_store.py::
-        TestReusedPath``).
+        TestReusedPath``). Returns the parsed frontmatter, so a caller
+        that needs it does not parse the same bytes again.
         """
         frontmatter, _ = parse_frontmatter(decode_text(raw))
         repo = self._repo_of_path(path)
         if self._doc_id_for(repo, path, frontmatter) != doc_id:
             raise DocumentNotFound(doc_id)
+        return frontmatter
 
     @staticmethod
     def _check_writable(path: Path) -> None:
@@ -999,8 +1003,7 @@ class FilesystemDocumentStore(DocumentStore):
                 raw = read_bytes(path)
             except FileNotFoundError:
                 raise DocumentNotFound(doc_id) from None
-            self._check_identity(doc_id, path, raw)
-            frontmatter, _ = parse_frontmatter(decode_text(raw))
+            frontmatter = self._check_identity(doc_id, path, raw)
             if self._doc_id_for(repo, destination, frontmatter) != doc_id:
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': it has no frontmatter 'id' and "
