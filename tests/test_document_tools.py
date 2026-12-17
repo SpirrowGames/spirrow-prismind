@@ -961,7 +961,9 @@ class TestConditionalUpdateDocument:
         )
         assert result.success is True
         assert result.conflict is False
-        assert result.revision == "sha256:aa"
+        # The store's post-write revision, not the expected one echoed back.
+        assert result.revision == mock_document_store.docs["cw"].revision
+        assert result.revision != "sha256:aa"
         assert mock_document_store.write_kwargs == [
             {"expected_revision": "sha256:aa", "frontmatter": None}
         ]

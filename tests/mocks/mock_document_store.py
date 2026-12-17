@@ -6,6 +6,7 @@ Google or filesystem behaviour use the real classes instead --
 ``test_google_document_store.py`` and ``test_filesystem_document_store.py``.
 """
 
+import hashlib
 from typing import Any, Optional
 
 from spirrow_prismind.integrations.document_store import (
@@ -102,6 +103,13 @@ class MockDocumentStore(DocumentStore):
             doc.body = (doc.body + content) if append else content
         if frontmatter is not None:
             doc.frontmatter = dict(frontmatter)
+        if doc.revision is not None:
+            # Like the real store, a write produces a new revision, so a test
+            # can tell the store's post-write revision from an echo of
+            # expected_revision (PR #56 gate round 1, advisory 11).
+            doc.revision = "sha256:" + hashlib.sha256(
+                (doc.body + repr(sorted((doc.frontmatter or {}).items()))).encode()
+            ).hexdigest()
         return doc.revision
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:

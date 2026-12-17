@@ -682,35 +682,13 @@ class FilesystemDocumentStore(DocumentStore):
         test_mismatch_leaves_bytes_untouched`` and ``::
         test_publish_failure_leaves_bytes_untouched``).
 
-        Guarantees (thread T-prismind-conditional-write-and-sources-index,
-        msg-222 and msg-224):
-
-        1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと
-           ``os.replace`` 直前の読み直しのどちらでも）が
-           ``expected_revision`` と違えば、``RevisionMismatch`` で失敗し、
-           何も書きません。同じ revision をもとにした更新が競合したときは、
-           先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が
-           保たれていれば、後の更新は失敗します。先の更新が同じバイト列を
-           書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合
-           （ABA）は、ハッシュが同じなので後の更新も成功します。
-        2. 無条件の更新：``expected_revision`` の無い更新は、lock の順番に
-           従って実行され、先の更新を上書きしえます。条件付き更新が先に
-           終わっていた場合も、その後に来た無条件の更新は成功しえます。
-        3. lock を取らない直接の保存（外部のエディタなど）：比べる対象は
-           保存したという操作ではなく、観測したバイト列です。lock の中の
-           最初の読み取りか、``os.replace`` の直前の読み直しで、
-           ``expected_revision`` と違うバイト列が見えれば conflict になり、
-           何も書きません。同じバイト列で保存し直した場合と、いったん変えて
-           から元のバイト列に戻した場合は、内容のハッシュでは見分けられない
-           ので、conflict にはなりません。直前の読み直しから
-           ``os.replace`` までの間に保存された版は、上書きされえます。
-        4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです
-           （上書き禁止の link で公開します。:meth:`create`）。
-        5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの
-           書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・
-           frontmatter・revision は 1 回だけ読んだバイト列から作ります。
-           外部のエディタがファイルをその場で書き換えている最中の読み取りは、
-           この保証の外です。
+        Guarantees: the five numbered guarantees (conditional update,
+        unconditional update, direct saves that take no lock, creation, read
+        consistency; thread T-prismind-conditional-write-and-sources-index,
+        msg-222 and msg-224) are stated once, in ``docs/DESIGN.md`` section
+        「条件付き書き込み（filesystem store, R3）」, 「保証の範囲」. That
+        text is the authoritative one; change it there, not here (PR #56
+        gate round 1, advisory 12).
 
         Returns:
             The revision of the bytes published.
@@ -876,7 +854,7 @@ class FilesystemDocumentStore(DocumentStore):
                 self._move_by_copy(doc_id, path, destination)
                 self._index_cache = None
                 return doc_id
-            path.unlink()
+            self._remove_moved_source(doc_id, path, destination)
             self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
@@ -888,8 +866,9 @@ class FilesystemDocumentStore(DocumentStore):
         temp file beside the destination and published with ``os.link``,
         which refuses to overwrite; only then is the source removed. If
         publishing fails, the temp file is removed and the source is left as
-        it was; if removing the source fails, the published copy is removed
-        again (pinned by ``tests/test_filesystem_document_store.py::
+        it was; removing the source then goes through
+        :meth:`_remove_moved_source`, which rolls the published copy back
+        (pinned by ``tests/test_filesystem_document_store.py::
         TestMoveAcrossMounts``).
         """
         try:
@@ -906,11 +885,39 @@ class FilesystemDocumentStore(DocumentStore):
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
+        self._remove_moved_source(doc_id, path, destination)
+
+    @staticmethod
+    def _remove_moved_source(doc_id: str, path: Path, destination: Path) -> None:
+        """Remove a move's source once the destination is published.
+
+        If the source cannot be removed, the destination is removed again,
+        so the move fails with the document at its old path only and the
+        original error propagates (pinned by ``tests/
+        test_filesystem_document_store.py::TestMoveRollback::
+        test_source_unlink_failure_removes_destination`` for the hard-link
+        path and ``TestMoveAcrossMounts::
+        test_exdev_source_unlink_failure_removes_copy`` for the copy path).
+        If removing the destination fails as well, both paths now hold the
+        document; that is raised as a :class:`DocumentStoreError` naming
+        both paths, never left silent (pinned by ``TestMoveRollback::
+        test_failed_rollback_is_reported``).
+        """
         try:
             path.unlink()
-        except BaseException:
-            with contextlib.suppress(OSError):
+        except BaseException as unlink_error:
+            try:
                 destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as rollback_error:
+                raise DocumentStoreError(
+                    f"Moving '{doc_id}' failed: the source '{path}' could not "
+                    f"be removed ({unlink_error!r}) and removing the "
+                    f"destination '{destination}' again failed too "
+                    f"({rollback_error!r}). Both paths now hold the document; "
+                    "remove one by hand."
+                ) from unlink_error
             raise
 
     def delete(self, doc_id: str, *, permanent: bool = False) -> None:

@@ -1026,8 +1026,10 @@ class TestConditionalWrite:
         """A crash after the temp write leaves the doc whole; old temps go."""
         _working_copy(store, root)
         path = _working_design(root)
-        stale = path.parent / f".{path.name}.dead.tmp"
-        fresh = path.parent / f".{path.name}.live.tmp"
+        # write_temp's own name shape: 16 lowercase hex digits. The sweep
+        # removes only that shape (PR #56 gate round 1, finding 8).
+        stale = path.parent / f".{path.name}.{'d' * 16}.tmp"
+        fresh = path.parent / f".{path.name}.{'e' * 16}.tmp"
         stale.write_bytes(b"half")
         fresh.write_bytes(b"half")
         old = time.time() - 2 * fsds.STALE_TEMP_SECONDS
@@ -1315,6 +1317,77 @@ class TestMoveAcrossMounts:
         monkeypatch.setattr(Path, "exists", real_exists)
         assert dest.read_text(encoding="utf-8") == "someone else's\n"
         assert source.exists()
+        assert _tmp_files(dest.parent) == []
+
+
+class TestMoveRollback:
+    """move's hard-link path: a source that cannot be removed is rolled back.
+
+    PR #56 gate round 1, finding 4: the link succeeded, the unlink of the
+    source failed, and both paths held the document.
+    """
+
+    def _dest(self, root):
+        return root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
+
+    def test_source_unlink_failure_removes_destination(
+        self, store, root, monkeypatch
+    ):
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                raise PermissionError("source directory denies removal")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(PermissionError):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert source.read_bytes() == before
+        assert not self._dest(root).exists()
+        store.read(DESIGN_ID)  # still resolves, to the old path only
+
+    def test_failed_rollback_is_reported(self, store, root, monkeypatch):
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ in (source, dest):
+                raise PermissionError("denied")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        message = str(excinfo.value)
+        assert str(source) in message and str(dest) in message
+        assert isinstance(excinfo.value.__cause__, PermissionError)
+        assert source.exists() and dest.exists()
+
+    def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        TestMoveAcrossMounts._exdev_for(monkeypatch, source)
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ in (source, dest):
+                raise PermissionError("denied")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError) as excinfo:
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert str(dest) in str(excinfo.value)
         assert _tmp_files(dest.parent) == []
 
 

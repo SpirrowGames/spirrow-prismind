@@ -13,14 +13,28 @@ index) needs the revision comparison and the write in one exclusive section
 Lock files live in ``<tempdir>/spirrow-prismind-locks/<sha256(path)>.lock``,
 never in the docs tree or a Git work tree. No dependency is added.
 
+On POSIX that directory must be private to the service identity, because
+the exclusion is only as good as every writer opening the same inode (PR
+#56 gate round 1, finding 6). It is created ``0o700``; an existing one must
+be a real directory (not a symlink) owned by the effective uid, and is
+narrowed to ``0o700`` if it is wider. Anything else raises
+:class:`LockDirUnsafe` and the write does not happen. Each lock file is
+opened without following a symlink and must be a regular file owned by the
+effective uid (pinned by ``tests/test_doc_lock_safety.py::
+TestPrivateLockDir``). Every process that writes one docs tree must
+therefore run as the same user. On Windows ``<tempdir>`` is already the
+user's own profile directory, and these checks are not made.
+
 The lock only excludes writers that take it. An editor saving the file
 directly does not; what the store guarantees against such writers is stated
 in :meth:`FilesystemDocumentStore.write`'s docstring.
 """
 
 import contextlib
+import errno
 import hashlib
 import os
+import re
 import secrets
 import stat
 import sys
@@ -31,6 +45,7 @@ from pathlib import Path
 from typing import Iterator, Optional, Union
 
 __all__ = [
+    "LockDirUnsafe",
     "doc_lock",
     "lock_dir",
     "mode_of",
@@ -43,10 +58,13 @@ __all__ = [
 
 _IS_WINDOWS = sys.platform == "win32"
 
+# fcntl is imported where it is used (_file_lock), not here: importing the
+# package -- which imports this module through filesystem_document_store --
+# must work where fcntl is unavailable, so the rest / mcp memory backends
+# still load there. Pinned by tests/test_memory_backends.py::
+# TestFileModeNeedsPosix::test_rest_and_mcp_load_and_start_without_fcntl.
 if _IS_WINDOWS:  # pragma: no cover - platform branch
     import msvcrt
-else:  # pragma: no cover - platform branch
-    import fcntl
 
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -57,6 +75,21 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 _WIN_RETRIES = 200
 _WIN_RETRY_SLEEP = 0.005
 
+# ``msvcrt.locking(LK_LOCK)`` tries for about 10 s and then raises
+# ``OSError`` with errno EDEADLOCK: that, and only that, means "another
+# holder". It is retried this many times (about 5 minutes) and then raised
+# as a TimeoutError; any other OSError is permanent and raised at once
+# (PR #56 gate round 1, finding 7; pinned by tests/test_doc_lock_safety.py::
+# TestWindowsLockRetry).
+_WIN_LOCK_ATTEMPTS = 30
+_WIN_CONTENTION_ERRNOS = frozenset(
+    e for e in (getattr(errno, "EDEADLOCK", None), getattr(errno, "EDEADLK", None))
+    if e is not None
+)
+
+# The suffix write_temp puts between the target name and ".tmp".
+_TEMP_SUFFIX = re.compile(r"[0-9a-f]{16}")
+
 PathLike = Union[str, os.PathLike]
 
 
@@ -65,9 +98,87 @@ def revision_of(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+class LockDirUnsafe(OSError):
+    """The lock directory or a lock file is not private to this user."""
+
+
 def lock_dir() -> Path:
     """Where lock files live: outside the docs tree and any Git work tree."""
     return Path(tempfile.gettempdir()) / "spirrow-prismind-locks"
+
+
+def _ensure_private_dir(directory: Path) -> None:
+    """Create ``directory`` 0o700, or check an existing one is ours alone.
+
+    POSIX only; see the module docstring. Raises :class:`LockDirUnsafe`.
+    """
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    # Checked and narrowed through one descriptor opened without following
+    # a symlink, so the check cannot be redirected through one (pinned by
+    # tests/test_doc_lock_safety.py::TestPrivateLockDir::
+    # test_symlinked_directory_is_refused).
+    try:
+        fd = os.open(
+            str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except OSError as e:
+        raise LockDirUnsafe(
+            f"lock directory {directory} is not a directory (a symlink or "
+            f"a file is there: {e.strerror}); refusing to take locks "
+            "through it"
+        ) from e
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise LockDirUnsafe(
+                f"lock directory {directory} is owned by uid {st.st_uid}, "
+                f"not by this process (uid {os.geteuid()}); refusing to "
+                "take locks through it"
+            )
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            # Ours, but open to others: narrow it.
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _open_lock_file(path: Path) -> int:
+    """Open (creating) one lock file, refusing anything not ours."""
+    if _IS_WINDOWS:  # pragma: no cover - platform branch
+        return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise LockDirUnsafe(
+                f"lock file {path} is not a regular file owned by this "
+                "process's uid; refusing to lock through it"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _win_lock(fd: int) -> None:
+    """Take the 1-byte ``msvcrt`` lock, retrying contention only."""
+    for _ in range(_WIN_LOCK_ATTEMPTS):
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            # LK_LOCK itself retries for ~10 s before raising.
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            return
+        except OSError as e:
+            if e.errno not in _WIN_CONTENTION_ERRNOS:
+                raise
+    raise TimeoutError(
+        f"lock still held by another process after {_WIN_LOCK_ATTEMPTS} "
+        "attempts of msvcrt.locking"
+    )
 
 
 def _key(path: PathLike) -> str:
@@ -86,25 +197,23 @@ def _thread_lock(key: str) -> threading.Lock:
 @contextlib.contextmanager
 def _file_lock(key: str) -> Iterator[None]:
     directory = lock_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    if _IS_WINDOWS:  # pragma: no cover - platform branch
+        directory.mkdir(parents=True, exist_ok=True)
+    else:  # pragma: no cover - platform branch
+        _ensure_private_dir(directory)
     name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock"
-    fd = os.open(str(directory / name), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = _open_lock_file(directory / name)
     try:
         if _IS_WINDOWS:  # pragma: no cover - platform branch
-            while True:
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    # LK_LOCK itself retries for ~10 s before raising.
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    continue
+            _win_lock(fd)
             try:
                 yield
             finally:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:  # pragma: no cover - platform branch
+            import fcntl
+
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -231,21 +340,39 @@ def replace_file(tmp: Path, target: Path) -> None:
             time.sleep(_WIN_RETRY_SLEEP)
 
 
+def _is_temp_of(name: str, target_name: str) -> bool:
+    """Whether ``name`` is exactly a :func:`write_temp` name for the target.
+
+    ``.<target_name>.<16 lowercase hex>.tmp``, the target name compared
+    literally -- no glob, so ``[``, ``*`` or ``?`` in a document name match
+    only themselves (PR #56 gate round 1, finding 8).
+    """
+    prefix = f".{target_name}."
+    if not (name.startswith(prefix) and name.endswith(".tmp")):
+        return False
+    middle = name[len(prefix):-len(".tmp")]
+    return _TEMP_SUFFIX.fullmatch(middle) is not None
+
+
 def sweep_stale_temps(directory: Path, target_name: str, max_age: float) -> None:
-    """Remove ``.<target_name>.*.tmp`` older than ``max_age`` seconds.
+    """Remove this target's :func:`write_temp` files older than ``max_age`` s.
 
     Leftovers from a writer that stopped between writing its temp file and
     publishing it. The store calls it while holding the document's lock,
-    after its own temp file has been published.
+    after its own temp file has been published. Only names
+    :func:`_is_temp_of` accepts are touched; an unrelated
+    ``.report.md.backup.tmp`` or another document's temp file is left alone
+    (pinned by ``tests/test_doc_lock_safety.py::TestSweepStaleTemps``).
     """
     now = time.time()
     try:
-        candidates = list(directory.glob(f".{target_name}.*.tmp"))
+        names = [n for n in os.listdir(directory) if _is_temp_of(n, target_name)]
     except OSError:
         return
-    for candidate in candidates:
+    for name in names:
+        candidate = directory / name
         try:
-            if now - candidate.stat().st_mtime > max_age:
+            if now - candidate.lstat().st_mtime > max_age:
                 candidate.unlink()
         except OSError:
             continue

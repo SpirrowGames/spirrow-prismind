@@ -1275,12 +1275,12 @@ class KnowledgeEntry:
 出どころは spirrow-prismind/T-prismind-conditional-write-and-sources-index（設計は msg-216・msg-218・msg-220・msg-222・msg-224）です。実装は `integrations/filesystem_document_store.py` と `integrations/doc_lock.py` にあります。
 
 - **revision**：`"sha256:" + hex(sha256(ファイルの生バイト列))` です。frontmatter と本文の両方を含みます。`get_document` / `read` / `scan` は、ファイルを 1 回だけ読んだバイト列から本文・frontmatter・revision を作ります。Google store の revision は常に `None` で、`expected_revision` と `frontmatter` の指定は何も書かずに断ります（`ConditionalWriteUnsupported`）。
-- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `<tempdir>/spirrow-prismind-locks/` に置きます。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
-- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの `.<name>.<rand>.tmp` に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。1 時間より古い同じ文書の tmp は、次に lock を取った書き込みが消します。
+- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `<tempdir>/spirrow-prismind-locks/` に置きます。POSIX では、このディレクトリはサービスの uid だけのものでなければなりません（0o700 で作る。既にあるものは、symlink でない・所有者が実効 uid であることを確かめ、広ければ 0o700 に狭める。満たさなければ `LockDirUnsafe` で書き込みを断る）。ロックファイルは symlink をたどらずに開き、実効 uid の通常ファイルであることを確かめます。同じ docs ツリーに書くプロセスは、すべて同じユーザーで動かしてください。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
+- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの `.<name>.<rand>.tmp` に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。1 時間より古い同じ文書の tmp（名前が `.<name>.<16 桁の小文字 16 進>.tmp` と完全に一致するものだけ）は、次に lock を取った書き込みが消します。
 - **新規作成**：書き切った tmp を上書き禁止の `os.link` で公開します。名前が埋まっていれば `DocumentAlreadyExists` を投げます。同じ相対パスの canonical 文書がある場合も同じです。
 - **移動**：移動元と移動先の lock をキーの昇順で取り、上書き禁止で移します。条件付きの更新と移動を同時には指定できません（`update_document` の側で断ります）。
 
-保証の範囲（msg-222、保証 1 は msg-224 の文）：
+保証の範囲（msg-222、保証 1 は msg-224 の文）。保証の文はここだけに置きます。`FilesystemDocumentStore.write` の docstring はここを指すだけです：
 
 1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと `os.replace` 直前の読み直しのどちらでも）が `expected_revision` と違えば、`RevisionMismatch` で失敗し、何も書きません。同じ revision をもとにした更新が競合したときは、先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が保たれていれば、後の更新は失敗します。先の更新が同じバイト列を書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合（ABA）は、ハッシュが同じなので後の更新も成功します。
 2. 無条件の更新：`expected_revision` の無い更新は、lock の順番に従って実行され、先の更新を上書きしえます。条件付き更新が先に終わっていた場合も、その後に来た無条件の更新は成功しえます。
