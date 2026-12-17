@@ -499,11 +499,9 @@ class DocumentTools:
                 doc_type_obj = self.get_document_type(new_doc_type, user=user)
 
                 if not doc_type_obj:
-                    return UpdateDocumentResult(
-                        success=False,
-                        doc_id=doc_id,
-                        updated_fields=updated_fields,
-                        message=f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
+                    return self._failed_after_write(
+                        doc_id, updated_fields, revision,
+                        f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
                     )
 
                 # Determine project config: explicit project > current project
@@ -534,11 +532,9 @@ class DocumentTools:
                         # turned into a result (::
                         # test_interrupt_during_move_is_not_a_result).
                         logger.warning(f"Failed to move document to new folder: {e}")
-                        return UpdateDocumentResult(
-                            success=False,
-                            doc_id=doc_id,
-                            updated_fields=updated_fields,
-                            message=f"ドキュメントの移動に失敗しました: {e}",
+                        return self._failed_after_write(
+                            doc_id, updated_fields, revision,
+                            f"ドキュメントの移動に失敗しました: {e}",
                         )
 
                 # Update doc_type in metadata (will be stored in the display name)
@@ -603,12 +599,42 @@ class DocumentTools:
 
         except Exception as e:
             logger.error(f"Failed to update document '{doc_id}': {e}")
-            return UpdateDocumentResult(
-                success=False,
-                doc_id=doc_id,
-                updated_fields=[],
-                message=f"ドキュメントの更新に失敗しました: {e}",
+            return self._failed_after_write(
+                doc_id, updated_fields, revision,
+                f"ドキュメントの更新に失敗しました: {e}",
             )
+
+    @staticmethod
+    def _failed_after_write(
+        doc_id: str,
+        updated_fields: list[str],
+        revision: Optional[str],
+        message: str,
+    ) -> UpdateDocumentResult:
+        """A failure that may come after a committed content/frontmatter write.
+
+        The write is not undone by a later failure (a refused move, an
+        unknown doc_type, a catalog error), so the result keeps what was
+        already applied -- ``updated_fields`` and the post-write
+        ``revision`` -- and says so in the message, letting a caller see
+        that a retry would write again (PR #60 gate round 4, finding 1;
+        pinned by tests/test_document_tools_store_rejections.py::
+        test_failure_after_write_keeps_revision).
+        """
+        applied = list(updated_fields)
+        if applied:
+            message = (
+                f"{message} ただし {', '.join(applied)} の書き込みは"
+                f"反映済みです（revision: {revision}）。"
+                "再試行する前に get_document で現在の内容を確認してください。"
+            )
+        return UpdateDocumentResult(
+            success=False,
+            doc_id=doc_id,
+            updated_fields=applied,
+            message=message,
+            revision=revision,
+        )
 
     def _update_sheets_catalog_row(
         self,

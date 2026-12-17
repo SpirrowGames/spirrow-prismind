@@ -851,8 +851,10 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "description": (
                         "Conditional write: the revision from get_document. "
                         "If the document's revision differs, nothing is "
-                        "written and conflict=true is returned. Cannot be "
-                        "combined with doc_type (a move)."
+                        "written and conflict=true is returned. Requires "
+                        "content or frontmatter (a metadata-only request is "
+                        "rejected), and cannot be combined with doc_type "
+                        "(a move)."
                     ),
                 },
                 "frontmatter": {

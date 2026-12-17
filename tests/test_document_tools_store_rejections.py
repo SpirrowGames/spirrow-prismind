@@ -500,3 +500,50 @@ def test_interrupt_during_move_is_not_a_result(tools, store, root, monkeypatch):
         _move_through_tools(tools)
     monkeypatch.setattr(Path, "unlink", real_unlink)
     assert _moved(root).exists()
+
+
+# PR #60 gate round 4, finding 1: a failure after a committed write keeps
+# the write's revision and fields, and says the write was applied.
+
+
+@pytest.mark.parametrize("payload", ["content", "frontmatter"])
+@pytest.mark.parametrize("failure", ["occupied", "catalog_error"])
+def test_failure_after_write_keeps_revision(tools, store, root, payload, failure):
+    source = _working(store, root)
+    if payload == "content":
+        kwargs = {"content": "v1\n"}
+    else:
+        kwargs = {"frontmatter": {"id": DESIGN_ID, "title": "New"}}
+    if failure == "occupied":
+        # The move after the write is refused: its destination is taken.
+        _moved(root).parent.mkdir(parents=True)
+        _moved(root).write_text("someone else's\n", encoding="utf-8")
+        kwargs["metadata"] = {"doc_type": "設計書"}
+    else:
+        # The catalog update after the write raises: the outer handler.
+        tools.rag.search_by_metadata.side_effect = RuntimeError("catalog down")
+        kwargs["metadata"] = {"feature": "f"}
+    result = tools.update_document(DESIGN_ID, **kwargs)
+    assert result.success is False
+    committed = store.read(DESIGN_ID)
+    assert committed.revision is not None
+    assert result.revision == committed.revision
+    assert result.updated_fields == [payload]
+    assert "反映済み" in result.message
+    assert committed.revision in result.message
+    if payload == "content":
+        assert source.read_text(encoding="utf-8").endswith("v1\n")
+    else:
+        assert committed.frontmatter.get("title") == "New"
+
+
+def test_failure_before_any_write_reports_no_revision(tools, store, root):
+    """Without a write before the failure, nothing is claimed as applied."""
+    _working(store, root)
+    _moved(root).parent.mkdir(parents=True)
+    _moved(root).write_text("someone else's\n", encoding="utf-8")
+    result = _move_through_tools(tools)
+    assert result.success is False
+    assert result.revision is None
+    assert result.updated_fields == []
+    assert "反映済み" not in result.message

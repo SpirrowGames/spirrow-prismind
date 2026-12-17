@@ -28,8 +28,8 @@ class MockDocumentStore(DocumentStore):
         self.deleted: list[tuple[str, bool]] = []
         self.moves: list[tuple[str, str, str]] = []
         self.writes: list[tuple[str, Optional[str], bool]] = []
-        # Keyword arguments of each write that passed any (R3 conditional
-        # write / frontmatter), in call order.
+        # Keyword arguments of every write, in call order: write_kwargs[i]
+        # belongs to the same call as writes[i].
         self.write_kwargs: list[dict[str, Any]] = []
         # Names whose create should report a taken name.
         self.taken_names: set[str] = set()
@@ -80,10 +80,9 @@ class MockDocumentStore(DocumentStore):
         frontmatter: Optional[dict[str, Any]] = None,
     ) -> Optional[str]:
         self.writes.append((doc_id, content, append))
-        if expected_revision is not None or frontmatter is not None:
-            self.write_kwargs.append(
-                {"expected_revision": expected_revision, "frontmatter": frontmatter}
-            )
+        self.write_kwargs.append(
+            {"expected_revision": expected_revision, "frontmatter": frontmatter}
+        )
         doc = self.docs.get(doc_id)
         if expected_revision is not None:
             current = doc.revision if doc is not None else None

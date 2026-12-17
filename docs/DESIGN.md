@@ -1291,7 +1291,7 @@ class KnowledgeEntry:
 4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです（上書き禁止の link で公開します）。
 5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・frontmatter・revision は 1 回だけ読んだバイト列から作ります。外部のエディタがファイルをその場で書き換えている最中の読み取りは、この保証の外です。
 
-MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。条件付きの更新と移動を同時に指定すると `update_document` が断ります。`update_document` の移動（`doc_type` の変更）を store が拒否したとき（移動先と移動元のロックキーが同じ、仮の id が変わる、移動先が埋まっている、マウントをまたぐ、移動の途中で文書が変わった・戻せなかった）は `success=False` を返し、`message` に store のエラーをそのまま含めます。両方のパスを示すエラーでは、復旧に要る移動元と移動先の両方のパスが `message` に残ります。割り込み（`KeyboardInterrupt` など）は変換せずにそのまま投げ直します。
+MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。条件付きの更新と移動を同時に指定したとき、また `expected_revision` に `content` も `frontmatter` も伴わないときは、`update_document` が何も書かずに断ります。`update_document` の移動（`doc_type` の変更）を store が拒否したとき（移動先と移動元のロックキーが同じ、仮の id が変わる、移動先が埋まっている、マウントをまたぐ、移動の途中で文書が変わった・戻せなかった）は `success=False` を返し、`message` に store のエラーをそのまま含めます。両方のパスを示すエラーでは、復旧に要る移動元と移動先の両方のパスが `message` に残ります。割り込み（`KeyboardInterrupt` など）は変換せずにそのまま投げ直します。本文や frontmatter の書き込みが済んだあとで失敗したとき（移動の拒否、未登録の `doc_type`、目録更新の例外）は、書き込みを取り消しません。`success=False` に書き込み後の `revision` と `updated_fields` を付け、`message` で書き込みが反映済みであることを伝えます。
 
 ---
 

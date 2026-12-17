@@ -111,6 +111,32 @@ class TestUpdateDocument:
         assert result["updated_fields"] == ["frontmatter"]
         assert result["revision"] == "sha256:new"
 
+    def test_conditional_frontmatter_update_forwards_both(self):
+        """PR #60 gate round 4, finding 2: expected_revision and frontmatter
+        are forwarded together when no content is given."""
+        server, docs = _server()
+        docs.update_document.return_value = _update_result(
+            updated_fields=["frontmatter"]
+        )
+        fm = {"title": "T"}
+        result = _dispatch(server, "update_document", {
+            "doc_id": "d", "frontmatter": fm, "expected_revision": "sha256:aa",
+        })
+        kwargs = docs.update_document.call_args.kwargs
+        assert kwargs["frontmatter"] == fm
+        assert kwargs["expected_revision"] == "sha256:aa"
+        assert kwargs["content"] is None
+        assert result["revision"] == "sha256:new"
+        assert result["updated_fields"] == ["frontmatter"]
+
+    def test_schema_says_a_payload_is_required(self):
+        """Advisory 5: the schema names the content-or-frontmatter rule."""
+        desc = _schema("update_document")["properties"]["expected_revision"][
+            "description"
+        ]
+        assert "content or frontmatter" in desc
+        assert "doc_type" in desc
+
 
 class TestCreateDocument:
     def test_collision_is_returned(self):
