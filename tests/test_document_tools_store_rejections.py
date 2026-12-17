@@ -9,6 +9,8 @@ write that would change a provisional id) is not: ``DocumentTools`` calls
 ``store.write(doc_id, content, append=append)`` only and never passes
 ``frontmatter``, so that refusal is covered by the store tests
 (``tests/test_filesystem_document_store.py::TestFrontmatterWrite``).
+The MCP surface for conditional writes (``expected_revision``,
+``frontmatter``, revision fields) arrives with stage 2c (PR #60).
 """
 
 import os

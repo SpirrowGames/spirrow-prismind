@@ -691,6 +691,7 @@ class TestStaleIndexAfterExternalRemoval:
 # index, msg-216 / msg-218 / msg-220 / msg-222 / msg-224)
 # ----------------------------------------------------------------------
 
+import hashlib
 import multiprocessing
 import threading
 
@@ -746,9 +747,20 @@ class TestRevision:
     """(a) revision covers frontmatter and body: sha256 of the raw bytes."""
 
     def test_read_revision_is_sha256_of_the_file(self, store, root):
-        doc = store.read(DESIGN_ID)
-        assert doc.revision == revision_of(_canonical_design(root).read_bytes())
-        assert doc.revision.startswith("sha256:")
+        """Against hashlib directly, not revision_of (PR #62 gate round 1,
+        finding 9): byte-distinct LF and CRLF files, same frontmatter."""
+        path = _canonical_design(root)
+        lf = path.read_bytes()
+        crlf = lf.replace(b"\n", b"\r\n")
+        revisions = []
+        for raw in (lf, crlf):
+            path.write_bytes(raw)
+            store._index_cache = None
+            doc = store.read(DESIGN_ID)
+            assert doc.revision == "sha256:" + hashlib.sha256(raw).hexdigest()
+            revisions.append((doc.revision, doc.frontmatter))
+        assert revisions[0][0] != revisions[1][0]
+        assert revisions[0][1] == revisions[1][1]
 
     def test_frontmatter_only_change_changes_revision(self, store, root):
         before = store.read(DESIGN_ID)
@@ -1280,6 +1292,15 @@ class TestFrontmatterWrite:
         assert not (root / "_work/spirrow-docs/docs/platform/draft.md").exists()
         assert provisional.read_text(encoding="utf-8") == self.PROVISIONAL
 
+    def test_frontmatter_shaped_body_is_refused(self, store, root, provisional):
+        """PR #62 gate round 1, finding 2: the rendered bytes are checked,
+        so a body starting with a frontmatter block cannot change the id."""
+        doc_id = "spirrow-docs:platform/plain"
+        with pytest.raises(DocumentStoreError, match="change the id"):
+            store.write(doc_id, "---\nid: other:document\n---\nreplacement\n")
+        assert not (root / "_work/spirrow-docs/docs/platform/plain.md").exists()
+        assert store.read(doc_id).body == NO_FRONTMATTER_DOC
+
     def test_provisional_id_kept_is_accepted(self, store, provisional):
         doc_id = "platform:platform/draft"
         store.write(doc_id, None, frontmatter={"product": "platform", "title": "T"})
@@ -1366,6 +1387,66 @@ class TestMoveAcrossMounts:
         with pytest.raises(DocumentStoreError, match="changed while"):
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert source.read_bytes().endswith(b"editor's line\n")
+        assert not dest.exists()
+        assert _tmp_files(dest.parent) == []
+
+    def test_exdev_destination_rewritten_keeps_both(
+        self, store, root, monkeypatch
+    ):
+        """PR #62 gate round 1, finding 5: an in-place edit of the copy keeps
+        its inode, so its bytes are checked before the source is removed."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_link(src, dst, *args, **kwargs)
+            with open(dst, "ab") as f:
+                f.write(b"editor's line\n")
+
+        monkeypatch.setattr(os, "link", link)
+        with pytest.raises(DocumentStoreError, match="replaced or changed"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_bytes() == before
+        assert dest.read_bytes().endswith(b"editor's line\n")
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    @pytest.mark.parametrize("when", ["before-publish", "after-publish"])
+    def test_exdev_tightened_source_is_refused(
+        self, store, root, monkeypatch, when
+    ):
+        """Finding 6: a source tightened 0644 -> 0600 during the copy is not
+        replaced by a 0644 copy."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        os.chmod(source, 0o644)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_link, real_write_temp = os.link, fsds.write_temp
+
+        def link(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_link(src, dst, *args, **kwargs)
+            if when == "after-publish":
+                os.chmod(source, 0o600)
+
+        def write_temp(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            if when == "before-publish":
+                os.chmod(source, 0o600)
+            return tmp
+
+        monkeypatch.setattr(os, "link", link)
+        monkeypatch.setattr(fsds, "write_temp", write_temp)
+        with pytest.raises((PermissionError, DocumentStoreError)):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_bytes() == before
+        assert stat.S_IMODE(source.stat().st_mode) == 0o600
         assert not dest.exists()
         assert _tmp_files(dest.parent) == []
 
@@ -1608,6 +1689,74 @@ class TestMoveRollback:
         with pytest.raises(DocumentStoreError, match="removed by someone else"):
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert dest.read_bytes() == before
+
+    def test_source_swapped_before_link_is_undone(self, store, root, monkeypatch):
+        """PR #62 gate round 1, finding 3: B replacing A between the read and
+        the link is linked, found, and the extra name removed again."""
+        source = _working_copy(store, root) and _working_design(root)
+        real_link = os.link
+
+        def editor_then_link(src, dst, *args, **kwargs):
+            tmp = Path(src).with_name("editor.tmp")
+            tmp.write_text(OTHER_DOC, encoding="utf-8")
+            os.replace(tmp, src)
+            real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", editor_then_link)
+        with pytest.raises(DocumentStoreError, match="changed while"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_text(encoding="utf-8") == OTHER_DOC
+        assert not self._dest(root).exists()
+
+    @pytest.mark.parametrize("exdev", [False, True])
+    def test_source_removed_during_unlink_keeps_destination(
+        self, store, root, monkeypatch, exdev
+    ):
+        """Finding 4: the unlink itself finding the source gone keeps the
+        destination, on both move paths."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        if exdev:
+            TestMoveAcrossMounts._exdev_for(monkeypatch, source)
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                real_unlink(self_)
+                raise FileNotFoundError(errno.ENOENT, "gone", str(self_))
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError, match="removed by someone else"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert self._dest(root).read_bytes() == before
+
+    def test_uninspectable_source_keeps_both(self, store, root, monkeypatch):
+        """Finding 8: a lookup error is not taken for absence."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        real_identity = fsds._file_identity
+
+        def identity(path):
+            if Path(path) == source:
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_identity(path)
+
+        monkeypatch.setattr(fsds, "_file_identity", identity)
+        with pytest.raises(DocumentStoreError, match="could not be inspected"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.exists() and self._dest(root).exists()
+
+    def test_provisional_id_move_is_refused(self, store, root):
+        """Finding 7: a path-derived id would change at the destination."""
+        doc_id = "spirrow-docs:platform/plain"
+        store.write(doc_id, "v0\n")
+        source = root / "_work/spirrow-docs/docs/platform/plain.md"
+        with pytest.raises(DocumentStoreError, match="no frontmatter 'id'"):
+            store.move(doc_id, project_id="spirrow-docs", folder_path="moved")
+        assert source.exists()
+        assert not (root / "_work/spirrow-docs/docs/moved/plain.md").exists()
 
     def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
         _working_copy(store, root)
