@@ -850,11 +850,22 @@ class KnowledgeTools:
                 message=f"知見が見つかりません: {knowledge_id}",
             )
 
-        # With a category guard, only a knowledge entry may be deleted. This
-        # runs before any metadata field is read, so malformed metadata is
-        # a refusal, not an exception. Pinned by
+        # Metadata that is present but not a mapping cannot be checked by
+        # either guard, so the delete is refused before any field is read,
+        # with or without a category. Absent metadata (None) keeps its old
+        # handling. Pinned by
         # tests/test_knowledge_get_and_delete_guard.py::TestDeleteCategoryCheck::
-        # test_malformed_metadata_is_refused_without_an_exception.
+        # test_malformed_metadata_is_refused_without_an_exception and
+        # tests/test_knowledge_get_and_delete_guard.py::TestDeleteCategoryCheck::
+        # test_project_only_delete_refuses_malformed_metadata.
+        if doc.metadata is not None and not isinstance(doc.metadata, dict):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message=f"記録のメタデータを読めないため削除できません: {knowledge_id}",
+            )
+
+        # With a category guard, only a knowledge entry may be deleted.
         if category is not None and (
             knowledge_eligibility(knowledge_id, doc.metadata) != KNOWLEDGE_ELIGIBLE
         ):
@@ -865,7 +876,7 @@ class KnowledgeTools:
             )
 
         # Get document's project and category from metadata
-        meta = doc.metadata if isinstance(doc.metadata, dict) else {}
+        meta = doc.metadata or {}
         doc_project = meta.get("project", "")
         doc_category = meta.get("category", "")
 

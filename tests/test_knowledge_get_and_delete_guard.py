@@ -258,6 +258,31 @@ class TestDeleteCategoryCheck:
         assert result.rag_deleted is False
         assert mock_rag_client.get_document("knowledge:bad") is not None
 
+    @pytest.mark.parametrize("meta", [["not a mapping"], "text", 3])
+    @pytest.mark.parametrize("kwargs", [{"project": "project-a"}, {}])
+    def test_project_only_delete_refuses_malformed_metadata(
+        self, knowledge_tools, mock_rag_client, meta, kwargs
+    ):
+        mock_rag_client.add_document("knowledge:bad", "row", {})
+        mock_rag_client.get_document("knowledge:bad").metadata = meta
+
+        result = knowledge_tools.delete_knowledge("knowledge:bad", **kwargs)
+
+        assert result.success is False
+        assert result.rag_deleted is False
+        assert mock_rag_client.get_document("knowledge:bad") is not None
+
+    def test_project_only_delete_keeps_absent_metadata_handling(
+        self, knowledge_tools, mock_rag_client
+    ):
+        mock_rag_client.add_document("knowledge:none", "row", {})
+        mock_rag_client.get_document("knowledge:none").metadata = None
+
+        result = knowledge_tools.delete_knowledge("knowledge:none", project="project-a")
+
+        assert result.success is True
+        assert mock_rag_client.get_document("knowledge:none") is None
+
     @pytest.mark.parametrize("doc_type", ["catalog", "project_config"])
     def test_non_knowledge_row_with_matching_category_and_project_is_kept(
         self, knowledge_tools, mock_rag_client, doc_type
