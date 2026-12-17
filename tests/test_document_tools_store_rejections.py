@@ -235,25 +235,35 @@ def _run(name, fn, results):
 
 
 def _race(held, publish, move, contested):
-    """publish() held before os.replace; move() blocked on ``contested``."""
+    """publish() held before os.replace; move() blocked on ``contested``.
+
+    The publisher is always released and every started thread joined, so a
+    failed assertion cannot leave threads running past the fixture's
+    teardown (PR #62 gate round 2, advisory 5)."""
     results = {}
     held.attempted.clear()
     held.acquired.clear()
     held.armed = True
-    writer = _run("publisher", publish, results)
-    assert held.paused.wait(WAIT)
-    mover = _run("mover", move, results)
-    key = _lock_key(contested)
-    deadline = time.monotonic() + WAIT
-    while ("mover", key) not in held.attempted:
-        assert time.monotonic() < deadline, "move never tried the contested lock"
-        time.sleep(0.01)
-    time.sleep(0.3)
-    assert not held.acquired.get(("mover", key), threading.Event()).is_set()
-    assert "mover" not in results
-    held.release.set()
-    for t in (writer, mover):
-        t.join(WAIT)
+    started = []
+    try:
+        started.append(_run("publisher", publish, results))
+        assert held.paused.wait(WAIT)
+        started.append(_run("mover", move, results))
+        key = _lock_key(contested)
+        deadline = time.monotonic() + WAIT
+        while ("mover", key) not in held.attempted:
+            assert time.monotonic() < deadline, (
+                "move never tried the contested lock"
+            )
+            time.sleep(0.01)
+        time.sleep(0.3)
+        assert not held.acquired.get(("mover", key), threading.Event()).is_set()
+        assert "mover" not in results
+    finally:
+        held.release.set()
+        for t in started:
+            t.join(WAIT)
+    for t in started:
         assert not t.is_alive()
     return results
 

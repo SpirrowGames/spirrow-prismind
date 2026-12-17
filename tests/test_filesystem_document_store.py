@@ -1340,6 +1340,14 @@ class TestReusedPath:
             store.delete(DESIGN_ID, permanent=True)
         assert reused.read_text(encoding="utf-8") == OTHER_DOC
 
+    def test_move_does_not_move_b(self, store, root, reused):
+        """PR #62 gate round 2, finding 1: move checks the id like the rest."""
+        with pytest.raises(DocumentNotFound):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="again")
+        assert reused.read_text(encoding="utf-8") == OTHER_DOC
+        again = root / "_work/spirrow-docs/docs/again"
+        assert not again.exists() or not any(again.iterdir())
+
     def test_b_replacing_a_before_the_recheck_is_refused(
         self, store, root, monkeypatch
     ):
@@ -1380,6 +1388,42 @@ class TestReusedPath:
             store.delete(DESIGN_ID)
         assert path.read_text(encoding="utf-8") == OTHER_DOC
         assert _tmp_files(path.parent) == []
+
+
+class TestMoveStage2b1:
+    """PR #62 gate round 2: the stage 2b-1 move's checks under its locks."""
+
+    def test_provisional_id_move_is_refused(self, store, root):
+        """Finding 2: a working copy without an explicit id, with a canonical
+        counterpart, would get another id at the destination."""
+        canonical = root / "spirrow-docs/docs/platform/draft.md"
+        canonical.write_text(TestFrontmatterWrite.PROVISIONAL, encoding="utf-8")
+        doc_id = "platform:platform/draft"
+        store.write(doc_id, "v1\n")
+        working = root / "_work/spirrow-docs/docs/platform/draft.md"
+        assert working.exists()
+        with pytest.raises(DocumentStoreError, match="no frontmatter 'id'"):
+            store.move(doc_id, project_id="spirrow-docs", folder_path="moved")
+        assert working.exists()
+        assert not (root / "_work/spirrow-docs/docs/moved/draft.md").exists()
+        assert canonical.read_text(encoding="utf-8") == (
+            TestFrontmatterWrite.PROVISIONAL
+        )
+        assert store.read(doc_id).body.strip() == "v1"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_dangling_symlink_destination_is_refused(self, store, root):
+        """Finding 3: an occupied destination name is refused even when it
+        is a symlink whose target does not exist."""
+        _working_copy(store, root)
+        dest = root / "_work/spirrow-docs/docs/moved/docs-infrastructure-design.md"
+        dest.parent.mkdir(parents=True)
+        os.symlink(root / "nowhere.md", dest)
+        with pytest.raises(DocumentStoreError, match="already exists"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert dest.is_symlink()
+        assert os.readlink(dest) == str(root / "nowhere.md")
+        assert _working_design(root).exists()
 
 
 class TestAccessChangedDuringWrite:

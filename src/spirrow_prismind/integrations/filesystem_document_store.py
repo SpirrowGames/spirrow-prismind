@@ -956,11 +956,21 @@ class FilesystemDocumentStore(DocumentStore):
         lock protocol of :meth:`write` and archive (thread
         T-prismind-memory-server-url-hits-mcp-proxy msg-676 / msg-678). A
         move whose two lock keys are equal is refused before any lock is
-        taken. Under both locks the source must still exist and the
-        destination must not; then the source is renamed. A destination
-        created after that check by something outside the lock protocol can
-        still be overwritten by POSIX ``rename``, and the id is not checked:
-        stage 2b-2 replaces this with the full move. Pinned by ``tests/
+        taken. Under both locks the source's bytes must still be ``doc_id``
+        (:meth:`_check_identity`; pinned by ``tests/
+        test_filesystem_document_store.py::TestReusedPath::
+        test_move_does_not_move_b``), the id must not change at the
+        destination (pinned by ``tests/test_filesystem_document_store.py::
+        TestMoveStage2b1::test_provisional_id_move_is_refused``), and no
+        directory entry may exist at the destination, a dangling symlink
+        included (``lstat``; pinned by ``tests/
+        test_filesystem_document_store.py::TestMoveStage2b1::
+        test_dangling_symlink_destination_is_refused``); then the source is
+        renamed. A destination created after that check by something
+        outside the lock protocol can still be overwritten by POSIX
+        ``rename``, and a source replaced between the read and the rename
+        by something outside it is not detected: stage 2b-2 replaces this
+        with the full move. The lock behaviour is pinned by ``tests/
         test_document_tools_store_rejections.py`` (the ``test_move_*``
         lock tests).
         """
@@ -985,9 +995,23 @@ class FilesystemDocumentStore(DocumentStore):
             )
 
         with doc_lock(path, destination):
-            if not path.exists():
-                raise DocumentNotFound(doc_id)
-            if destination.exists():
+            try:
+                raw = read_bytes(path)
+            except FileNotFoundError:
+                raise DocumentNotFound(doc_id) from None
+            self._check_identity(doc_id, path, raw)
+            frontmatter, _ = parse_frontmatter(decode_text(raw))
+            if self._doc_id_for(repo, destination, frontmatter) != doc_id:
+                raise DocumentStoreError(
+                    f"Cannot move '{doc_id}': it has no frontmatter 'id' and "
+                    "its provisional id would change at the destination. "
+                    "Add an 'id' first."
+                )
+            try:
+                destination.lstat()
+            except FileNotFoundError:
+                pass
+            else:
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
                 )
