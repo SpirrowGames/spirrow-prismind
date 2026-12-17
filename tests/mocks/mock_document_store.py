@@ -27,7 +27,7 @@ class MockDocumentStore(DocumentStore):
         self.folders: set[tuple[str, str]] = set()
         self.deleted: list[tuple[str, bool]] = []
         self.moves: list[tuple[str, str, str]] = []
-        self.writes: list[tuple[str, str, bool]] = []
+        self.writes: list[tuple[str, Optional[str], bool]] = []
         # Keyword arguments of each write that passed any (R3 conditional
         # write / frontmatter), in call order.
         self.write_kwargs: list[dict[str, Any]] = []

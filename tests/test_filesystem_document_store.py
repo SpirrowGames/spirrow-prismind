@@ -845,6 +845,9 @@ class TestConditionalCreate:
             stop.set()
             t.join()
         final = path.read_bytes()
+        # At least one read of the published file, or the check is vacuous
+        # (PR #60 gate round 1, advisory 12).
+        assert seen
         assert all(b == final for b in seen)
         assert doc.revision == revision_of(final)
 
@@ -934,6 +937,43 @@ class TestConditionalWrite:
         winner = [o[1] for o in outcomes if o[0] == "ok"][0]
         assert store.read(DESIGN_ID).body == f"writer {winner}\n"
 
+    def test_shared_lock_dir_excludes_writers_with_distinct_tmpdirs(
+        self, store, root, tmp_path, monkeypatch
+    ):
+        """PR #60 gate round 1, finding 3: writers whose temp directories
+        differ still exclude each other through SPIRROW_PRISMIND_LOCK_DIR."""
+        from spirrow_prismind.integrations.doc_lock import LOCK_DIR_ENV
+
+        monkeypatch.setenv(LOCK_DIR_ENV, str(tmp_path / "shared-locks"))
+        rev = _working_copy(store, root)
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(4)
+        queue = ctx.Queue()
+        tmpdirs = []
+        for i in range(4):
+            d = tmp_path / f"tmp{i}"
+            d.mkdir()
+            tmpdirs.append(str(d))
+        procs = [
+            ctx.Process(
+                target=workers.update_worker_own_tmpdir,
+                args=(str(root), DESIGN_ID, rev, tmpdirs[i], barrier, queue, i),
+            )
+            for i in range(4)
+        ]
+        for p in procs:
+            p.start()
+        outcomes = [queue.get(timeout=120) for _ in procs]
+        for p in procs:
+            p.join(timeout=60)
+        kinds = [o[0] for o in outcomes]
+        assert kinds.count("ok") == 1, outcomes
+        assert kinds.count("mismatch") == 3, outcomes
+        # No worker fell back to its own temp directory for locks.
+        for d in tmpdirs:
+            assert not (Path(d) / "spirrow-prismind-locks").exists()
+        assert any((tmp_path / "shared-locks").iterdir())
+
     def test_concurrent_edits_of_a_canonical_doc_one_wins(self, store, root):
         """Both read canonical; the loser sees the winner's working copy."""
         rev = store.read(DESIGN_ID).revision
@@ -996,8 +1036,8 @@ class TestConditionalWrite:
         editor_bytes = path.read_bytes().replace(b"v0", b"editor")
         real_write_temp = fsds.write_temp
 
-        def write_temp_then_editor_saves(directory, name, data, mode=None):
-            tmp = real_write_temp(directory, name, data, mode)
+        def write_temp_then_editor_saves(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
             path.write_bytes(editor_bytes)
             return tmp
 
@@ -1028,8 +1068,11 @@ class TestConditionalWrite:
         path = _working_design(root)
         # write_temp's own name shape: 16 lowercase hex digits. The sweep
         # removes only that shape (PR #56 gate round 1, finding 8).
-        stale = path.parent / f".{path.name}.{'d' * 16}.tmp"
-        fresh = path.parent / f".{path.name}.{'e' * 16}.tmp"
+        from spirrow_prismind.integrations.doc_lock import _name_digest
+
+        digest = _name_digest(path.name)
+        stale = path.parent / f".{digest}.{'d' * 16}.tmp"
+        fresh = path.parent / f".{digest}.{'e' * 16}.tmp"
         stale.write_bytes(b"half")
         fresh.write_bytes(b"half")
         old = time.time() - 2 * fsds.STALE_TEMP_SECONDS
@@ -1371,6 +1414,30 @@ class TestMoveRollback:
         assert isinstance(excinfo.value.__cause__, PermissionError)
         assert source.exists() and dest.exists()
 
+    def test_replaced_destination_is_not_removed(self, store, root, monkeypatch):
+        """PR #60 gate round 1, finding 6: an editor's file at the
+        destination is not the move's to roll back."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_unlink = Path.unlink
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                # The editor replaces the published destination first.
+                tmp = dest.with_name("editor.tmp")
+                tmp.write_text("editor's file\n", encoding="utf-8")
+                os.replace(tmp, dest)
+                raise PermissionError("source directory denies removal")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError, match="left alone"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert dest.read_text(encoding="utf-8") == "editor's file\n"
+        assert source.exists()
+
     def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
         _working_copy(store, root)
         source = _working_design(root)
@@ -1389,6 +1456,142 @@ class TestMoveRollback:
         monkeypatch.setattr(Path, "unlink", real_unlink)
         assert str(dest) in str(excinfo.value)
         assert _tmp_files(dest.parent) == []
+
+
+OTHER_DOC = """---
+id: platform:someone-else
+title: Someone else
+---
+
+B's body.
+"""
+
+
+class TestReusedPath:
+    """PR #60 gate round 1, finding 1: a path resolved before the lock may
+    hold another document by the time the lock is taken.
+
+    Deterministic form of the interleaving: A is resolved to its old path
+    (the stale resolution is pinned with ``_resolve_path``), A moves away,
+    and B is written at A's old path. Every mutation for A must refuse.
+    """
+
+    @pytest.fixture
+    def reused(self, store, root, monkeypatch):
+        _working_copy(store, root)
+        old = _working_design(root)
+        store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        old.write_text(OTHER_DOC, encoding="utf-8")
+        store._index_cache = None
+        monkeypatch.setattr(store, "_resolve_path", lambda doc_id: old)
+        return old
+
+    def test_unconditional_write_does_not_touch_b(self, store, reused):
+        with pytest.raises(DocumentNotFound):
+            store.write(DESIGN_ID, "meant for A\n")
+        assert reused.read_text(encoding="utf-8") == OTHER_DOC
+
+    def test_archive_does_not_touch_b(self, store, reused):
+        with pytest.raises(DocumentNotFound):
+            store.delete(DESIGN_ID)
+        assert reused.read_text(encoding="utf-8") == OTHER_DOC
+
+    def test_permanent_delete_does_not_remove_b(self, store, reused):
+        with pytest.raises(DocumentNotFound):
+            store.delete(DESIGN_ID, permanent=True)
+        assert reused.read_text(encoding="utf-8") == OTHER_DOC
+
+    def test_move_does_not_move_b(self, store, root, reused):
+        with pytest.raises(DocumentNotFound):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="again")
+        assert reused.read_text(encoding="utf-8") == OTHER_DOC
+        assert not (root / "_work/spirrow-docs/docs/again").exists() or not any(
+            (root / "_work/spirrow-docs/docs/again").iterdir()
+        )
+
+    def test_b_replacing_a_before_the_recheck_is_refused(
+        self, store, root, monkeypatch
+    ):
+        """The same swap, landing between the first read and os.replace."""
+        _working_copy(store, root)
+        path = _working_design(root)
+        real_write_temp = fsds.write_temp
+
+        def write_temp_then_swap(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            path.write_text(OTHER_DOC, encoding="utf-8")
+            return tmp
+
+        monkeypatch.setattr(fsds, "write_temp", write_temp_then_swap)
+        with pytest.raises(DocumentNotFound):
+            store.write(DESIGN_ID, "meant for A\n")
+        assert path.read_text(encoding="utf-8") == OTHER_DOC
+        assert _tmp_files(path.parent) == []
+
+
+class TestTwinAppearsDuringWrite:
+    """PR #60 gate round 1, finding 2: an editor creating the working twin
+    of a canonical document between the first read and the recheck."""
+
+    def _edit_with_twin(self, store, root, monkeypatch, twin_bytes):
+        rev = store.read(DESIGN_ID).revision
+        twin = _working_design(root)
+        real_write_temp = fsds.write_temp
+
+        def write_temp_then_twin(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            twin.write_bytes(twin_bytes)
+            return tmp
+
+        monkeypatch.setattr(fsds, "write_temp", write_temp_then_twin)
+        return rev, twin
+
+    def test_identical_twin_is_not_a_conflict(self, store, root, monkeypatch):
+        canonical = _canonical_design(root).read_bytes()
+        rev, twin = self._edit_with_twin(store, root, monkeypatch, canonical)
+        store.write(DESIGN_ID, "edited\n", expected_revision=rev)
+        assert store.read(DESIGN_ID).body == "edited\n"
+        assert _canonical_design(root).read_bytes() == canonical
+
+    def test_different_twin_is_a_conflict(self, store, root, monkeypatch):
+        canonical = _canonical_design(root).read_bytes()
+        editor = canonical.replace(b"\xe6\x9c\xac\xe6\x96\x87", b"editor")
+        assert editor != canonical
+        rev, twin = self._edit_with_twin(store, root, monkeypatch, editor)
+        with pytest.raises(RevisionMismatch) as info:
+            store.write(DESIGN_ID, "edited\n", expected_revision=rev)
+        assert info.value.current_revision == revision_of(editor)
+        assert twin.read_bytes() == editor
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" and os.geteuid() == 0,
+    reason="root may write a read-only file",
+)
+class TestReadOnlyDocument:
+    """PR #60 gate round 1, finding 4: os.replace must not get round a
+    read-only document that write_text used to refuse."""
+
+    @pytest.fixture
+    def read_only(self, store, root):
+        _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o444)
+        yield path
+        os.chmod(path, 0o644)
+
+    def test_update_is_refused(self, store, read_only):
+        before = read_only.read_bytes()
+        with pytest.raises(PermissionError):
+            store.write(DESIGN_ID, "new\n")
+        assert read_only.read_bytes() == before
+        assert _tmp_files(read_only.parent) == []
+
+    def test_archive_is_refused(self, store, read_only):
+        before = read_only.read_bytes()
+        with pytest.raises(PermissionError):
+            store.delete(DESIGN_ID)
+        assert read_only.read_bytes() == before
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

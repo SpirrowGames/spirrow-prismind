@@ -10,8 +10,21 @@ index) needs the revision comparison and the write in one exclusive section
   ``msvcrt.locking`` on Windows), so separate processes -- the MCP server and
   the sync job, two servers -- do not either.
 
-Lock files live in ``<tempdir>/spirrow-prismind-locks/<sha256(path)>.lock``,
-never in the docs tree or a Git work tree. No dependency is added.
+Lock files live in ``<lock dir>/<sha256(path)>.lock``, never in the docs
+tree or a Git work tree. No dependency is added. ``<lock dir>`` is
+``$SPIRROW_PRISMIND_LOCK_DIR`` when that is set (an absolute path), else
+``<tempdir>/spirrow-prismind-locks``.
+
+Exclusion between processes holds only between processes that resolve the
+same lock directory on the same filesystem and see the documents under the
+same paths. Two writers with different ``TMPDIR`` values, or with separate
+private ``/tmp`` mounts (systemd ``PrivateTmp=``), would lock different
+files and could both publish from one revision (PR #60 gate round 1,
+finding 3). Every process that writes one docs tree -- the MCP server, the
+sync job -- must therefore set ``SPIRROW_PRISMIND_LOCK_DIR`` to the same
+directory, unless they are known to share ``<tempdir>`` (pinned by
+``tests/test_filesystem_document_store.py::TestConditionalWrite::
+test_shared_lock_dir_excludes_writers_with_distinct_tmpdirs``).
 
 On POSIX that directory must be private to the service identity, because
 the exclusion is only as good as every writer opening the same inode (PR
@@ -27,7 +40,8 @@ user's own profile directory, and these checks are not made.
 
 The lock only excludes writers that take it. An editor saving the file
 directly does not; what the store guarantees against such writers is stated
-in :meth:`FilesystemDocumentStore.write`'s docstring.
+in ``docs/DESIGN.md``, section 「条件付き書き込み（filesystem store, R3）」,
+「保証の範囲」.
 """
 
 import contextlib
@@ -66,8 +80,14 @@ _IS_WINDOWS = sys.platform == "win32"
 if _IS_WINDOWS:  # pragma: no cover - platform branch
     import msvcrt
 
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
+# key -> [lock, number of callers holding or waiting for it]. An entry is
+# removed when its count drops to zero, so the map holds only keys in use
+# (PR #60 gate round 1, advisory 9; pinned by tests/test_doc_lock_safety.py::
+# TestThreadLockRegistry).
+_THREAD_LOCKS: dict[str, list] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
+
+LOCK_DIR_ENV = "SPIRROW_PRISMIND_LOCK_DIR"
 
 # Windows refuses to open, rename over or read a file another handle holds
 # without FILE_SHARE_DELETE, which CPython's ``open`` does not pass. Readers
@@ -87,7 +107,7 @@ _WIN_CONTENTION_ERRNOS = frozenset(
     if e is not None
 )
 
-# The suffix write_temp puts between the target name and ".tmp".
+# write_temp's random part, between the name digest and ".tmp".
 _TEMP_SUFFIX = re.compile(r"[0-9a-f]{16}")
 
 PathLike = Union[str, os.PathLike]
@@ -103,7 +123,19 @@ class LockDirUnsafe(OSError):
 
 
 def lock_dir() -> Path:
-    """Where lock files live: outside the docs tree and any Git work tree."""
+    """Where lock files live: outside the docs tree and any Git work tree.
+
+    ``$SPIRROW_PRISMIND_LOCK_DIR`` if set, else
+    ``<tempdir>/spirrow-prismind-locks``; see the module docstring for why
+    every writer of a tree must resolve the same one.
+    """
+    configured = os.environ.get(LOCK_DIR_ENV)
+    if configured:
+        if not os.path.isabs(configured):
+            raise LockDirUnsafe(
+                f"{LOCK_DIR_ENV} must be an absolute path, got {configured!r}"
+            )
+        return Path(configured)
     return Path(tempfile.gettempdir()) / "spirrow-prismind-locks"
 
 
@@ -185,13 +217,22 @@ def _key(path: PathLike) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(path)))
 
 
-def _thread_lock(key: str) -> threading.Lock:
+@contextlib.contextmanager
+def _thread_lock(key: str) -> Iterator[None]:
     with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[key] = lock
-        return lock
+        entry = _THREAD_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _THREAD_LOCKS[key] = entry
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _THREAD_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _THREAD_LOCKS[key]
 
 
 @contextlib.contextmanager
@@ -261,16 +302,84 @@ def mode_of(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+def _name_digest(target_name: str) -> str:
+    """16 hex digits of sha256 of the target's name, for its temp names."""
+    return hashlib.sha256(target_name.encode("utf-8")).hexdigest()[:16]
+
+
+def temp_name_for(target_name: str) -> str:
+    """A fresh temp file name for ``target_name``.
+
+    ``.<16-hex digest of the name>.<16 random hex>.tmp``: 38 bytes whatever
+    the target is called, so a document whose own name is near the
+    filesystem's component limit (255 bytes; fewer characters in Japanese)
+    still gets a temp file (PR #60 gate round 1, finding 7; pinned by
+    ``tests/test_doc_lock_safety.py::TestTempNames``).
+    """
+    return f".{_name_digest(target_name)}.{secrets.token_hex(8)}.tmp"
+
+
+def _reproduce_owner(fd: int, owner_of: Path) -> None:
+    """Give the temp file ``owner_of``'s owner and group, or refuse.
+
+    POSIX only. A new inode takes the creating user and the directory's
+    group (a setgid directory's, say), and copying only the permission
+    bits onto it could hand a ``0o640`` document of group ``restricted``
+    to the members of another group (PR #60 gate round 1, finding 5). So
+    the uid and gid are carried over with ``fchown`` before any content is
+    written; where that is not permitted (another user's file, a group the
+    service is not in) the write is refused with ``PermissionError``. A
+    document with a POSIX ACL (``system.posix_acl_access``) is refused
+    too, since the ACL is not reproduced (pinned by ``tests/
+    test_doc_lock_safety.py::TestOwnershipCarriedOver``).
+    """
+    st = os.stat(owner_of)
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            names = listxattr(str(owner_of))
+        except OSError:
+            names = []
+        if "system.posix_acl_access" in names:
+            raise PermissionError(
+                errno.EPERM,
+                "document carries a POSIX ACL, which a replacement would "
+                "not keep; refusing to replace it",
+                str(owner_of),
+            )
+    mine = os.fstat(fd)
+    if (mine.st_uid, mine.st_gid) == (st.st_uid, st.st_gid):
+        return
+    try:
+        os.fchown(
+            fd,
+            st.st_uid if mine.st_uid != st.st_uid else -1,
+            st.st_gid if mine.st_gid != st.st_gid else -1,
+        )
+    except OSError as e:
+        raise PermissionError(
+            errno.EPERM,
+            f"cannot give the replacement the document's owner "
+            f"{st.st_uid}:{st.st_gid} ({e.strerror}); refusing to replace it",
+            str(owner_of),
+        ) from e
+
+
 def write_temp(
     directory: Path,
     target_name: str,
     data: bytes,
     mode: Optional[int] = None,
+    owner_of: Optional[Path] = None,
 ) -> Path:
-    """Write ``data`` to a fresh ``.<target_name>.<rand>.tmp`` and fsync it.
+    """Write ``data`` to a fresh temp file (:func:`temp_name_for`), fsynced.
 
     The name does not end in ``.md``, so no scan picks it up. On failure the
     partial temp file is removed and the error re-raised.
+
+    ``owner_of`` (POSIX, with ``mode``) is the file being replaced: its
+    owner and group are carried over before any content is written, or the
+    write is refused (:func:`_reproduce_owner`).
 
     ``mode=None`` creates the file the way ``open(..., "w")`` would (0o666
     less the umask), which is what the store did before it published through
@@ -280,9 +389,11 @@ def write_temp(
     test_filesystem_document_store.py::TestConditionalWrite::
     test_write_keeps_restricted_mode``).
 
-    With ``mode`` given, the temp file is created with ``mode`` as its
-    creation mode, so the umask can only take bits away from it: at no
-    point is it more open than ``mode``. Any permission bits the umask
+    With ``mode`` given, the temp file is created with only ``mode``'s
+    owner bits (``mode & 0o700``), and the umask can only take bits away
+    from that: at no point is it more open than ``mode``, and until its
+    owner and group are the document's (``owner_of``) nobody but its
+    creator has any access. Any permission bits the umask
     removed are put back with ``os.fchmod`` on the open descriptor before
     the first byte is written, so the content is only ever written into a
     file whose rwx bits are already the final ones (pinned by ``tests/
@@ -293,15 +404,19 @@ def write_temp(
     test_setuid_bit_survives_the_write``). ``mode``
     is applied on POSIX only; on Windows it is ignored.
     """
-    tmp = directory / f".{target_name}.{secrets.token_hex(8)}.tmp"
+    tmp = directory / temp_name_for(target_name)
     # O_BINARY: without it Windows opens the fd in text mode and rewrites
     # every LF as CRLF, so the bytes on disk -- and their revision -- would
     # not be the bytes the caller passed.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     posix_mode = mode is not None and not _IS_WINDOWS
-    fd = os.open(str(tmp), flags, (mode & 0o777) if posix_mode else 0o666)
+    # Created with the owner's bits only: until the owner and group are
+    # the document's, nobody else gets any access.
+    fd = os.open(str(tmp), flags, (mode & 0o700) if posix_mode else 0o666)
     try:
         try:
+            if posix_mode and owner_of is not None:
+                _reproduce_owner(fd, owner_of)
             if posix_mode:
                 # Before any write: restore the permission bits the umask
                 # took away, so the content only ever lands in a file whose
@@ -343,11 +458,11 @@ def replace_file(tmp: Path, target: Path) -> None:
 def _is_temp_of(name: str, target_name: str) -> bool:
     """Whether ``name`` is exactly a :func:`write_temp` name for the target.
 
-    ``.<target_name>.<16 lowercase hex>.tmp``, the target name compared
-    literally -- no glob, so ``[``, ``*`` or ``?`` in a document name match
-    only themselves (PR #56 gate round 1, finding 8).
+    ``.<digest of target_name>.<16 lowercase hex>.tmp``, compared literally
+    -- no glob, so ``[``, ``*`` or ``?`` in a document name cannot widen
+    the match (PR #56 gate round 1, finding 8).
     """
-    prefix = f".{target_name}."
+    prefix = f".{_name_digest(target_name)}."
     if not (name.startswith(prefix) and name.endswith(".tmp")):
         return False
     middle = name[len(prefix):-len(".tmp")]

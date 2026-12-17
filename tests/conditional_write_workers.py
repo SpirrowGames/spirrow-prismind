@@ -48,3 +48,17 @@ def update_worker(root, doc_id, expected, barrier, results, index):
         results.put(("mismatch", index))
     except Exception as e:  # pragma: no cover - reported to the parent
         results.put(("error", f"{index}: {e!r}"))
+
+
+def update_worker_own_tmpdir(root, doc_id, expected, tmpdir, barrier, results, index):
+    """update_worker with a temp directory of its own (PR #60 finding 3).
+
+    The lock directory comes from SPIRROW_PRISMIND_LOCK_DIR, inherited from
+    the parent; only the temp directory differs between workers.
+    """
+    import os
+    import tempfile
+
+    os.environ["TMPDIR"] = os.environ["TEMP"] = os.environ["TMP"] = tmpdir
+    tempfile.tempdir = tmpdir
+    update_worker(root, doc_id, expected, barrier, results, index)

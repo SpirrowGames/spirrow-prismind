@@ -135,6 +135,10 @@ class TestWindowsLockRetry:
         assert len(calls) == 4
 
 
+def _temp(target, suffix):
+    return f".{dl._name_digest(target)}.{suffix}.tmp"
+
+
 class TestSweepStaleTemps:
     OLD = 7200.0
 
@@ -147,26 +151,153 @@ class TestSweepStaleTemps:
         return path
 
     def test_only_write_temp_names_of_the_target_are_removed(self, tmp_path):
-        own = self._make(tmp_path, ".report.md.0123456789abcdef.tmp", self.OLD)
+        own = self._make(tmp_path, _temp("report.md", "0123456789abcdef"), self.OLD)
         backup = self._make(tmp_path, ".report.md.backup.tmp", self.OLD)
-        short = self._make(tmp_path, ".report.md.0123.tmp", self.OLD)
-        upper = self._make(tmp_path, ".report.md.FEDCBA9876543210.tmp", self.OLD)
+        legacy = self._make(tmp_path, ".report.md.0123456789abcdef.tmp", self.OLD)
+        short = self._make(tmp_path, _temp("report.md", "0123"), self.OLD)
+        upper = self._make(tmp_path, _temp("report.md", "FEDCBA9876543210"), self.OLD)
         dl.sweep_stale_temps(tmp_path, "report.md", 3600.0)
         assert not own.exists()
-        assert backup.exists() and short.exists() and upper.exists()
+        assert backup.exists() and legacy.exists()
+        assert short.exists() and upper.exists()
 
-    def test_glob_metacharacters_match_only_themselves(self, tmp_path):
-        other = self._make(tmp_path, ".report1.md.0123456789abcdef.tmp", self.OLD)
-        own = self._make(tmp_path, ".report[1].md.0123456789abcdef.tmp", self.OLD)
+    def test_glob_metacharacters_do_not_widen_the_match(self, tmp_path):
+        other = self._make(tmp_path, _temp("report1.md", "0123456789abcdef"), self.OLD)
+        own = self._make(tmp_path, _temp("report[1].md", "0123456789abcdef"), self.OLD)
         dl.sweep_stale_temps(tmp_path, "report[1].md", 3600.0)
         assert other.exists()
         assert not own.exists()
 
     def test_recent_temp_is_kept(self, tmp_path):
-        fresh = self._make(tmp_path, ".report.md.0123456789abcdef.tmp", 10.0)
+        fresh = self._make(tmp_path, _temp("report.md", "0123456789abcdef"), 10.0)
         dl.sweep_stale_temps(tmp_path, "report.md", 3600.0)
         assert fresh.exists()
 
     def test_write_temp_names_are_recognised(self, tmp_path):
         tmp = dl.write_temp(tmp_path, "report.md", b"data")
         assert dl._is_temp_of(tmp.name, "report.md")
+        assert not dl._is_temp_of(tmp.name, "other.md")
+
+
+class TestTempNames:
+    """PR #60 gate round 1, finding 7: temp names are bounded."""
+
+    def test_name_length_does_not_depend_on_the_target(self):
+        assert len(dl.temp_name_for("a.md").encode()) == 38
+        assert len(dl.temp_name_for("x" * 250 + ".md").encode()) == 38
+
+    def test_target_at_the_component_limit_gets_a_temp_file(self, tmp_path):
+        try:
+            limit = os.pathconf(str(tmp_path), "PC_NAME_MAX")
+        except (AttributeError, OSError, ValueError):
+            limit = 255
+        # A Japanese name: 3 bytes a character, as close to the limit as fits.
+        stem = "文" * ((limit - len(".md")) // 3)
+        target = tmp_path / f"{stem}.md"
+        try:
+            target.write_bytes(b"old\n")
+        except OSError:
+            pytest.skip("this filesystem refuses the boundary name itself")
+        tmp = dl.write_temp(tmp_path, target.name, b"new\n")
+        dl.replace_file(tmp, target)
+        assert target.read_bytes() == b"new\n"
+
+
+class TestThreadLockRegistry:
+    """PR #60 gate round 1, advisory 9: no entry outlives its users."""
+
+    def test_entries_are_removed_after_use(self, private_tmp, tmp_path):
+        before = set(dl._THREAD_LOCKS)
+        for i in range(20):
+            with dl.doc_lock(tmp_path / f"doc{i}.md"):
+                pass
+        assert set(dl._THREAD_LOCKS) == before
+
+    def test_entry_is_kept_while_another_thread_waits(self, private_tmp, tmp_path):
+        import threading
+
+        path = tmp_path / "shared.md"
+        order = []
+
+        def second():
+            with dl.doc_lock(path):
+                order.append("second")
+
+        with dl.doc_lock(path):
+            t = threading.Thread(target=second)
+            t.start()
+            time.sleep(0.2)  # the second thread is now waiting on the lock
+            order.append("first")
+        t.join(timeout=10)
+        assert order == ["first", "second"]
+        assert set(dl._THREAD_LOCKS) == set()
+
+
+class TestLockDirConfig:
+    """PR #60 gate round 1, finding 3: one configured lock directory."""
+
+    def test_env_var_wins_over_tempdir(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(dl.LOCK_DIR_ENV, str(tmp_path / "shared"))
+        assert dl.lock_dir() == tmp_path / "shared"
+
+    def test_relative_env_var_is_refused(self, monkeypatch):
+        monkeypatch.setenv(dl.LOCK_DIR_ENV, "relative/locks")
+        with pytest.raises(dl.LockDirUnsafe):
+            dl.lock_dir()
+
+    def test_unset_env_var_uses_tempdir(self, monkeypatch):
+        monkeypatch.delenv(dl.LOCK_DIR_ENV, raising=False)
+        assert dl.lock_dir().name == "spirrow-prismind-locks"
+
+
+@posix_only
+class TestOwnershipCarriedOver:
+    """PR #60 gate round 1, finding 5: a replacement keeps owner and group."""
+
+    @staticmethod
+    def _pretend_owner(monkeypatch, path, gid):
+        real_stat = os.stat
+
+        def fake_stat(p, *args, **kwargs):
+            st = real_stat(p, *args, **kwargs)
+            if os.fspath(p) == os.fspath(path):
+                fields = list(st)
+                fields[5] = gid  # st_gid
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(dl.os, "stat", fake_stat)
+
+    def test_group_that_cannot_be_given_is_refused(self, tmp_path, monkeypatch):
+        if os.geteuid() == 0:
+            pytest.skip("root may give any group")
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"restricted\n")
+        foreign = max(os.getgroups() + [os.getgid()]) + 4242
+        self._pretend_owner(monkeypatch, doc, foreign)
+        with pytest.raises(PermissionError, match="owner"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]
+
+    def test_group_is_carried_over(self, tmp_path):
+        others = [g for g in os.getgroups() if g != os.getegid()]
+        if not others:
+            pytest.skip("the test user is in only one group")
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"restricted\n")
+        os.chown(doc, -1, others[0])
+        os.chmod(doc, 0o640)
+        tmp = dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
+        assert os.stat(tmp).st_gid == others[0]
+        assert os.stat(tmp).st_mode & 0o777 == 0o640
+
+    @pytest.mark.skipif(not hasattr(os, "listxattr"), reason="no xattrs")
+    def test_document_with_acl_is_refused(self, tmp_path, monkeypatch):
+        doc = tmp_path / "doc.md"
+        doc.write_bytes(b"restricted\n")
+        monkeypatch.setattr(
+            dl.os, "listxattr", lambda p: ["system.posix_acl_access"]
+        )
+        with pytest.raises(PermissionError, match="ACL"):
+            dl.write_temp(tmp_path, doc.name, b"new\n", 0o640, owner_of=doc)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["doc.md"]

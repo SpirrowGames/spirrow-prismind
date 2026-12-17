@@ -101,6 +101,15 @@ CANONICAL = "canonical"
 # the next locked write of the same document once it is older than this.
 STALE_TEMP_SECONDS = 3600.0
 
+
+def _file_identity(path: Path) -> Optional[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of ``path`` itself, or None if it is gone."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
 # The registry's own repository. It is the one place real infra values belong,
 # so it is neither substituted on write nor reported by the §3.1 check.
 DOCS_REPO = "spirrow-docs"
@@ -396,6 +405,40 @@ class FilesystemDocumentStore(DocumentStore):
             f"'{provisional}'. Add an 'id' to make it stable."
         )
         return provisional
+
+    def _check_identity(self, doc_id: str, path: Path, raw: bytes) -> None:
+        """Refuse to touch ``path`` unless the bytes there are ``doc_id``.
+
+        Called under the path's lock, on the bytes just read, before every
+        mutation (write, archive, permanent delete, move). A path is
+        resolved before its lock is taken, so between the two the document
+        may have moved away and another document taken the same name; the
+        lock alone would then let the operation change the other document
+        (PR #60 gate round 1, finding 1). The id is derived the same way the
+        index derives it (:meth:`_doc_id_for`). A mismatch is
+        :class:`DocumentNotFound`: the requested document is not at that
+        path any more (pinned by ``tests/test_filesystem_document_store.py::
+        TestReusedPath``).
+        """
+        frontmatter, _ = parse_frontmatter(decode_text(raw))
+        repo = self._repo_of_path(path)
+        if self._doc_id_for(repo, path, frontmatter) != doc_id:
+            raise DocumentNotFound(doc_id)
+
+    @staticmethod
+    def _check_writable(path: Path) -> None:
+        """Refuse to replace a file the caller may not write.
+
+        ``os.replace`` needs only write access to the directory, so without
+        this check a read-only (``0o444``) document would be replaced where
+        ``write_text`` used to fail (PR #60 gate round 1, finding 4; pinned
+        by ``tests/test_filesystem_document_store.py::TestReadOnlyDocument``).
+        Nothing is opened for writing, so nothing is truncated.
+        """
+        if not os.access(path, os.W_OK):
+            raise PermissionError(
+                errno.EACCES, "document is not writable", str(path)
+            )
 
     def _iter_repos(self, project_id: Optional[str]) -> list[str]:
         if project_id is None:
@@ -728,6 +771,9 @@ class FilesystemDocumentStore(DocumentStore):
                 current_raw = read_bytes(current)
             except FileNotFoundError:
                 raise DocumentNotFound(doc_id) from None
+            self._check_identity(doc_id, current, current_raw)
+            if current is target:
+                self._check_writable(target)
             current_revision = revision_of(current_raw)
             if (
                 expected_revision is not None
@@ -758,8 +804,12 @@ class FilesystemDocumentStore(DocumentStore):
 
             # A working copy made from canonical is a new file and gets the
             # default mode, as before; replacing a file keeps its mode.
-            mode = mode_of(current) if current is target else None
-            tmp = write_temp(target.parent, target.name, data, mode)
+            replacing = current is target
+            mode = mode_of(current) if replacing else None
+            tmp = write_temp(
+                target.parent, target.name, data, mode,
+                owner_of=target if replacing else None,
+            )
             try:
                 self._recheck(
                     doc_id, target, current, current_raw, expected_revision
@@ -786,22 +836,35 @@ class FilesystemDocumentStore(DocumentStore):
     ) -> None:
         """Last look before ``os.replace``, still inside the lock.
 
-        The document must still be there; for a conditional write its bytes
-        must still match, and a working copy must not have appeared over a
-        canonical document read a moment ago.
+        The document must still be there and still be ``doc_id``; for a
+        conditional write its bytes must still match.
+
+        A working copy that appeared over a canonical document read a moment
+        ago (an editor saving without the lock) is compared like any other
+        direct save: different bytes are a conflict, identical bytes are not
+        (guarantee 3 in docs/DESIGN.md; PR #60 gate round 1, finding 2;
+        pinned by ``tests/test_filesystem_document_store.py::
+        TestTwinAppearsDuringWrite``). If it disappears again before it can
+        be read, the canonical document is checked as usual.
         """
-        if current is not target and target.exists():
-            if expected_revision is not None:
-                try:
-                    seen = revision_of(read_bytes(target))
-                except FileNotFoundError:
-                    seen = None
-                raise RevisionMismatch(doc_id, expected_revision, seen)
-            return
+        if current is not target:
+            try:
+                twin_raw: Optional[bytes] = read_bytes(target)
+            except FileNotFoundError:
+                twin_raw = None
+            if twin_raw is not None:
+                self._check_identity(doc_id, target, twin_raw)
+                self._check_writable(target)
+                if expected_revision is not None and twin_raw != current_raw:
+                    raise RevisionMismatch(
+                        doc_id, expected_revision, revision_of(twin_raw)
+                    )
+                return
         try:
             again = read_bytes(current)
         except FileNotFoundError:
             raise DocumentNotFound(doc_id) from None
+        self._check_identity(doc_id, current, again)
         if expected_revision is not None and again != current_raw:
             raise RevisionMismatch(doc_id, expected_revision, revision_of(again))
 
@@ -832,8 +895,10 @@ class FilesystemDocumentStore(DocumentStore):
             return doc_id
 
         with doc_lock(path, destination):
-            if not path.exists():
-                raise DocumentNotFound(doc_id)
+            try:
+                self._check_identity(doc_id, path, read_bytes(path))
+            except FileNotFoundError:
+                raise DocumentNotFound(doc_id) from None
             if destination.exists():
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
@@ -854,7 +919,9 @@ class FilesystemDocumentStore(DocumentStore):
                 self._move_by_copy(doc_id, path, destination)
                 self._index_cache = None
                 return doc_id
-            self._remove_moved_source(doc_id, path, destination)
+            self._remove_moved_source(
+                doc_id, path, destination, _file_identity(destination)
+            )
             self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
@@ -875,9 +942,13 @@ class FilesystemDocumentStore(DocumentStore):
             raw = read_bytes(path)
         except FileNotFoundError:
             raise DocumentNotFound(doc_id) from None
-        tmp = write_temp(destination.parent, destination.name, raw, mode_of(path))
+        tmp = write_temp(
+            destination.parent, destination.name, raw, mode_of(path),
+            owner_of=path,
+        )
         try:
             os.link(tmp, destination)
+            published = _file_identity(destination)
         except FileExistsError:
             raise DocumentStoreError(
                 f"Cannot move '{doc_id}': '{destination}' already exists"
@@ -885,38 +956,60 @@ class FilesystemDocumentStore(DocumentStore):
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-        self._remove_moved_source(doc_id, path, destination)
+        self._remove_moved_source(doc_id, path, destination, published)
 
     @staticmethod
-    def _remove_moved_source(doc_id: str, path: Path, destination: Path) -> None:
+    def _remove_moved_source(
+        doc_id: str,
+        path: Path,
+        destination: Path,
+        published: Optional[tuple[int, int]],
+    ) -> None:
         """Remove a move's source once the destination is published.
 
-        If the source cannot be removed, the destination is removed again,
-        so the move fails with the document at its old path only and the
-        original error propagates (pinned by ``tests/
-        test_filesystem_document_store.py::TestMoveRollback::
-        test_source_unlink_failure_removes_destination`` for the hard-link
-        path and ``TestMoveAcrossMounts::
-        test_exdev_source_unlink_failure_removes_copy`` for the copy path).
-        If removing the destination fails as well, both paths now hold the
-        document; that is raised as a :class:`DocumentStoreError` naming
-        both paths, never left silent (pinned by ``TestMoveRollback::
-        test_failed_rollback_is_reported``).
+        ``published`` is the ``(st_dev, st_ino)`` of the file the move put
+        at ``destination``. If the source cannot be removed, the destination
+        is removed again only if it is still that file, so the move fails
+        with the document at its old path only and the original error
+        propagates (pinned by ``tests/test_filesystem_document_store.py::
+        TestMoveRollback::test_source_unlink_failure_removes_destination``
+        and ``TestMoveAcrossMounts::
+        test_exdev_source_unlink_failure_removes_copy``).
+
+        If the destination is no longer the published file -- an editor
+        replaced it, the store's locks do not exclude editors -- it is left
+        alone and the failure is a :class:`DocumentStoreError` naming both
+        paths (PR #60 gate round 1, finding 6; pinned by
+        ``TestMoveRollback::test_replaced_destination_is_not_removed``). The
+        same error reports a rollback whose unlink failed (``TestMoveRollback::
+        test_failed_rollback_is_reported``). An editor replacing the
+        destination between that identity check and the unlink is not
+        detected: the check narrows the window, it does not close it.
         """
         try:
             path.unlink()
         except BaseException as unlink_error:
+            def two_paths(why: str) -> DocumentStoreError:
+                return DocumentStoreError(
+                    f"Moving '{doc_id}' failed: the source '{path}' could not "
+                    f"be removed ({unlink_error!r}) and {why}. Both paths may "
+                    f"now hold a document ('{path}', '{destination}'); "
+                    "resolve them by hand."
+                )
+
+            if published is None or _file_identity(destination) != published:
+                raise two_paths(
+                    "the destination is no longer the file this move "
+                    "published, so it was left alone"
+                ) from unlink_error
             try:
                 destination.unlink()
             except FileNotFoundError:
                 pass
             except OSError as rollback_error:
-                raise DocumentStoreError(
-                    f"Moving '{doc_id}' failed: the source '{path}' could not "
-                    f"be removed ({unlink_error!r}) and removing the "
-                    f"destination '{destination}' again failed too "
-                    f"({rollback_error!r}). Both paths now hold the document; "
-                    "remove one by hand."
+                raise two_paths(
+                    f"removing the destination again failed too "
+                    f"({rollback_error!r})"
                 ) from unlink_error
             raise
 
@@ -936,6 +1029,7 @@ class FilesystemDocumentStore(DocumentStore):
         if permanent:
             with doc_lock(path):
                 try:
+                    self._check_identity(doc_id, path, read_bytes(path))
                     path.unlink()
                 except FileNotFoundError:
                     raise DocumentNotFound(doc_id) from None
@@ -947,10 +1041,14 @@ class FilesystemDocumentStore(DocumentStore):
                 raw = read_bytes(path)
             except FileNotFoundError:
                 raise DocumentNotFound(doc_id) from None
+            self._check_identity(doc_id, path, raw)
+            self._check_writable(path)
             frontmatter, body = parse_frontmatter(decode_text(raw))
             frontmatter["status"] = "archived"
             data = render_frontmatter(frontmatter, body).encode("utf-8")
-            tmp = write_temp(path.parent, path.name, data, mode_of(path))
+            tmp = write_temp(
+                path.parent, path.name, data, mode_of(path), owner_of=path
+            )
             try:
                 replace_file(tmp, path)
             except BaseException:
