@@ -8,14 +8,19 @@ cross-user window:
 - Every registered tool is classified ``user_scoped`` or ``unscoped`` next to
   its ``Tool(...)`` (``server.TOOLS``). A ``user_scoped`` tool selects a user
   per call; an ``unscoped`` one never reads ``user`` from its arguments.
-- The MCP handler builds a :class:`CallAuth` for every message and passes it
-  explicitly down to the dispatcher (no contextvar: tool bodies run on a
-  worker thread).
+- Each call carries a :class:`CallAuth` as an explicit argument (no
+  contextvar: tool bodies run on a worker thread). ``server._dispatch_tool``
+  is the one place a missing one is built, from the transport the server
+  answers on (``server._call_auth``); the layers below require it.
 - ``server._effective_user`` is the only code that reads ``user`` from the
-  arguments. With a principal (stdio today) it applies one uniform rule. Without
-  one (the network app, ``unauthenticated-legacy``) it follows
-  :data:`LEGACY_USER`, frozen per tool from the base revision ``d3688d5``
-  (``origin/develop``), so no network caller's behaviour changes.
+  arguments. It handles three states:
+  - stdio with a principal (the configured ``user_name``): one uniform rule
+    for every ``user_scoped`` tool;
+  - stdio with no usable ``user_name``: every ``user_scoped`` call is refused
+    with ``principal_required``;
+  - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
+    per tool from the base revision ``d3688d5`` (``origin/develop``), so no
+    network caller's behaviour changes.
 """
 
 from __future__ import annotations

@@ -330,6 +330,18 @@ def _key(user: str) -> str:
     return f"prismind:session:proj:{user}:A"
 
 
+SESSION_PREFIXES = ("prismind:session:", "prismind:thread_session:")
+
+
+def _sessions(store) -> dict:
+    """Every ordinary and threaded session entry, by key."""
+    return {
+        k: copy.deepcopy(e.value)
+        for k, e in store._storage.items()
+        if k.startswith(SESSION_PREFIXES)
+    }
+
+
 class TestConflictPrincipalWins:
     """Principal Alice, ``_current_user`` Bob, config Carol -> Alice only.
 
@@ -353,7 +365,8 @@ class TestConflictPrincipalWins:
         srv._project_tools = tools.project_tools
         srv._session_tools = tools
         srv.config = SimpleNamespace(user_name="Carol")
-        before = {u: copy.deepcopy(store.get(_key(u)).value) for u in (ALICE, "Bob", "Carol")}
+        before = _sessions(store)
+        assert set(before) == {_key(u) for u in (ALICE, "Bob", "Carol")}
         return srv, store, before
 
     def _call(self, srv, tool, args):
@@ -363,9 +376,10 @@ class TestConflictPrincipalWins:
         ))
         return json.loads(out[0].text)
 
-    def _others_unchanged(self, store, before):
-        for u in ("Bob", "Carol"):
-            assert store.get(_key(u)).value == before[u]
+    def _changed_keys(self, store, before) -> set:
+        """Keys added, removed or modified anywhere in the session store."""
+        after = _sessions(store)
+        return {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
 
     def test_start_session_reads_alices_partition(self, setup):
         srv, store, before = setup
@@ -373,8 +387,7 @@ class TestConflictPrincipalWins:
         assert out["success"] is True
         assert out["last_summary"] == f"sum-{ALICE}"
         assert out["current_phase"] == f"phase-{ALICE}"
-        assert store.get(_key(ALICE)).value == before[ALICE]
-        self._others_unchanged(store, before)
+        assert _sessions(store) == before
         assert store.get_current_project(ALICE).project_id == "proj"
         assert store.get_current_project("Bob") is None
         assert store.get_current_project("Carol") is None
@@ -388,12 +401,11 @@ class TestConflictPrincipalWins:
         srv, store, before = setup
         out = self._call(srv, tool, args)
         assert out["success"] is True
+        assert self._changed_keys(store, before) == {_key(ALICE)}
         after = store.get(_key(ALICE)).value
-        assert after != before[ALICE]
         for field in retained:
-            assert after[field] == before[ALICE][field], field
+            assert after[field] == before[_key(ALICE)][field], field
             assert after[field].endswith(ALICE), field
-        self._others_unchanged(store, before)
 
 
 # --------------------------------------------------------------------------
