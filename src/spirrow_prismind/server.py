@@ -547,8 +547,11 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "nothing is written. A call that passes input-schema validation is refused "
             "with identity_write_not_available_on_network; one that fails it gets the "
             "schema validation error instead. Where upsert_identity is available (stdio), "
-            "granting the role 'human' to an identity other than 'human' is refused "
-            "with human_role_grant_not_allowed."
+            "granting the role 'human' to an identity other than 'human' is always "
+            "refused; a call that reaches role validation gets "
+            "human_role_grant_not_allowed, and one refused by an earlier check "
+            "(embodiment, allowed_roles type, keep_allowed_roles conflict) gets "
+            "that check's refusal instead."
         ),
         inputSchema={
             "type": "object",
