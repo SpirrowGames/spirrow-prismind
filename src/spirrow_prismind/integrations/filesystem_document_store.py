@@ -67,6 +67,7 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 import yaml
 
 from .doc_lock import (
+    _refuse_access_acl,
     doc_lock,
     mode_of,
     read_bytes,
@@ -812,7 +813,7 @@ class FilesystemDocumentStore(DocumentStore):
             )
             try:
                 self._recheck(
-                    doc_id, target, current, current_raw, expected_revision
+                    doc_id, target, current, current_raw, expected_revision, tmp
                 )
                 replace_file(tmp, target)
             except BaseException:
@@ -833,6 +834,7 @@ class FilesystemDocumentStore(DocumentStore):
         current: Path,
         current_raw: bytes,
         expected_revision: Optional[str],
+        tmp: Path,
     ) -> None:
         """Last look before ``os.replace``, still inside the lock.
 
@@ -846,6 +848,13 @@ class FilesystemDocumentStore(DocumentStore):
         pinned by ``tests/test_filesystem_document_store.py::
         TestTwinAppearsDuringWrite``). If it disappears again before it can
         be read, the canonical document is checked as usual.
+
+        Such a twin is replaced by ``tmp``, prepared as a new file before
+        the twin existed. If the twin's mode, owner or group differ from
+        ``tmp``'s, or it carries an ACL, publishing would loosen it, so the
+        write is refused with ``PermissionError`` (PR #60 gate round 2,
+        finding 3; pinned by ``tests/test_filesystem_document_store.py::
+        TestTwinAppearsDuringWrite::test_restricted_identical_twin_is_refused``).
         """
         if current is not target:
             try:
@@ -859,6 +868,18 @@ class FilesystemDocumentStore(DocumentStore):
                     raise RevisionMismatch(
                         doc_id, expected_revision, revision_of(twin_raw)
                     )
+                ts, ms = target.stat(), tmp.stat()
+                if (ts.st_mode, ts.st_uid, ts.st_gid) != (
+                    ms.st_mode, ms.st_uid, ms.st_gid
+                ):
+                    raise PermissionError(
+                        errno.EPERM,
+                        "a working copy appeared with access settings the "
+                        "prepared replacement does not have; retry the write",
+                        str(target),
+                    )
+                if os.name == "posix":
+                    _refuse_access_acl(str(target), "working copy")
                 return
         try:
             again = read_bytes(current)
@@ -903,6 +924,10 @@ class FilesystemDocumentStore(DocumentStore):
                 raise DocumentStoreError(
                     f"Cannot move '{doc_id}': '{destination}' already exists"
                 )
+            # What the link will publish: the source inode, taken before the
+            # link so an editor's file at the destination cannot be mistaken
+            # for it (PR #60 gate round 2, finding 4).
+            published = _file_identity(path)
             try:
                 # link refuses to overwrite on every platform; rename would
                 # silently replace on POSIX.
@@ -919,9 +944,7 @@ class FilesystemDocumentStore(DocumentStore):
                 self._move_by_copy(doc_id, path, destination)
                 self._index_cache = None
                 return doc_id
-            self._remove_moved_source(
-                doc_id, path, destination, _file_identity(destination)
-            )
+            self._remove_moved_source(doc_id, path, destination, published)
             self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
@@ -942,13 +965,18 @@ class FilesystemDocumentStore(DocumentStore):
             raw = read_bytes(path)
         except FileNotFoundError:
             raise DocumentNotFound(doc_id) from None
+        # These are the bytes copied, so they are the ones checked (PR #60
+        # gate round 2, finding 5; pinned by tests/
+        # test_filesystem_document_store.py::TestMoveAcrossMounts::
+        # test_exdev_source_swapped_during_link_is_refused).
+        self._check_identity(doc_id, path, raw)
         tmp = write_temp(
             destination.parent, destination.name, raw, mode_of(path),
             owner_of=path,
         )
+        published = _file_identity(tmp)
         try:
             os.link(tmp, destination)
-            published = _file_identity(destination)
         except FileExistsError:
             raise DocumentStoreError(
                 f"Cannot move '{doc_id}': '{destination}' already exists"

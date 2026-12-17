@@ -1291,6 +1291,27 @@ class TestMoveAcrossMounts:
         assert _tmp_files(dest.parent) == []
         assert store.read(DESIGN_ID).body == "v0\n"
 
+    def test_exdev_source_swapped_during_link_is_refused(
+        self, store, root, monkeypatch
+    ):
+        """Round 2 finding 5: the bytes copied are checked, not only the
+        bytes read before the link attempt."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        real_link = os.link
+
+        def swap_then_exdev(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                source.write_text(OTHER_DOC, encoding="utf-8")
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", swap_then_exdev)
+        with pytest.raises(DocumentNotFound):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_text(encoding="utf-8") == OTHER_DOC
+        assert not self._dest(root).exists()
+
     def test_exdev_publish_failure_leaves_source(self, store, root, monkeypatch):
         _working_copy(store, root)
         source = _working_design(root)
@@ -1438,6 +1459,35 @@ class TestMoveRollback:
         assert dest.read_text(encoding="utf-8") == "editor's file\n"
         assert source.exists()
 
+    def test_destination_replaced_right_after_link_is_not_removed(
+        self, store, root, monkeypatch
+    ):
+        """Round 2 finding 4: an editor's file that lands as soon as the
+        link returns is not mistaken for the move's own."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_link, real_unlink = os.link, Path.unlink
+
+        def link_then_editor(src, dst, *args, **kwargs):
+            real_link(src, dst, *args, **kwargs)
+            tmp = Path(dst).with_name("editor.tmp")
+            tmp.write_text("editor's file\n", encoding="utf-8")
+            os.replace(tmp, dst)
+
+        def unlink(self_, *args, **kwargs):
+            if self_ == source:
+                raise PermissionError("source directory denies removal")
+            return real_unlink(self_, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", link_then_editor)
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(DocumentStoreError, match="left alone"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        assert dest.read_text(encoding="utf-8") == "editor's file\n"
+        assert source.exists()
+
     def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
         _working_copy(store, root)
         source = _working_design(root)
@@ -1552,6 +1602,27 @@ class TestTwinAppearsDuringWrite:
         store.write(DESIGN_ID, "edited\n", expected_revision=rev)
         assert store.read(DESIGN_ID).body == "edited\n"
         assert _canonical_design(root).read_bytes() == canonical
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_restricted_identical_twin_is_refused(self, store, root, monkeypatch):
+        """Round 2 finding 3: a 0o600 twin is not replaced by a 0o644 temp."""
+        canonical = _canonical_design(root).read_bytes()
+        real_write_temp = fsds.write_temp
+        twin = _working_design(root)
+        rev = store.read(DESIGN_ID).revision
+
+        def write_temp_then_twin(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            twin.write_bytes(canonical)
+            os.chmod(twin, 0o600)
+            return tmp
+
+        monkeypatch.setattr(fsds, "write_temp", write_temp_then_twin)
+        with pytest.raises(PermissionError, match="access settings"):
+            store.write(DESIGN_ID, "edited\n", expected_revision=rev)
+        assert twin.read_bytes() == canonical
+        assert stat.S_IMODE(twin.stat().st_mode) == 0o600
+        assert _tmp_files(twin.parent) == []
 
     def test_different_twin_is_a_conflict(self, store, root, monkeypatch):
         canonical = _canonical_design(root).read_bytes()
