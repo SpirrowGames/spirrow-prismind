@@ -1255,6 +1255,39 @@ class TestFrontmatterWrite:
         assert _canonical_design(root).read_bytes() == before
 
 
+    PROVISIONAL = "---\nproduct: platform\ntitle: Draft\n---\n\nbody\n"
+
+    @pytest.fixture
+    def provisional(self, root):
+        path = root / "spirrow-docs/docs/platform/draft.md"
+        path.write_text(self.PROVISIONAL, encoding="utf-8")
+        return path
+
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [{"product": "other", "title": "T"}, {"title": "T"}],
+        ids=["changed-product", "removed-product"],
+    )
+    def test_provisional_id_change_is_refused(
+        self, store, root, provisional, frontmatter
+    ):
+        """PR #60 gate round 3, finding 5: a document without an explicit id
+        keeps its provisional one through a frontmatter write."""
+        doc_id = "platform:platform/draft"
+        assert store.read(doc_id).frontmatter["title"] == "Draft"
+        with pytest.raises(DocumentStoreError, match="change the id"):
+            store.write(doc_id, None, frontmatter=frontmatter)
+        assert not (root / "_work/spirrow-docs/docs/platform/draft.md").exists()
+        assert provisional.read_text(encoding="utf-8") == self.PROVISIONAL
+
+    def test_provisional_id_kept_is_accepted(self, store, provisional):
+        doc_id = "platform:platform/draft"
+        store.write(doc_id, None, frontmatter={"product": "platform", "title": "T"})
+        assert store.read(doc_id).frontmatter["title"] == "T"
+        store.write(doc_id, None, frontmatter={"id": doc_id, "title": "U"})
+        assert store.read(doc_id).frontmatter == {"id": doc_id, "title": "U"}
+
+
 class TestMoveAcrossMounts:
     """move's EXDEV fallback: copy, publish without overwriting, then unlink."""
 
@@ -1311,6 +1344,30 @@ class TestMoveAcrossMounts:
             store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
         assert source.read_text(encoding="utf-8") == OTHER_DOC
         assert not self._dest(root).exists()
+
+    def test_exdev_source_replaced_after_copy_is_kept(
+        self, store, root, monkeypatch
+    ):
+        """PR #60 gate round 3, finding 3: the source rewritten in place
+        after the copy was read keeps its new bytes; the copy is removed."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_link = os.link
+
+        def link(src, dst, *args, **kwargs):
+            if os.path.abspath(os.fspath(src)) == os.path.abspath(os.fspath(source)):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_link(src, dst, *args, **kwargs)
+            with open(source, "ab") as f:  # same inode, new bytes
+                f.write(b"editor's line\n")
+
+        monkeypatch.setattr(os, "link", link)
+        with pytest.raises(DocumentStoreError, match="changed while"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_bytes().endswith(b"editor's line\n")
+        assert not dest.exists()
+        assert _tmp_files(dest.parent) == []
 
     def test_exdev_publish_failure_leaves_source(self, store, root, monkeypatch):
         _working_copy(store, root)
@@ -1488,6 +1545,70 @@ class TestMoveRollback:
         assert dest.read_text(encoding="utf-8") == "editor's file\n"
         assert source.exists()
 
+    def test_destination_replaced_before_unlink_keeps_source(
+        self, store, root, monkeypatch
+    ):
+        """PR #60 gate round 3, finding 4: with a source unlink that would
+        succeed, an editor's file at the destination still stops the move
+        before the last link to the document is removed."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_link = os.link
+
+        def link_then_editor(src, dst, *args, **kwargs):
+            real_link(src, dst, *args, **kwargs)
+            tmp = Path(dst).with_name("editor.tmp")
+            tmp.write_text("editor's file\n", encoding="utf-8")
+            os.replace(tmp, dst)
+
+        monkeypatch.setattr(os, "link", link_then_editor)
+        with pytest.raises(DocumentStoreError, match="was replaced"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_bytes() == before
+        assert dest.read_text(encoding="utf-8") == "editor's file\n"
+
+    def test_source_replaced_after_link_is_kept(self, store, root, monkeypatch):
+        """PR #60 gate round 3, finding 3: an editor's file that replaces
+        the source after the link is not deleted; the move is undone."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        dest = self._dest(root)
+        real_link = os.link
+
+        def link_then_editor(src, dst, *args, **kwargs):
+            real_link(src, dst, *args, **kwargs)
+            tmp = Path(src).with_name("editor.tmp")
+            tmp.write_text("editor's file\n", encoding="utf-8")
+            os.replace(tmp, src)
+
+        monkeypatch.setattr(os, "link", link_then_editor)
+        with pytest.raises(DocumentStoreError, match="changed while"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert source.read_text(encoding="utf-8") == "editor's file\n"
+        assert not dest.exists()
+
+    def test_source_removed_after_link_keeps_destination(
+        self, store, root, monkeypatch
+    ):
+        """A source removed by someone else leaves the destination as the
+        only copy, so it is not rolled back."""
+        _working_copy(store, root)
+        source = _working_design(root)
+        before = source.read_bytes()
+        dest = self._dest(root)
+        real_link = os.link
+
+        def link_then_remove(src, dst, *args, **kwargs):
+            real_link(src, dst, *args, **kwargs)
+            os.remove(src)
+
+        monkeypatch.setattr(os, "link", link_then_remove)
+        with pytest.raises(DocumentStoreError, match="removed by someone else"):
+            store.move(DESIGN_ID, project_id="spirrow-docs", folder_path="moved")
+        assert dest.read_bytes() == before
+
     def test_exdev_failed_rollback_is_reported(self, store, root, monkeypatch):
         _working_copy(store, root)
         source = _working_design(root)
@@ -1579,6 +1700,80 @@ class TestReusedPath:
         assert _tmp_files(path.parent) == []
 
 
+    def test_b_replacing_a_before_the_archive_recheck_is_refused(
+        self, store, root, monkeypatch
+    ):
+        """PR #60 gate round 3, finding 2: archive rechecks like write."""
+        _working_copy(store, root)
+        path = _working_design(root)
+        real_write_temp = fsds.write_temp
+
+        def write_temp_then_swap(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            swap = path.with_name("editor.tmp")
+            swap.write_text(OTHER_DOC, encoding="utf-8")
+            os.replace(swap, path)
+            return tmp
+
+        monkeypatch.setattr(fsds, "write_temp", write_temp_then_swap)
+        with pytest.raises(DocumentNotFound):
+            store.delete(DESIGN_ID)
+        assert path.read_text(encoding="utf-8") == OTHER_DOC
+        assert _tmp_files(path.parent) == []
+
+
+class TestAccessChangedDuringWrite:
+    """PR #60 gate round 3, finding 1: an existing working document whose
+    access settings change after the temp file copied them is not
+    replaced, so publishing cannot undo the change."""
+
+    @staticmethod
+    def _after_prepare(monkeypatch, action):
+        real_write_temp = fsds.write_temp
+
+        def write_temp_then(directory, name, data, mode=None, **kw):
+            tmp = real_write_temp(directory, name, data, mode, **kw)
+            action()
+            return tmp
+
+        monkeypatch.setattr(fsds, "write_temp", write_temp_then)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    @pytest.mark.parametrize("operation", ["write", "archive"])
+    def test_tightened_mode_is_refused(self, store, root, monkeypatch, operation):
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        os.chmod(path, 0o644)
+        before = path.read_bytes()
+        self._after_prepare(monkeypatch, lambda: os.chmod(path, 0o600))
+        with pytest.raises(PermissionError, match="access settings"):
+            if operation == "write":
+                store.write(DESIGN_ID, "v1\n", expected_revision=rev)
+            else:
+                store.delete(DESIGN_ID)
+        assert path.read_bytes() == before
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert _tmp_files(path.parent) == []
+
+    @pytest.mark.skipif(
+        sys.platform != "win32" and os.geteuid() == 0,
+        reason="root may write a read-only file",
+    )
+    def test_made_read_only_is_refused(self, store, root, monkeypatch):
+        """Platform-independent form: the document turns read-only."""
+        rev = _working_copy(store, root)
+        path = _working_design(root)
+        before = path.read_bytes()
+        self._after_prepare(monkeypatch, lambda: os.chmod(path, 0o444))
+        try:
+            with pytest.raises(PermissionError):
+                store.write(DESIGN_ID, "v1\n", expected_revision=rev)
+            assert path.read_bytes() == before
+            assert _tmp_files(path.parent) == []
+        finally:
+            os.chmod(path, 0o644)
+
+
 class TestTwinAppearsDuringWrite:
     """PR #60 gate round 1, finding 2: an editor creating the working twin
     of a canonical document between the first read and the recheck."""
@@ -1605,7 +1800,12 @@ class TestTwinAppearsDuringWrite:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
     def test_restricted_identical_twin_is_refused(self, store, root, monkeypatch):
-        """Round 2 finding 3: a 0o600 twin is not replaced by a 0o644 temp."""
+        """Round 2 finding 3: a 0o600 twin is not replaced by a 0o644 temp.
+
+        The umask is fixed at 0o022 so the new-file temp really is 0o644;
+        under 0o077 it would be 0o600 too, and the twin would match (PR #60
+        gate round 3, finding 6).
+        """
         canonical = _canonical_design(root).read_bytes()
         real_write_temp = fsds.write_temp
         twin = _working_design(root)
@@ -1613,13 +1813,18 @@ class TestTwinAppearsDuringWrite:
 
         def write_temp_then_twin(directory, name, data, mode=None, **kw):
             tmp = real_write_temp(directory, name, data, mode, **kw)
+            assert stat.S_IMODE(tmp.stat().st_mode) == 0o644
             twin.write_bytes(canonical)
             os.chmod(twin, 0o600)
             return tmp
 
         monkeypatch.setattr(fsds, "write_temp", write_temp_then_twin)
-        with pytest.raises(PermissionError, match="access settings"):
-            store.write(DESIGN_ID, "edited\n", expected_revision=rev)
+        saved = os.umask(0o022)
+        try:
+            with pytest.raises(PermissionError, match="access settings"):
+                store.write(DESIGN_ID, "edited\n", expected_revision=rev)
+        finally:
+            os.umask(saved)
         assert twin.read_bytes() == canonical
         assert stat.S_IMODE(twin.stat().st_mode) == 0o600
         assert _tmp_files(twin.parent) == []

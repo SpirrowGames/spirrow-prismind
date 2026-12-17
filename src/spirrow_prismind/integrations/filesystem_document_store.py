@@ -796,6 +796,7 @@ class FilesystemDocumentStore(DocumentStore):
                     repo, (current_body + content) if append else content
                 )
             data = render_frontmatter(new_fm, new_body).encode("utf-8")
+            self._check_replacement_id(doc_id, repo, target, new_fm)
 
             if source_is_canonical and current is source:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -803,29 +804,98 @@ class FilesystemDocumentStore(DocumentStore):
                     f"'{doc_id}' is canonical; editing a working copy at {target}"
                 )
 
-            # A working copy made from canonical is a new file and gets the
-            # default mode, as before; replacing a file keeps its mode.
-            replacing = current is target
-            mode = mode_of(current) if replacing else None
-            tmp = write_temp(
-                target.parent, target.name, data, mode,
-                owner_of=target if replacing else None,
+            self._publish(
+                doc_id, target, current, current_raw, expected_revision, data
             )
-            try:
-                self._recheck(
-                    doc_id, target, current, current_raw, expected_revision, tmp
-                )
-                replace_file(tmp, target)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
-                raise
-
             if current is not target:
                 self._index_cache = None
-            sweep_stale_temps(target.parent, target.name, STALE_TEMP_SECONDS)
 
         return revision_of(data)
+
+    def _check_replacement_id(
+        self, doc_id: str, repo: str, target: Path, new_fm: dict
+    ) -> None:
+        """Refuse a replacement whose bytes would no longer be ``doc_id``.
+
+        An explicit ``id`` is kept by :meth:`write`, but a document without
+        one has a provisional id derived from ``product`` and its path
+        (:meth:`_doc_id_for`), so replacing its frontmatter could change the
+        id the schema promises cannot change (PR #60 gate round 3, finding
+        5; pinned by ``tests/test_filesystem_document_store.py::
+        TestFrontmatterWrite::test_provisional_id_change_is_refused``).
+        """
+        if self._doc_id_for(repo, target, new_fm) != doc_id:
+            raise DocumentStoreError(
+                f"Refusing a write that would change the id of '{doc_id}': "
+                "the document has no frontmatter 'id' and the new frontmatter "
+                "derives a different provisional one. Include "
+                f"'id: {doc_id}' in the frontmatter to keep it."
+            )
+
+    def _publish(
+        self,
+        doc_id: str,
+        target: Path,
+        current: Path,
+        current_raw: bytes,
+        expected_revision: Optional[str],
+        data: bytes,
+    ) -> None:
+        """Prepare ``data`` in a temp file, recheck, and replace ``target``.
+
+        The one publication procedure for :meth:`write` and archive
+        (:meth:`delete`), called under ``target``'s lock (PR #60 gate round
+        3, finding 2 and advisory 7). A working copy made from canonical is
+        a new file and gets the default mode; replacing a file keeps its
+        mode and owner. :meth:`_recheck` runs between preparation and
+        ``os.replace``; any failure removes the temp file and leaves
+        ``target`` untouched. After publishing, stale temp files of
+        ``target`` are swept.
+        """
+        replacing = current is target
+        mode = mode_of(current) if replacing else None
+        tmp = write_temp(
+            target.parent, target.name, data, mode,
+            owner_of=target if replacing else None,
+        )
+        try:
+            self._recheck(
+                doc_id, target, current, current_raw, expected_revision, tmp
+            )
+            replace_file(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+        sweep_stale_temps(target.parent, target.name, STALE_TEMP_SECONDS)
+
+    def _require_same_access(self, target: Path, tmp: Path, what: str) -> None:
+        """Refuse to publish ``tmp`` over ``target`` if that loosens access.
+
+        ``target`` must still be writable, and on POSIX its mode, owner and
+        group must equal ``tmp``'s and it must carry no access ACL. ``tmp``
+        was prepared from ``target``'s settings (or as a new file), so a
+        difference means they changed since, and publishing would undo it
+        (PR #60 gate round 2, finding 3 and round 3, finding 1; pinned by
+        ``tests/test_filesystem_document_store.py::TestTwinAppearsDuringWrite::
+        test_restricted_identical_twin_is_refused`` and
+        ``TestAccessChangedDuringWrite``). On Windows the owner and DACL are
+        compared by :func:`replace_file` before every attempt.
+        """
+        self._check_writable(target)
+        if os.name != "posix":
+            return
+        ts, ms = target.stat(), tmp.stat()
+        if (ts.st_mode, ts.st_uid, ts.st_gid) != (
+            ms.st_mode, ms.st_uid, ms.st_gid
+        ):
+            raise PermissionError(
+                errno.EPERM,
+                f"the {what} has access settings the prepared replacement "
+                "does not have; retry the write",
+                str(target),
+            )
+        _refuse_access_acl(str(target), what)
 
     def _recheck(
         self,
@@ -850,11 +920,10 @@ class FilesystemDocumentStore(DocumentStore):
         be read, the canonical document is checked as usual.
 
         Such a twin is replaced by ``tmp``, prepared as a new file before
-        the twin existed. If the twin's mode, owner or group differ from
-        ``tmp``'s, or it carries an ACL, publishing would loosen it, so the
-        write is refused with ``PermissionError`` (PR #60 gate round 2,
-        finding 3; pinned by ``tests/test_filesystem_document_store.py::
-        TestTwinAppearsDuringWrite::test_restricted_identical_twin_is_refused``).
+        the twin existed; an existing document is replaced by a ``tmp`` that
+        copied its settings. Either way, settings that differ from ``tmp``'s
+        now are refused with ``PermissionError``
+        (:meth:`_require_same_access`).
         """
         if current is not target:
             try:
@@ -868,18 +937,7 @@ class FilesystemDocumentStore(DocumentStore):
                     raise RevisionMismatch(
                         doc_id, expected_revision, revision_of(twin_raw)
                     )
-                ts, ms = target.stat(), tmp.stat()
-                if (ts.st_mode, ts.st_uid, ts.st_gid) != (
-                    ms.st_mode, ms.st_uid, ms.st_gid
-                ):
-                    raise PermissionError(
-                        errno.EPERM,
-                        "a working copy appeared with access settings the "
-                        "prepared replacement does not have; retry the write",
-                        str(target),
-                    )
-                if os.name == "posix":
-                    _refuse_access_acl(str(target), "working copy")
+                self._require_same_access(target, tmp, "working copy")
                 return
         try:
             again = read_bytes(current)
@@ -888,6 +946,10 @@ class FilesystemDocumentStore(DocumentStore):
         self._check_identity(doc_id, current, again)
         if expected_revision is not None and again != current_raw:
             raise RevisionMismatch(doc_id, expected_revision, revision_of(again))
+        if current is target:
+            # Its access settings may have changed since tmp copied them
+            # (PR #60 gate round 3, finding 1).
+            self._require_same_access(target, tmp, "document")
 
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:
         """Move a working-tier document, without overwriting the destination.
@@ -944,7 +1006,11 @@ class FilesystemDocumentStore(DocumentStore):
                 self._move_by_copy(doc_id, path, destination)
                 self._index_cache = None
                 return doc_id
-            self._remove_moved_source(doc_id, path, destination, published)
+            # A hard link shares the inode: the source is still the moved
+            # document only while it is still that inode.
+            self._remove_moved_source(
+                doc_id, path, destination, published, source=published
+            )
             self._index_cache = None
         # The id lives in frontmatter, so it survives the move.
         return doc_id
@@ -961,6 +1027,7 @@ class FilesystemDocumentStore(DocumentStore):
         (pinned by ``tests/test_filesystem_document_store.py::
         TestMoveAcrossMounts``).
         """
+        source = _file_identity(path)
         try:
             raw = read_bytes(path)
         except FileNotFoundError:
@@ -984,7 +1051,9 @@ class FilesystemDocumentStore(DocumentStore):
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-        self._remove_moved_source(doc_id, path, destination, published)
+        self._remove_moved_source(
+            doc_id, path, destination, published, source=source, copied=raw
+        )
 
     @staticmethod
     def _remove_moved_source(
@@ -992,11 +1061,38 @@ class FilesystemDocumentStore(DocumentStore):
         path: Path,
         destination: Path,
         published: Optional[tuple[int, int]],
+        *,
+        source: Optional[tuple[int, int]],
+        copied: Optional[bytes] = None,
     ) -> None:
         """Remove a move's source once the destination is published.
 
         ``published`` is the ``(st_dev, st_ino)`` of the file the move put
-        at ``destination``. If the source cannot be removed, the destination
+        at ``destination``; ``source`` is the identity the source had when
+        the move read it, and ``copied`` the bytes an ``EXDEV`` copy took
+        from it.
+
+        Before the source is removed (PR #60 gate round 3, findings 3 and
+        4):
+
+        - the destination must still be the published file. If an editor
+          replaced it, the source is kept and the move fails with a
+          :class:`DocumentStoreError` naming both paths (pinned by
+          ``tests/test_filesystem_document_store.py::TestMoveRollback::
+          test_destination_replaced_before_unlink_keeps_source``);
+        - the source must still be the file the move published: the same
+          identity, and for a copy the same bytes. If an editor replaced or
+          rewrote it, it is kept, the published destination is removed
+          again, and the move fails with a :class:`DocumentStoreError`
+          (``TestMoveRollback::test_source_replaced_after_link_is_kept`` and
+          ``TestMoveAcrossMounts::
+          test_exdev_source_replaced_after_copy_is_kept``).
+
+        These checks run just before the unlink; an editor acting between
+        them and the unlink is not detected, the store's locks do not
+        exclude editors.
+
+        If the source cannot be removed, the destination
         is removed again only if it is still that file, so the move fails
         with the document at its old path only and the original error
         propagates (pinned by ``tests/test_filesystem_document_store.py::
@@ -1014,6 +1110,63 @@ class FilesystemDocumentStore(DocumentStore):
         destination between that identity check and the unlink is not
         detected: the check narrows the window, it does not close it.
         """
+        def roll_back(why: str) -> DocumentStoreError:
+            """Remove the published destination; the source stays."""
+            if published is None or _file_identity(destination) != published:
+                return DocumentStoreError(
+                    f"Moving '{doc_id}' failed: {why}, and the destination "
+                    f"'{destination}' is no longer the file this move "
+                    f"published, so it was left alone. Both paths may now "
+                    f"hold a document ('{path}', '{destination}'); resolve "
+                    "them by hand."
+                )
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as rollback_error:
+                return DocumentStoreError(
+                    f"Moving '{doc_id}' failed: {why}, and removing the "
+                    f"destination again failed too ({rollback_error!r}). "
+                    f"Both paths may now hold a document ('{path}', "
+                    f"'{destination}'); resolve them by hand."
+                )
+            return DocumentStoreError(
+                f"Moving '{doc_id}' failed: {why}. The source was kept and "
+                "the move was undone; retry it."
+            )
+
+        if published is None or _file_identity(destination) != published:
+            raise DocumentStoreError(
+                f"Moving '{doc_id}' failed: the destination '{destination}' "
+                "was replaced after this move published it, so the source "
+                f"'{path}' was kept and the destination left alone. Both "
+                "paths may now hold a document; resolve them by hand."
+            )
+        def source_gone() -> DocumentStoreError:
+            # Removed by someone else: the destination is now the only
+            # copy, so it is kept (``TestMoveRollback::
+            # test_source_removed_after_link_keeps_destination``).
+            return DocumentStoreError(
+                f"Moving '{doc_id}' failed: the source '{path}' was removed "
+                "by someone else while it was being moved; the document is "
+                f"kept at '{destination}'."
+            )
+
+        now = _file_identity(path)
+        if now is None:
+            raise source_gone()
+        changed = source is None or now != source
+        if not changed and copied is not None:
+            try:
+                changed = read_bytes(path) != copied
+            except FileNotFoundError:
+                raise source_gone() from None
+        if changed:
+            raise roll_back(
+                f"the source '{path}' changed while it was being moved"
+            )
+
         try:
             path.unlink()
         except BaseException as unlink_error:
@@ -1045,7 +1198,7 @@ class FilesystemDocumentStore(DocumentStore):
         """Archive by default (design §6.3), unlink only when asked.
 
         Archiving is a frontmatter write and goes through the same lock and
-        atomic replace as :meth:`write`.
+        publication procedure (:meth:`_publish`) as :meth:`write`.
         """
         path = self._resolve_path(doc_id)
         if self._tier_of(path) == CANONICAL:
@@ -1074,15 +1227,11 @@ class FilesystemDocumentStore(DocumentStore):
             frontmatter, body = parse_frontmatter(decode_text(raw))
             frontmatter["status"] = "archived"
             data = render_frontmatter(frontmatter, body).encode("utf-8")
-            tmp = write_temp(
-                path.parent, path.name, data, mode_of(path), owner_of=path
-            )
-            try:
-                replace_file(tmp, path)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
-                raise
+            # The same procedure as write, final recheck included (PR #60
+            # gate round 3, finding 2; pinned by tests/
+            # test_filesystem_document_store.py::TestReusedPath::
+            # test_b_replacing_a_before_the_archive_recheck_is_refused).
+            self._publish(doc_id, path, path, raw, None, data)
 
     def scan(self, project_id: Optional[str] = None) -> list[StoredDoc]:
         """Every document in both tiers, working shadowing canonical."""
