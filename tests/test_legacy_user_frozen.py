@@ -12,6 +12,10 @@ CallAuth the SSE app gets. The session and identity cases run against a real
 and check the ``user`` it receives. This module imports nothing PR-1a added, so it runs unchanged against
 the base revision too; the expected values were checked there (see the PR
 body).
+
+Exception since PR-1b (r10 B32): ``upsert_identity`` is refused on the
+network, so ``test_upsert_identity_refused_on_network`` is the one case that
+does not hold on the base.
 """
 
 import asyncio
@@ -133,7 +137,10 @@ class TestSessionWritesIgnoreUser:
 
 
 class TestConsumingToolsUseCallerUser:
-    """The 9 tools that pass the caller's ``user`` on keep doing so (the window ruling B accepts)."""
+    """The tools that pass the caller's ``user`` on keep doing so (the window ruling B accepts).
+
+    ``upsert_identity`` is the exception since PR-1b: the network refuses it.
+    """
 
     def test_list_sessions_lists_bob(self, server):
         out = call(server, "list_sessions", {"project": PROJECT, "user": BOB})
@@ -157,14 +164,28 @@ class TestConsumingToolsUseCallerUser:
         assert out["found"] is True
         assert out["identity"]["user"] == BOB
 
-    def test_upsert_identity_writes_under_bob(self, server, store):
+    def test_upsert_identity_refused_on_network(self, server, store):
+        """Changed by PR-1b (r10 B32, msg-600): the one case in this module
+        that no longer matches the base. On ``d3688d5`` this call wrote
+        ``Fermi`` under Bob; the network transport now refuses every
+        ``upsert_identity`` and writes nothing, under any user."""
+        before = {
+            k: copy.deepcopy(e.value)
+            for k, e in store._storage.items()
+            if k.startswith("prismind:identity:")
+        }
         out = call(server, "upsert_identity", {
             "identity_name": "Fermi", "independence_class": "main-chain",
             "allowed_roles": ["proposer"], "user": BOB,
         })
-        assert out["success"] is True
-        assert store.get_identity(BOB, "Fermi") is not None
-        assert store.get_identity(DEFAULT_USER, "Fermi") is None
+        assert out["success"] is False
+        assert out["error"] == "identity_write_not_available_on_network"
+        after = {
+            k: copy.deepcopy(e.value)
+            for k, e in store._storage.items()
+            if k.startswith("prismind:identity:")
+        }
+        assert after == before
 
     @pytest.mark.parametrize("tool, args", [
         ("update_task_status", {"task_id": "T1", "status": "done"}),

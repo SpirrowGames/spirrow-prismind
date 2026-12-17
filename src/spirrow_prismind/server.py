@@ -45,6 +45,7 @@ from .call_auth import (
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     MODE_LEGACY,
+    NETWORK_REFUSED_TOOLS,
     REFUSED_TOOLS,
     USER_SCOPED,
     CallAuth,
@@ -541,7 +542,11 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "the ambiguous name rather than picking one. "
             "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
             "step (iii) G1); the runtime form is self-declared on session state. A "
-            "non-null embodiment argument is refused and nothing is written."
+            "non-null embodiment argument is refused and nothing is written. "
+            "Not available on the network transport: every call there is refused "
+            "(identity_write_not_available_on_network) and nothing is written. "
+            "On every transport, granting the role 'human' to an identity other than "
+            "'human' is refused (human_role_grant_not_allowed)."
         ),
         inputSchema={
             "type": "object",
@@ -1998,7 +2003,9 @@ class PrismindServer:
         """Dispatch tool call to appropriate handler.
 
         ``auth`` is this call's caller. Before any branch runs, a tool in
-        ``REFUSED_TOOLS`` is refused, and a ``user_scoped`` tool gets its
+        ``REFUSED_TOOLS`` is refused, a tool in ``NETWORK_REFUSED_TOOLS`` is
+        refused when ``auth`` is the network's ``unauthenticated-legacy``,
+        and a ``user_scoped`` tool gets its
         user from ``_effective_user`` -- or is refused there -- before any
         store access.
         """
@@ -2008,6 +2015,9 @@ class PrismindServer:
                 "error": "tool_not_available",
                 "message": REFUSED_TOOLS[name],
             }
+        if auth.mode == MODE_LEGACY and name in NETWORK_REFUSED_TOOLS:
+            code, message = NETWORK_REFUSED_TOOLS[name]
+            return {"success": False, "error": code, "message": message}
         user: Optional[str] = None
         if TOOL_USER_SCOPE.get(name) == USER_SCOPED:
             try:
@@ -2428,12 +2438,15 @@ class PrismindServer:
                 persona_description=args.get("persona_description"),
                 user=user,
             )
-            return {
+            out = {
                 "success": result.success,
                 "identity": result.identity.to_dict() if result.identity else None,
                 "created": result.created,
                 "message": result.message,
             }
+            if result.error:
+                out["error"] = result.error
+            return out
 
         # Project Management
         elif name == "setup_project":
