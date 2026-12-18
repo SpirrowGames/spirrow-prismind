@@ -4,7 +4,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import httpx
 
@@ -52,8 +52,48 @@ def _new_knowledge_id() -> str:
     return f"{KNOWLEDGE_ID_PREFIX}{stamp}-{uuid.uuid4().hex[:8]}"
 
 
+def _normalize_excludes(
+    exclude_categories: Optional[Iterable[str]],
+) -> tuple[str, ...]:
+    """Normalize an ``exclude_categories`` argument to a tuple.
+
+    Each element is stripped; empty and whitespace-only elements are dropped;
+    duplicates are dropped keeping the first occurrence. ``None``, ``[]`` and
+    ``[""]`` all give ``()``, which means "exclude nothing", so callers can
+    branch on ``if excludes:`` and test ``x in excludes`` without a None
+    check.
+
+    ``""`` is never an excluded category: an entry whose category is empty
+    (or missing) cannot be excluded by this argument (chatroom
+    spirrow-prismind T-prismind-search-knowledge-exclude-categories, msg-429
+    §1).
+
+    A bare string is one category, not an iterable of characters:
+    ``"task"`` gives ``("task",)``, never ``("t", "a", "s", "k")`` (PR #56
+    gate round 1, finding 1; pinned by
+    ``tests/test_rag_client_knowledge_where.py::test_bare_string_is_one_category``
+    and ``::test_bare_string_excludes_that_category_only``).
+
+    Pinned by ``tests/test_rag_client_knowledge_where.py::test_normalize_excludes``.
+    """
+    if not exclude_categories:
+        return ()
+    if isinstance(exclude_categories, str):
+        exclude_categories = (exclude_categories,)
+    seen: dict[str, None] = {}
+    for raw in exclude_categories:
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if value and value not in seen:
+            seen[value] = None
+    return tuple(seen)
+
+
 def _knowledge_where(
-    category: Optional[str], project: Optional[str]
+    category: Optional[str],
+    project: Optional[str],
+    excludes: tuple[str, ...] = (),
 ) -> Optional[dict[str, Any]]:
     """Build the where clause for a knowledge search.
 
@@ -75,6 +115,19 @@ def _knowledge_where(
         category: Category to match exactly, or None/empty for any.
         project: Project to match; general knowledge (empty project) is
             included too. None/empty for any.
+        excludes: Categories to leave out, already normalized by the
+            caller with ``_normalize_excludes`` (the public entry points,
+            ``RAGClient.search_knowledge`` and
+            ``KnowledgeTools.search_knowledge``, normalize; this private
+            builder does not normalize again, PR #56 gate round 1,
+            advisory 10). A non-empty tuple adds one
+            ``{"category": {"$nin": [...]}}`` clause, an empty one adds
+            nothing (no empty ``$nin``; pinned by
+            ``tests/test_rag_client_knowledge_where.py::test_empty_excludes_add_no_clause``).
+            The clause sits in the same where as ``n_results``; whether the
+            RAG server applies it before the count is cut is a server
+            property, measured on a non-production RAG (thread msg-437 §5),
+            not pinned by a unit test.
 
     Returns:
         The where clause, or None when there is nothing to filter on.
@@ -90,6 +143,8 @@ def _knowledge_where(
                 {"project": {"$eq": ""}},
             ]
         })
+    if excludes:
+        clauses.append({"category": {"$nin": list(excludes)}})
     if not clauses:
         return None
     if len(clauses) == 1:
@@ -866,6 +921,7 @@ class RAGClient:
         project: Optional[str] = None,
         tags: Optional[list[str]] = None,
         n_results: int = 5,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> RAGSearchResult:
         """Search for knowledge entries.
 
@@ -875,6 +931,12 @@ class RAGClient:
             project: Filter by project (None includes general)
             tags: Filter by tags (AND condition)
             n_results: Maximum results
+            exclude_categories: Categories to leave out (see
+                ``_normalize_excludes``). Applied in the where clause, and
+                again after the search in case the RAG server drops the
+                ``$nin`` clause; the second pass keeps excluded entries out
+                but cannot restore the result count (pinned by
+                ``tests/test_rag_client_knowledge_where.py::test_post_filter_drops_excluded_even_if_server_ignores_nin``).
 
         Returns:
             RAGSearchResult
@@ -882,7 +944,12 @@ class RAGClient:
         # Note: We don't filter by type="knowledge" because older data
         # added directly to RAG server may not have the type field.
         # Instead, we exclude project_config in post-filtering.
-        where = _knowledge_where(category, project)
+        # Normalized here as well as in KnowledgeTools: RAGClient is an
+        # entry point of its own (called directly by measurement scripts).
+        # When KnowledgeTools calls, this second pass builds an equal tuple
+        # again; _knowledge_where takes the result as it is.
+        excludes = _normalize_excludes(exclude_categories)
+        where = _knowledge_where(category, project, excludes)
 
         # Note: Tag filtering with AND condition is complex in ChromaDB
         # We'll filter in Python after the search
@@ -904,6 +971,16 @@ class RAGClient:
             doc for doc in result.documents
             if doc.metadata.get("type") != "project_config"
         ]
+
+        # Post-filter: the same exclusion as the where clause. A missing or
+        # empty category never matches, since "" is never in ``excludes``
+        # (tests/test_rag_client_knowledge_where.py::
+        # test_post_filter_drops_excluded_even_if_server_ignores_nin).
+        if excludes:
+            result.documents = [
+                doc for doc in result.documents
+                if doc.metadata.get("category") not in excludes
+            ]
 
         # Filter by tags if specified
         if tags:

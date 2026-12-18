@@ -4,9 +4,10 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from ..integrations import MemoryClient, RAGClient
+from ..integrations.rag_client import _normalize_excludes
 from ..integrations.lexora_rerank import LexoraReranker
 from ..integrations.rag_client import KNOWLEDGE_ID_PREFIX
 from ..models import (
@@ -394,6 +395,7 @@ class KnowledgeTools:
         include_general: bool = True,
         limit: int = 5,
         user: Optional[str] = None,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> SearchKnowledgeResult:
         """Search for knowledge entries.
 
@@ -405,11 +407,19 @@ class KnowledgeTools:
             include_general: Include general (non-project) knowledge
             limit: Maximum results
             user: User ID
+            exclude_categories: Categories to leave out. ``None``, ``[]``
+                and ``[""]`` exclude nothing. Entries with a missing or empty
+                category are never excluded. Applied to the RAG search and
+                to both cache paths (pinned by
+                ``tests/test_knowledge_exclude_categories.py``:
+                ``TestKnowledgeToolsRagPath`` and
+                ``TestKnowledgeToolsCachePaths``).
 
         Returns:
             SearchKnowledgeResult
         """
         user = user or self.user_name
+        excludes = _normalize_excludes(exclude_categories)
 
         # Get current project if not specified
         search_project = project
@@ -425,6 +435,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
+                excludes=excludes,
             )
 
         rerank = self.reranker if (self.reranker and self.reranker.enabled) else None
@@ -441,6 +452,7 @@ class KnowledgeTools:
             project=search_project,  # Always pass project for proper filtering
             tags=tags,
             n_results=n_results,
+            exclude_categories=excludes,
         )
 
         if not result.success:
@@ -452,6 +464,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
+                excludes=excludes,
             )
         
         # Convert to KnowledgeEntry
@@ -517,6 +530,9 @@ class KnowledgeTools:
                         # Apply category filter
                         if category and meta.get("category") != category:
                             continue
+                        # Apply exclude_categories
+                        if meta.get("category") in excludes:
+                            continue
                         # Apply tags filter
                         if tags:
                             entry_tags = meta.get("tags", [])
@@ -557,6 +573,7 @@ class KnowledgeTools:
         tags: Optional[list[str]],
         include_general: bool,
         limit: int,
+        excludes: tuple[str, ...] = (),
     ) -> SearchKnowledgeResult:
         """Search knowledge from local cache only.
 
@@ -569,6 +586,8 @@ class KnowledgeTools:
             tags: Tags filter
             include_general: Include general knowledge
             limit: Maximum results
+            excludes: Categories to leave out, already normalized by
+                ``_normalize_excludes`` in ``search_knowledge``
 
         Returns:
             SearchKnowledgeResult
@@ -610,6 +629,10 @@ class KnowledgeTools:
 
             # Apply category filter
             if category and meta.get("category") != category:
+                continue
+
+            # Apply exclude_categories
+            if meta.get("category") in excludes:
                 continue
 
             # Apply tags filter
