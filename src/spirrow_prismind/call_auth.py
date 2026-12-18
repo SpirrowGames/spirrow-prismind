@@ -79,6 +79,17 @@ def build_inventory(
 
 MODE_STDIO = "stdio"
 MODE_LEGACY = "unauthenticated-legacy"
+#: Phase 2a: a call on the principal socket, whose peer uid the kernel
+#: reported as Magickit's (``principal_socket.peer_checked_protocol``).
+MODE_PRINCIPAL = "uds-principal"
+
+#: Modes that arrive over the network rather than the local operator's stdio.
+#: ``NETWORK_REFUSED_TOOLS`` applies to every one of them (r4 A10: identity
+#: writes are refused on the principal socket too, Magickit's uid included).
+NETWORK_MODES = frozenset({MODE_LEGACY, MODE_PRINCIPAL})
+
+#: Modes whose principal, when present, the uniform resolver applies to.
+AUTHENTICATED_MODES = frozenset({MODE_STDIO, MODE_PRINCIPAL})
 
 
 @dataclass(frozen=True)
@@ -96,10 +107,12 @@ class CallAuth:
     mode: str
 
     def __post_init__(self) -> None:
-        if self.mode == MODE_STDIO:
+        if self.mode in AUTHENTICATED_MODES:
+            # One definition of a usable principal for every mode that can
+            # carry one (stdio's user_name, the principal socket's _meta).
             if self.principal is not None and not _usable(self.principal):
                 raise ValueError(
-                    "a stdio principal must be a non-blank string or None"
+                    f"a {self.mode} principal must be a non-blank string or None"
                 )
         elif self.mode == MODE_LEGACY:
             if self.principal is not None:
@@ -115,6 +128,19 @@ class CallAuth:
         """
         return cls(
             principal=user_name if _usable(user_name) else None, mode=MODE_STDIO
+        )
+
+    @classmethod
+    def uds(cls, asserted: object) -> "CallAuth":
+        """A call on the principal socket, with the principal Magickit asserted.
+
+        ``asserted`` is the raw ``_meta["prismind/principal_user"]`` value.
+        Anything but a non-blank string gives no principal, so every
+        ``user_scoped`` call is refused with ``principal_required``
+        (``tests/test_principal_auth.py::TestDispatchOnPrincipalSocket``).
+        """
+        return cls(
+            principal=asserted if _usable(asserted) else None, mode=MODE_PRINCIPAL
         )
 
     @classmethod
@@ -168,7 +194,8 @@ REFUSED_TOOLS: dict[str, str] = {
 }
 
 
-#: Tools refused on the network transport (``unauthenticated-legacy``) only,
+#: Tools refused on the network transports (``NETWORK_MODES``: the legacy TCP
+#: app and, from Phase 2a, the principal socket) only,
 #: before any user is resolved: tool name -> (error code, message). PR-1b
 #: (design r10 B32 msg-600, contract r11 msg-602): the network app does not
 #: write identities at all -- no creation, no update, whatever the

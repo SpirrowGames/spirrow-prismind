@@ -49,6 +49,8 @@ from .call_auth import (
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     MODE_LEGACY,
+    MODE_STDIO,
+    NETWORK_MODES,
     NETWORK_REFUSED_TOOLS,
     REFUSED_TOOLS,
     USER_SCOPED,
@@ -65,6 +67,13 @@ from .integrations.memory_client import (
     validate_embodiment,
 )
 from .tools.session_tools import SessionPartitionError
+from .principal_socket import (
+    PRINCIPAL_META_KEY,
+    PRINCIPAL_SOCKET_DIR,
+    PRINCIPAL_SOCKET_PATH,
+    open_principal_listener,
+    resolve_production_identity,
+)
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
@@ -98,13 +107,29 @@ def _partition_error_response(e: Exception) -> dict:
     return response
 
 
+def principal_call_auth(meta: Any) -> CallAuth:
+    """The CallAuth of one call on the principal socket, from its ``_meta``.
+
+    The principal is ``_meta["prismind/principal_user"]``, which Magickit
+    builds from its own authentication of the caller. Tool arguments never
+    supply it. A missing ``_meta``, a missing key or a value that is not a
+    non-blank string gives a CallAuth with no principal, and every
+    ``user_scoped`` call is then refused with ``principal_required``.
+    Pinned by ``tests/test_principal_auth.py::TestPrincipalCallAuth``.
+    """
+    extra = getattr(meta, "model_extra", None) or {}
+    return CallAuth.uds(extra.get(PRINCIPAL_META_KEY))
+
+
 def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     """The user a ``user_scoped`` call acts for. The only reader of ``args["user"]``.
 
     That this is the only reader is pinned by
     ``tests/test_call_auth.py::TestClassificationCoverage::test_only_effective_user_reads_user_argument``.
 
-    With a principal (stdio: the configured ``user_name``) one rule applies
+    With a principal (stdio: the configured ``user_name``; the principal
+    socket: the principal Magickit asserted, ``principal_call_auth``) one rule
+    applies
     to every ``user_scoped`` tool: an absent or ``null`` ``user`` means the
     principal; a non-string, ``""`` or whitespace-only value raises
     ``invalid_user``; a value whose ADR-11 normalised form
@@ -115,6 +140,9 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     On stdio with no usable configured ``user_name`` (``principal`` is
     ``None``) every ``user_scoped`` call raises ``principal_required``.
     Pinned by ``tests/test_call_auth.py::TestStdioWithoutPrincipal``.
+    On the principal socket with no usable asserted principal every
+    ``user_scoped`` call raises ``principal_required`` too. Pinned by
+    ``tests/test_principal_auth.py::TestDispatchOnPrincipalSocket``.
 
     On the network app (``unauthenticated-legacy``) the tool's frozen base
     behaviour applies (``LEGACY_USER``): the caller's ``user`` is passed on,
@@ -133,7 +161,11 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     if auth.principal is None:
         raise UserAuthError(
             "principal_required",
-            f"{tool} needs a caller, and no user_name is configured",
+            (
+                f"{tool} needs a caller, and no user_name is configured"
+                if auth.mode == MODE_STDIO
+                else f"{tool} needs a caller, and this call asserts no principal"
+            ),
         )
 
     if args.get("user") is None:
@@ -1733,6 +1765,12 @@ class PrismindServer:
     def __init__(self):
         """Initialize the server."""
         self.server = Server("spirrow-prismind")
+        # Phase 2a: the MCP server behind the principal socket. Same tools,
+        # same dispatch; its call handler builds CallAuth from the principal
+        # Magickit asserts in _meta (principal_call_auth). Only connections
+        # whose kernel-reported peer uid is Magickit's ever reach it
+        # (principal_socket.peer_checked_protocol).
+        self.principal_server = Server("spirrow-prismind")
         self.config = None
         self._initialized = False
         
@@ -1796,6 +1834,15 @@ class PrismindServer:
         @self.server.call_tool()
         async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return await self._handle_tool_call(name, arguments)
+
+        @self.principal_server.list_tools()
+        async def principal_list_tools() -> list[Tool]:
+            return TOOLS
+
+        @self.principal_server.call_tool()
+        async def principal_call_tool(name: str, arguments: dict) -> list[TextContent]:
+            auth = principal_call_auth(self.principal_server.request_context.meta)
+            return await self._handle_tool_call(name, arguments, auth)
 
     async def _ensure_initialized(self, timeout: float = 30.0):
         """Ensure the server is initialized.
@@ -2131,7 +2178,7 @@ class PrismindServer:
 
         ``auth`` is this call's caller. Before any branch runs, a tool in
         ``REFUSED_TOOLS`` is refused, a tool in ``NETWORK_REFUSED_TOOLS`` is
-        refused when ``auth`` is the network's ``unauthenticated-legacy``,
+        refused when ``auth`` arrived over the network (``NETWORK_MODES``),
         and a ``user_scoped`` tool gets its
         user from ``_effective_user`` -- or is refused there -- before any
         store access.
@@ -2142,7 +2189,7 @@ class PrismindServer:
                 "error": "tool_not_available",
                 "message": REFUSED_TOOLS[name],
             }
-        if auth.mode == MODE_LEGACY and name in NETWORK_REFUSED_TOOLS:
+        if auth.mode in NETWORK_MODES and name in NETWORK_REFUSED_TOOLS:
             code, message = NETWORK_REFUSED_TOOLS[name]
             return {"success": False, "error": code, "message": message}
         user: Optional[str] = None
@@ -3263,22 +3310,50 @@ class PrismindServer:
                 self.server.create_initialization_options(),
             )
 
-    async def run_sse(self, host: str, port: int):
+    async def run_sse(
+        self, host: str, port: int, principal_peer_uid: Optional[int] = None
+    ):
         """Run the server over HTTP/SSE, owning the listening socket itself.
 
         This replaces the previous deployment shape (stdio behind
         ``npx mcp-proxy``), where the process that held the socket and the
         process that answered MCP were different and only one of them was
         supervised. See ``transport.py`` for the failure that motivated it.
+
+        With ``principal_peer_uid`` (Phase 2a) the principal socket is opened
+        first -- uid rule, directory, stale socket, bind, ``listen`` -- and any
+        refusal raises before the TCP app starts or tells systemd READY
+        (``tests/test_principal_auth.py::TestStartupRefusal``). The
+        TCP app keeps its ``unauthenticated-legacy`` mode until 2b.
         """
         self._transport = "sse"
-        await serve_sse(
-            self.server,
-            host=host,
-            port=port,
-            tool_count=len(TOOLS),
-            tool_worker=self._tool_worker,
-        )
+        listener = None
+        allowed_uid: Optional[int] = None
+        if principal_peer_uid is not None:
+            identity = resolve_production_identity(principal_peer_uid)
+            allowed_uid = identity.allowed_uid
+            listener = open_principal_listener(
+                PRINCIPAL_SOCKET_DIR, PRINCIPAL_SOCKET_PATH, identity
+            )
+            logger.info(
+                "principal socket listening on %s for peer uid %d",
+                PRINCIPAL_SOCKET_PATH,
+                allowed_uid,
+            )
+        try:
+            await serve_sse(
+                self.server,
+                host=host,
+                port=port,
+                tool_count=len(TOOLS),
+                tool_worker=self._tool_worker,
+                principal_server=self.principal_server if listener else None,
+                principal_sock=listener.sock if listener else None,
+                principal_peer_uid=allowed_uid,
+            )
+        finally:
+            if listener is not None:
+                listener.close()
 
 
 def main(argv: Optional[list[str]] = None):
@@ -3292,7 +3367,11 @@ def main(argv: Optional[list[str]] = None):
 
     server = PrismindServer()
     if args.transport == "sse":
-        asyncio.run(server.run_sse(args.host, args.port))
+        asyncio.run(
+            server.run_sse(
+                args.host, args.port, principal_peer_uid=args.principal_peer_uid
+            )
+        )
     else:
         asyncio.run(server.run())
 
