@@ -3327,27 +3327,33 @@ class PrismindServer:
         TCP app keeps its ``unauthenticated-legacy`` mode until 2b.
         """
         self._transport = "sse"
-        principal_sock = None
+        listener = None
+        allowed_uid: Optional[int] = None
         if principal_peer_uid is not None:
             identity = resolve_production_identity(principal_peer_uid)
-            principal_sock = open_principal_listener(
+            allowed_uid = identity.allowed_uid
+            listener = open_principal_listener(
                 PRINCIPAL_SOCKET_DIR, PRINCIPAL_SOCKET_PATH, identity
             )
             logger.info(
                 "principal socket listening on %s for peer uid %d",
                 PRINCIPAL_SOCKET_PATH,
-                identity.allowed_uid,
+                allowed_uid,
             )
-        await serve_sse(
-            self.server,
-            host=host,
-            port=port,
-            tool_count=len(TOOLS),
-            tool_worker=self._tool_worker,
-            principal_server=self.principal_server if principal_sock else None,
-            principal_sock=principal_sock,
-            principal_peer_uid=principal_peer_uid,
-        )
+        try:
+            await serve_sse(
+                self.server,
+                host=host,
+                port=port,
+                tool_count=len(TOOLS),
+                tool_worker=self._tool_worker,
+                principal_server=self.principal_server if listener else None,
+                principal_sock=listener.sock if listener else None,
+                principal_peer_uid=allowed_uid,
+            )
+        finally:
+            if listener is not None:
+                listener.close()
 
 
 def main(argv: Optional[list[str]] = None):

@@ -217,14 +217,14 @@ class TestOverRealSocket:
         runtime_dir = _short_dir()
         os.chmod(runtime_dir, DIR_MODE)
         path = os.path.join(runtime_dir, "principal.sock")
-        sock = open_principal_listener(
+        listener = open_principal_listener(
             runtime_dir, path, ListenerIdentity(os.getuid(), os.getgid(), os.getuid())
         )
         uds = build_principal_uvicorn_server(
             build_sse_app(srv.principal_server, tool_count=1), allowed_uid=os.getuid()
         )
         thread = threading.Thread(
-            target=lambda: asyncio.run(uds.serve(sockets=[sock])), daemon=True
+            target=lambda: asyncio.run(uds.serve(sockets=[listener.sock])), daemon=True
         )
         thread.start()
         deadline = time.monotonic() + 10
@@ -260,6 +260,7 @@ class TestOverRealSocket:
         finally:
             uds.should_exit = True
             thread.join(timeout=10)
+            listener.close()
             for name in os.listdir(runtime_dir):
                 os.unlink(os.path.join(runtime_dir, name))
             os.rmdir(runtime_dir)
@@ -340,6 +341,37 @@ class TestStartupRefusal:
             asyncio.run(_server(store).run_sse("127.0.0.1", 0, principal_peer_uid=1234))
         assert served == []
 
+    def test_resolved_uid_is_the_enforced_uid(self, store, monkeypatch):
+        # round 1, finding 6: the uid that reaches the gate is the one
+        # resolve_production_identity returned, not the raw argument.
+        import spirrow_prismind.server as server_mod
+        from spirrow_prismind.principal_socket import ListenerIdentity
+
+        served = []
+        closed = []
+
+        async def spy_serve(*a, **k):
+            served.append(k)
+
+        class FakeListener:
+            sock = object()
+
+            def close(self):
+                closed.append(True)
+
+        monkeypatch.setattr(server_mod, "serve_sse", spy_serve)
+        monkeypatch.setattr(
+            server_mod, "resolve_production_identity",
+            lambda uid: ListenerIdentity(10, 20, 4242),
+        )
+        monkeypatch.setattr(
+            server_mod, "open_principal_listener", lambda *a, **k: FakeListener()
+        )
+        asyncio.run(_server(store).run_sse("127.0.0.1", 0, principal_peer_uid=1234))
+        assert served[0]["principal_peer_uid"] == 4242
+        assert served[0]["principal_sock"] is FakeListener.sock
+        assert closed == [True]
+
     def test_without_uid_no_principal_socket(self, store, monkeypatch):
         import spirrow_prismind.server as server_mod
 
@@ -355,3 +387,123 @@ class TestStartupRefusal:
         monkeypatch.setattr(server_mod, "open_principal_listener", must_not_run)
         asyncio.run(_server(store).run_sse("127.0.0.1", 0))
         assert served[0]["principal_sock"] is None
+
+
+class TestDualListener:
+    """Both real uvicorn servers through build_servers/run_servers (round 1, finding 4).
+
+    Concurrent MCP sessions on TCP and on the principal socket carry the
+    same conflicting ``_meta`` principal and ``user`` argument: TCP stays
+    legacy (the argument decides, ``_meta`` is ignored), the socket uses
+    only ``_meta`` (the argument is refused). Stopping the principal server
+    then stops the TCP server too.
+    """
+
+    def test_concurrent_sessions_and_coordinated_shutdown(self, store):
+        if not sys.platform.startswith("linux"):
+            pytest.skip("principal socket runs on Linux (mandatory in Linux CI)")
+        assert os.getuid() != 0, "integration test requires a non-root uid"
+
+        import socket as pysocket
+
+        import httpx
+        from mcp.client.session import ClientSession
+        from mcp.client.sse import sse_client
+
+        from spirrow_prismind.principal_socket import (
+            DIR_MODE,
+            ListenerIdentity,
+            open_principal_listener,
+        )
+        from spirrow_prismind.transport import build_servers, run_servers
+        from tests.test_principal_socket import _short_dir
+
+        with pysocket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        srv = _server(store)
+        runtime_dir = _short_dir()
+        os.chmod(runtime_dir, DIR_MODE)
+        path = os.path.join(runtime_dir, "principal.sock")
+        listener = open_principal_listener(
+            runtime_dir, path, ListenerIdentity(os.getuid(), os.getgid(), os.getuid())
+        )
+        tcp, uds = build_servers(
+            srv.server, host="127.0.0.1", port=port, tool_count=1,
+            principal_server=srv.principal_server, principal_peer_uid=os.getuid(),
+        )
+        done = threading.Event()
+        errors = []
+
+        def run():
+            try:
+                asyncio.run(run_servers(tcp, uds, listener.sock))
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not (tcp.started and uds.started):
+            assert time.monotonic() < deadline, "servers did not start"
+            time.sleep(0.02)
+
+        def uds_factory(headers=None, timeout=None, auth=None):
+            return httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=path),
+                headers=headers, timeout=timeout, auth=auth,
+            )
+
+        meta = {PRINCIPAL_META_KEY: ALICE}
+
+        async def one(url, factory=None):
+            kwargs = {"httpx_client_factory": factory} if factory else {}
+            async with sse_client(url, **kwargs) as (r, w):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    with_arg = await s.call_tool(
+                        "get_identity", {"identity_name": NAME, "user": BOB}, meta=meta
+                    )
+                    meta_only = await s.call_tool(
+                        "get_identity", {"identity_name": NAME}, meta=meta
+                    )
+                    return [json.loads(x.content[0].text) for x in (with_arg, meta_only)]
+
+        async def both():
+            return await asyncio.gather(
+                one(f"http://127.0.0.1:{port}/sse"),
+                one("http://prismind/sse", uds_factory),
+            )
+
+        try:
+            (tcp_arg, tcp_meta), (uds_arg, uds_meta) = asyncio.run(
+                asyncio.wait_for(both(), 30)
+            )
+
+            # TCP: legacy. The argument picks Bob; _meta is ignored, so with
+            # no argument the default partition is used, never Alice's.
+            assert tcp_arg["identity"]["user"] == BOB
+            assert tcp_meta["identity"]["user"] == DEFAULT_USER
+            # Principal socket: only _meta. Bob is refused; Alice is used.
+            assert uds_arg["error"] == "user_mismatch"
+            assert uds_meta["identity"]["user"] == ALICE
+
+            # Coordinated shutdown: stopping the principal server stops TCP.
+            uds.should_exit = True
+            assert done.wait(15), "run_servers did not return"
+            assert errors == []
+            with pysocket.socket() as c:
+                c.settimeout(2)
+                with pytest.raises(OSError):
+                    c.connect(("127.0.0.1", port))
+        finally:
+            tcp.should_exit = True
+            uds.should_exit = True
+            thread.join(timeout=10)
+            listener.close()
+            for name in os.listdir(runtime_dir):
+                os.unlink(os.path.join(runtime_dir, name))
+            os.rmdir(runtime_dir)

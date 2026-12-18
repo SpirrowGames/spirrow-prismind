@@ -154,14 +154,16 @@ spirrow-magickit/T-magickit-runs-as-dedicated-service-user（P）の preflight �
 - unit を `User=spirrow-prismind` / `Group=spirrow-prismind` にし、
   `SupplementaryGroups=` と `RuntimeDirectory=` は付けない。
   `ExecStart` に `--principal-peer-uid <Magickit の uid>` を足す
-- `deploy/spirrow-prismind-principal.tmpfiles.conf` を `/etc/tmpfiles.d/` に置き、
-  `systemd-tmpfiles --create` を実行する
+- `deploy/spirrow-prismind-principal.tmpfiles.conf` を
+  `/etc/tmpfiles.d/spirrow-prismind-principal.conf` として置き（この名前に揃える）、
+  `sudo systemd-tmpfiles --create /etc/tmpfiles.d/spirrow-prismind-principal.conf` を実行する
 
-起動時の検査は次の順で、どれかが外れたら起動しない（TCP 側も上がらず、READY も出さない）。
+Linux（`SO_PEERCRED`）でしか起動しない。起動時の検査は次の順で、どれかが外れたら起動しない（TCP 側も上がらず、READY も出さない）。
 
 1. peer uid が未設定・0・自分の uid・`{{USER_SERVICES}}`（[[platform:infra-registry]]） の uid でない
 2. ディレクトリが実ディレクトリで、所有者が自分の uid、group が `prismind-principal`、mode が `2750`
-3. 既存の `principal.sock` は、自分の uid の socket のときだけ消す
+3. 同じディレクトリの `principal.lock` を `flock` で取る（取れなければ別の Prismind が動いているので起動しない）。
+   そのうえで既存の `principal.sock` は、自分の uid の socket のときだけ消す
 4. umask `0117` で bind し、socket が自分の uid・`prismind-principal`・`0660` であることを確かめる
 5. listen
 

@@ -88,6 +88,9 @@ MODE_PRINCIPAL = "uds-principal"
 #: writes are refused on the principal socket too, Magickit's uid included).
 NETWORK_MODES = frozenset({MODE_LEGACY, MODE_PRINCIPAL})
 
+#: Modes whose principal, when present, the uniform resolver applies to.
+AUTHENTICATED_MODES = frozenset({MODE_STDIO, MODE_PRINCIPAL})
+
 
 @dataclass(frozen=True)
 class CallAuth:
@@ -104,15 +107,12 @@ class CallAuth:
     mode: str
 
     def __post_init__(self) -> None:
-        if self.mode == MODE_STDIO:
+        if self.mode in AUTHENTICATED_MODES:
+            # One definition of a usable principal for every mode that can
+            # carry one (stdio's user_name, the principal socket's _meta).
             if self.principal is not None and not _usable(self.principal):
                 raise ValueError(
-                    "a stdio principal must be a non-blank string or None"
-                )
-        elif self.mode == MODE_PRINCIPAL:
-            if self.principal is not None and not _usable(self.principal):
-                raise ValueError(
-                    "a principal-socket principal must be a non-blank string or None"
+                    f"a {self.mode} principal must be a non-blank string or None"
                 )
         elif self.mode == MODE_LEGACY:
             if self.principal is not None:

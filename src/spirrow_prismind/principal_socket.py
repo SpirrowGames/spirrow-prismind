@@ -19,9 +19,12 @@ r15 (msg-843) and r16 (msg-845), reviewed by Einstein through round 18
 - **Prismind keeps its private effective group** (r14 Obj-15-1). The socket
   gets the group ``prismind-principal`` from the setgid directory, so
   Prismind never calls ``chown``.
-- **Startup order** (r14): the directory is checked with ``lstat``; an
-  existing entry at the socket path is removed only if it is a socket owned
-  by Prismind's own uid; the socket is bound under umask ``0117``; the bound
+- **Startup order** (r14): Linux ``SO_PEERCRED`` is required; the
+  directory is checked with ``lstat``; the process-lifetime instance lock
+  (``principal.lock``, ``flock``) is taken, so a second instance refuses to
+  start instead of removing a live socket (PR #67 round 1); an existing
+  entry at the socket path is removed only if it is a socket owned by
+  Prismind's own uid; the socket is bound under umask ``0117``; the bound
   socket is checked with ``lstat`` (owner, group, mode ``0660``); only then
   does the caller ``listen``. Any difference refuses to start.
 - **Who may connect is set by file permissions; who may assert a principal
@@ -43,6 +46,7 @@ import os
 import socket
 import stat
 import struct
+import sys
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
@@ -51,6 +55,9 @@ logger = logging.getLogger(__name__)
 #: Fixed by design (r12 Obj-13-1): no configuration names another path.
 PRINCIPAL_SOCKET_DIR = "/run/spirrow-prismind"
 PRINCIPAL_SOCKET_PATH = PRINCIPAL_SOCKET_DIR + "/principal.sock"
+#: Held (``flock``) for the life of the process that owns the socket, so a
+#: second instance cannot remove a live socket (PR #67 round 1, finding 1).
+LOCK_NAME = "principal.lock"
 
 #: The group whose members may connect. Its only member is Magickit's account
 #: (r12 Tier-C line); membership evidence is thread P's acceptance.
@@ -70,7 +77,13 @@ BIND_UMASK = 0o117
 #: The ``_meta`` key under which Magickit asserts the principal (r3 msg-520).
 PRINCIPAL_META_KEY = "prismind/principal_user"
 
-_UCRED = struct.Struct("3i")  # struct ucred: pid, uid, gid
+#: Linux ``struct ucred``: ``pid_t pid`` (signed), ``uid_t uid`` and
+#: ``gid_t gid`` (unsigned 32-bit).
+_UCRED = struct.Struct("iII")
+
+#: Highest uid accepted as the allowed peer. ``(uid_t)-1`` (``0xFFFFFFFF``)
+#: means "no uid" to the kernel, so it is excluded.
+MAX_UID = 0xFFFFFFFE
 
 
 class PrincipalSocketError(RuntimeError):
@@ -91,7 +104,8 @@ def validate_allowed_uid(
 ) -> int:
     """Return ``allowed_uid`` if it may assert principals, else raise.
 
-    Refused: a missing or non-integer value, ``0``, Prismind's own uid, and
+    Refused: a missing or non-integer value, ``0`` or anything outside
+    ``1..MAX_UID``, Prismind's own uid, and
     any uid in ``forbidden_uids`` (production passes ``sgadmin``'s). Pinned
     by ``tests/test_principal_socket.py::TestValidateAllowedUid``.
     """
@@ -99,9 +113,9 @@ def validate_allowed_uid(
         raise PrincipalSocketError(
             f"principal peer uid must be an integer, got {allowed_uid!r}"
         )
-    if allowed_uid <= 0:
+    if allowed_uid <= 0 or allowed_uid > MAX_UID:
         raise PrincipalSocketError(
-            f"principal peer uid {allowed_uid} is root or invalid"
+            f"principal peer uid {allowed_uid} is root or outside 1..{MAX_UID}"
         )
     if allowed_uid == self_uid:
         raise PrincipalSocketError(
@@ -209,34 +223,100 @@ def bind_principal_socket(path: str, *, owner_uid: int, group_gid: int) -> socke
     return sock
 
 
+def require_peer_credentials() -> None:
+    """Refuse to start unless the kernel can report a peer's uid (Linux).
+
+    Called before anything is created, so an unsupported platform never
+    gets a listener it could not gate. Pinned by
+    ``tests/test_principal_socket.py::TestPlatform``.
+    """
+    if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
+        raise PrincipalSocketError(
+            "the principal socket needs Linux SO_PEERCRED; "
+            f"unavailable on {sys.platform}"
+        )
+
+
+def acquire_instance_lock(dir_path: str) -> int:
+    """Take the process-lifetime lock in ``dir_path``, or refuse to start.
+
+    The lock file is opened without following symlinks and created ``0600``.
+    ``flock(LOCK_EX | LOCK_NB)`` fails while another open file description
+    holds it -- another Prismind instance -- and startup is refused before
+    the socket path is touched. The returned descriptor must stay open for
+    the life of the listener. Pinned by
+    ``tests/test_principal_socket.py::TestInstanceLock``.
+    """
+    import fcntl
+
+    path = os.path.join(dir_path, LOCK_NAME)
+    try:
+        fd = os.open(
+            path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+        )
+    except OSError as exc:
+        raise PrincipalSocketError(f"cannot open {path}: {exc}") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise PrincipalSocketError(
+            f"{path} is held by another Prismind instance; refusing to start"
+        ) from exc
+    return fd
+
+
+@dataclass
+class PrincipalListener:
+    """A listening principal socket and the instance lock that guards it."""
+
+    sock: socket.socket
+    lock_fd: int
+
+    def close(self) -> None:
+        self.sock.close()
+        try:
+            os.close(self.lock_fd)
+        except OSError:
+            pass
+
+
 def open_principal_listener(
     dir_path: str,
     socket_path: str,
     identity: ListenerIdentity,
     *,
     backlog: int = 128,
-) -> socket.socket:
-    """Run the startup sequence and return a listening socket.
+) -> PrincipalListener:
+    """Run the startup sequence and return the listening socket with its lock.
 
-    1. :func:`check_runtime_dir`; 2. :func:`clear_stale_socket`;
+    0. :func:`require_peer_credentials`; 1. :func:`check_runtime_dir`;
+    then :func:`acquire_instance_lock`, so 2. :func:`clear_stale_socket`
+    only ever removes a socket no live instance holds;
     3–4. :func:`bind_principal_socket`; 5. ``listen``. The allowed uid is
     validated separately, by :func:`validate_allowed_uid`, before this runs
     (see :func:`resolve_production_identity`).
     """
+    require_peer_credentials()
     check_runtime_dir(
         dir_path, owner_uid=identity.owner_uid, group_gid=identity.group_gid
     )
-    clear_stale_socket(socket_path, owner_uid=identity.owner_uid)
-    sock = bind_principal_socket(
-        socket_path, owner_uid=identity.owner_uid, group_gid=identity.group_gid
-    )
+    lock_fd = acquire_instance_lock(dir_path)
     try:
-        sock.listen(backlog)
-        sock.setblocking(False)
+        clear_stale_socket(socket_path, owner_uid=identity.owner_uid)
+        sock = bind_principal_socket(
+            socket_path, owner_uid=identity.owner_uid, group_gid=identity.group_gid
+        )
+        try:
+            sock.listen(backlog)
+            sock.setblocking(False)
+        except BaseException:
+            sock.close()
+            raise
     except BaseException:
-        sock.close()
+        os.close(lock_fd)
         raise
-    return sock
+    return PrincipalListener(sock=sock, lock_fd=lock_fd)
 
 
 def resolve_production_identity(allowed_uid: Any) -> ListenerIdentity:
@@ -267,35 +347,46 @@ def resolve_production_identity(allowed_uid: Any) -> ListenerIdentity:
     return ListenerIdentity(owner_uid=self_uid, group_gid=gid, allowed_uid=allowed)
 
 
+def decode_ucred(raw: bytes) -> int:
+    """The uid in a Linux ``struct ucred`` (uid is unsigned).
+
+    Pinned by ``tests/test_principal_socket.py::TestDecodeUcred``.
+    """
+    _pid, uid, _gid = _UCRED.unpack(raw)
+    return uid
+
+
 def peer_uid(sock: socket.socket) -> int:
     """The uid the kernel reports for the peer of a connected Unix socket."""
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
-    _pid, uid, _gid = _UCRED.unpack(raw)
-    return uid
+    return decode_ucred(raw)
 
 
 def peer_checked_protocol(base: type, allowed_uid: int) -> type:
     """Wrap an asyncio HTTP protocol class so only ``allowed_uid`` gets HTTP.
 
     ``connection_made`` reads ``SO_PEERCRED`` from the accepted socket. A
-    peer whose uid is not ``allowed_uid`` (or whose uid cannot be read) is
-    aborted there, before the base protocol is set up, so no byte it sends
-    is parsed and nothing is answered. Pinned on a real listener by
-    ``tests/test_principal_socket.py::TestRealListener::test_other_uid_is_closed_before_http``.
+    peer whose uid is not ``allowed_uid`` (or whose uid cannot be read, for
+    any exception) is aborted there, before the base protocol is set up, so
+    no byte it sends is parsed and nothing is answered. A connection is
+    treated as rejected until its uid has matched. Pinned on a real
+    listener by
+    ``tests/test_principal_socket.py::TestRealListener::test_other_uid_is_closed_before_http``
+    and for an unreadable credential by
+    ``tests/test_principal_socket.py::TestProtocolGate::test_credential_error_aborts``.
     """
 
     class PeerCheckedProtocol(base):  # type: ignore[misc, valid-type]
-        _peer_rejected = False
+        _peer_rejected = True
 
         def connection_made(self, transport: Any) -> None:
-            sock = transport.get_extra_info("socket")
             uid: Optional[int]
             try:
+                sock = transport.get_extra_info("socket")
                 uid = peer_uid(sock) if sock is not None else None
-            except OSError:
+            except Exception:
                 uid = None
             if uid != allowed_uid:
-                self._peer_rejected = True
                 logger.warning(
                     "principal socket: refused peer uid %s (allowed %s)",
                     uid,
@@ -303,6 +394,7 @@ def peer_checked_protocol(base: type, allowed_uid: int) -> type:
                 )
                 transport.abort()
                 return
+            self._peer_rejected = False
             super().connection_made(transport)
 
         def data_received(self, data: bytes) -> None:

@@ -349,11 +349,35 @@ async def serve_sse(
 
     With ``principal_sock`` (already listening, from
     ``principal_socket.open_principal_listener``) the principal MCP server
-    is served on it as well. The two share one lifetime: when either server
-    returns, for a signal or a failure, the other is told to exit too, so a
-    dead principal listener stops the process and systemd restarts it
-    instead of leaving TCP up alone
-    (``tests/test_principal_auth.py::TestSharedLifetime``).
+    is served on it as well, through :func:`build_servers` and
+    :func:`run_servers`.
+    """
+    tcp_server, uds_server = build_servers(
+        mcp_server,
+        host=host,
+        port=port,
+        tool_count=tool_count,
+        tool_worker=tool_worker,
+        principal_server=principal_server if principal_sock is not None else None,
+        principal_peer_uid=principal_peer_uid,
+    )
+    logger.info("serving MCP over SSE on http://%s:%d/sse", host, port)
+    await run_servers(tcp_server, uds_server, principal_sock)
+
+
+def build_servers(
+    mcp_server: Server,
+    *,
+    host: str,
+    port: int,
+    tool_count: int,
+    tool_worker: Optional[ToolWorkerMonitor] = None,
+    principal_server: Optional[Server] = None,
+    principal_peer_uid: Optional[int] = None,
+) -> tuple[Any, Any]:
+    """The TCP uvicorn server, and the principal one if ``principal_server``.
+
+    Returns ``(tcp_server, uds_server_or_None)``.
     """
     # Imported here so stdio runs (tests, local clients) never pay for it.
     import uvicorn
@@ -368,20 +392,37 @@ async def serve_sse(
         log_config=None,
         access_log=False,
     )
-    logger.info("serving MCP over SSE on http://%s:%d/sse", host, port)
     tcp_server = uvicorn.Server(config)
-    if principal_sock is None:
-        await tcp_server.serve()
-        return
-    if principal_server is None or principal_peer_uid is None:
-        raise ValueError("a principal socket needs its server and peer uid")
-
+    if principal_server is None:
+        return tcp_server, None
+    if principal_peer_uid is None:
+        raise ValueError("a principal server needs its peer uid")
     principal_app = build_sse_app(
         principal_server, tool_count=tool_count, tool_worker=tool_worker
     )
     uds_server = build_principal_uvicorn_server(
         principal_app, allowed_uid=principal_peer_uid
     )
+    return tcp_server, uds_server
+
+
+async def run_servers(
+    tcp_server: Any, uds_server: Any, principal_sock: Optional[socket.socket]
+) -> None:
+    """Serve TCP, and the principal socket when given, under one lifetime.
+
+    When either server returns, for a signal or a failure, the other is
+    told to exit too, so a dead principal listener stops the process and
+    systemd restarts it instead of leaving TCP up alone
+    (``tests/test_principal_auth.py::TestSharedLifetime`` with fakes,
+    ``tests/test_principal_auth.py::TestDualListener`` with both real
+    servers). A failure of either is re-raised.
+    """
+    if uds_server is None:
+        await tcp_server.serve()
+        return
+    if principal_sock is None:
+        raise ValueError("a principal server needs its listening socket")
     tasks = [
         asyncio.create_task(tcp_server.serve(), name="tcp-sse"),
         asyncio.create_task(
