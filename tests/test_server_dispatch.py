@@ -758,127 +758,28 @@ class TestCheckDocumentLinksDispatch:
         }
 
 
-class TestFindWikiBySourceDispatch:
-    """R1: find_wiki_by_source reaches CatalogTools; handler-to-filesystem
-    integration through ``_handle_tool_call`` (MCP transport and
-    protocol-level request validation are not exercised)."""
+class TestFindWikiBySourceWithdrawn:
+    """find_wiki_by_source is not published (thread
+    T-prismind-conditional-write-and-sources-index msg-795, ruling A of
+    spirrow-magickit msg-2878 item 4: the body alone does not show which
+    thread a key ``sK`` stands for). Its R1 implementation is recoverable
+    from git history at 137d1ea."""
 
-    def test_dispatch_forwards_arguments(self):
+    def test_not_declared_in_tools(self):
+        assert "find_wiki_by_source" not in {tool.name for tool in TOOLS}
+
+    def test_call_is_unknown_tool(self):
         server, catalog = _make_server_with_mock_catalog()
-        catalog.find_wiki_by_source.return_value = {"success": True}
 
-        asyncio.run(
-            server._dispatch_tool(
+        out = asyncio.run(
+            server._handle_tool_call(
                 "find_wiki_by_source",
-                {
-                    "kind": "thread",
-                    "project": "spirrow-magickit",
-                    "thread_id": "T-a",
-                    "msg_id": "msg-20",
-                    "include_dead": True,
-                },
+                {"kind": "thread", "project": "P", "thread_id": "T"},
             )
         )
-        assert catalog.find_wiki_by_source.call_args.kwargs == {
-            "kind": "thread",
-            "project": "spirrow-magickit",
-            "thread_id": "T-a",
-            "id": None,
-            "msg_id": "msg-20",
-            "include_dead": True,
+        payload = json.loads(out[0].text)
+        assert payload == {
+            "success": False,
+            "error": "Unknown tool: find_wiki_by_source",
         }
-
-    def test_omitted_arguments(self):
-        server, catalog = _make_server_with_mock_catalog()
-        catalog.find_wiki_by_source.return_value = {"success": True}
-
-        asyncio.run(
-            server._dispatch_tool("find_wiki_by_source", {"kind": "knowledge"})
-        )
-        kwargs = catalog.find_wiki_by_source.call_args.kwargs
-        assert kwargs["msg_id"] is None
-        assert kwargs["include_dead"] is False
-
-    def test_schema(self):
-        from spirrow_prismind.integrations.doc_links import SOURCE_KINDS
-
-        schema = _tool_schema("find_wiki_by_source")
-        assert schema["required"] == ["kind"]
-        assert schema["properties"]["kind"]["enum"] == list(SOURCE_KINDS)
-        assert set(schema["properties"]) == {
-            "kind",
-            "project",
-            "thread_id",
-            "id",
-            "msg_id",
-            "include_dead",
-        }
-
-    @pytest.fixture
-    def server(self, tmp_path):
-        from spirrow_prismind.integrations.filesystem_document_store import (
-            FilesystemDocumentStore,
-        )
-        from spirrow_prismind.tools.catalog_tools import CatalogTools
-
-        docs = tmp_path / "r" / "docs"
-        docs.mkdir(parents=True)
-        for name, msg in (("x", "msg-10"), ("y", "msg-20")):
-            (docs / f"wiki-{name}.md").write_text(
-                f"---\nid: r:wiki-{name}\ntype: wiki\nsources:\n"
-                "  - {key: s1, kind: thread, project: P, thread_id: T, "
-                "last_msg_id: msg-30, ingested: 2026-12-06}\n"
-                f"---\nClaim. (src: s1#{msg})\n",
-                encoding="utf-8",
-            )
-        (tmp_path / "repos.toml").write_text('[repos]\nr = "r"\n', encoding="utf-8")
-
-        server = PrismindServer()
-        server._initialized = True
-        server._project_tools = MagicMock()
-        server._catalog_tools = CatalogTools(
-            rag_client=MagicMock(),
-            sheets_client=MagicMock(),
-            project_tools=MagicMock(),
-            store=FilesystemDocumentStore(
-                root=str(tmp_path), work_root=str(tmp_path / "_work")
-            ),
-        )
-        return server
-
-    def _call(self, server, args):
-        out = asyncio.run(server._handle_tool_call("find_wiki_by_source", args))
-        return json.loads(out[0].text)
-
-    def test_msg_id_given_and_omitted_through_call_tool(self, server):
-        base = {"kind": "thread", "project": "P", "thread_id": "T"}
-
-        payload = self._call(server, base)
-        assert payload["success"] is True
-        assert [m["doc_id"] for m in payload["matches"]] == ["r:wiki-x", "r:wiki-y"]
-        assert all(m["matched_by"] == [] for m in payload["matches"])
-
-        payload = self._call(server, {**base, "msg_id": "msg-20"})
-        assert payload["matches"] == [
-            {
-                "doc_id": "r:wiki-y",
-                "status": "active",
-                "key": "s1",
-                "kind": "thread",
-                "last_msg_id": "msg-30",
-                "ingested": "2026-12-06",
-                "matched_by": ["citation"],
-            }
-        ]
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            {"kind": "knowledge", "id": "42", "msg_id": "msg-20"},
-            {"kind": "thread", "project": "P", "thread_id": "T", "msg_id": ""},
-        ],
-    )
-    def test_msg_id_input_errors_through_call_tool(self, server, args):
-        payload = self._call(server, args)
-        assert payload["success"] is False
-        assert "msg_id" in payload["message"]
+        assert not catalog.find_wiki_by_source.called
