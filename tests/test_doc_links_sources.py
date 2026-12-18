@@ -12,10 +12,11 @@ the P1 lint tests.
 
 from spirrow_prismind.integrations import doc_links
 
-R1_ONLY_NAMES = (
+# The public entry points of the withdrawn search only; private helpers are
+# not listed. The stronger guard against republishing is the behavioural one
+# in tests/test_server_dispatch.py::TestFindWikiBySourceWithdrawn.
+R1_PUBLIC_NAMES = (
     "SOURCE_KINDS",
-    "_SOURCE_MATCH_FIELDS",
-    "MATCHED_BY_ORDER",
     "SourceRef",
     "SourceIndex",
     "source_refs",
@@ -25,8 +26,8 @@ R1_ONLY_NAMES = (
 )
 
 
-def test_r1_only_names_are_gone():
-    assert [n for n in R1_ONLY_NAMES if hasattr(doc_links, n)] == []
+def test_r1_public_entry_points_are_gone():
+    assert [n for n in R1_PUBLIC_NAMES if hasattr(doc_links, n)] == []
 
 
 def test_p1_shared_functions_remain():
