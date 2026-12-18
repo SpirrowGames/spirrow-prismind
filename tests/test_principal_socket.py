@@ -302,6 +302,18 @@ class TestInstanceLock:
         second = open_principal_listener(runtime_dir, path, identity)
         second.close()
 
+    def test_other_flock_error_named(self, runtime_dir, monkeypatch):
+        import errno
+        import fcntl
+
+        def no_locks(fd, op):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(fcntl, "flock", no_locks)
+        with pytest.raises(PrincipalSocketError, match="ENOLCK") as info:
+            ps.acquire_instance_lock(runtime_dir)
+        assert "another Prismind" not in str(info.value)
+
     def test_lock_file_symlink_refused(self, runtime_dir):
         target = os.path.join(runtime_dir, "elsewhere")
         open(target, "w").close()
@@ -430,6 +442,7 @@ class TestBind:
             )
         assert not os.path.lexists(path)
 
+    @pytest.mark.skipif(not LINUX, reason="open_principal_listener runs on Linux only")
     def test_open_listener_refuses_foreign_file(self, runtime_dir):
         path = os.path.join(runtime_dir, "p.sock")
         open(path, "w").close()

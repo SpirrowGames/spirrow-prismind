@@ -162,7 +162,8 @@ Linux（`SO_PEERCRED`）でしか起動しない。起動時の検査は次の�
 
 1. peer uid が未設定・0・自分の uid・`{{USER_SERVICES}}`（[[platform:infra-registry]]） の uid でない
 2. ディレクトリが実ディレクトリで、所有者が自分の uid、group が `prismind-principal`、mode が `2750`
-3. 同じディレクトリの `principal.lock` を `flock` で取る（取れなければ別の Prismind が動いているので起動しない）。
+3. 同じディレクトリの `principal.lock` を `flock` で取る（取れなければ起動しない。
+   別の Prismind が持っているときはそう出し、`ENOLCK` などほかの失敗は errno を出す）。
    そのうえで既存の `principal.sock` は、自分の uid の socket のときだけ消す
 4. umask `0117` で bind し、socket が自分の uid・`prismind-principal`・`0660` であることを確かめる
 5. listen

@@ -350,15 +350,27 @@ async def serve_sse(
     With ``principal_sock`` (already listening, from
     ``principal_socket.open_principal_listener``) the principal MCP server
     is served on it as well, through :func:`build_servers` and
-    :func:`run_servers`.
+    :func:`run_servers`. The three principal arguments come together or not
+    at all: a partial set raises ``ValueError`` before any server is built
+    (``tests/test_principal_auth.py::TestServeSseConfiguration``).
     """
+    given = [
+        principal_server is not None,
+        principal_sock is not None,
+        principal_peer_uid is not None,
+    ]
+    if any(given) and not all(given):
+        raise ValueError(
+            "principal_server, principal_sock and principal_peer_uid must be "
+            "given together"
+        )
     tcp_server, uds_server = build_servers(
         mcp_server,
         host=host,
         port=port,
         tool_count=tool_count,
         tool_worker=tool_worker,
-        principal_server=principal_server if principal_sock is not None else None,
+        principal_server=principal_server,
         principal_peer_uid=principal_peer_uid,
     )
     logger.info("serving MCP over SSE on http://%s:%d/sse", host, port)

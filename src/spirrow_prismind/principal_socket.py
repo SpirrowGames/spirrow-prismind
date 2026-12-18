@@ -243,10 +243,12 @@ def acquire_instance_lock(dir_path: str) -> int:
     The lock file is opened without following symlinks and created ``0600``.
     ``flock(LOCK_EX | LOCK_NB)`` fails while another open file description
     holds it -- another Prismind instance -- and startup is refused before
-    the socket path is touched. The returned descriptor must stay open for
+    the socket path is touched. Any other ``flock`` error (``ENOLCK``, say)
+    also refuses, with its own errno in the message. The returned descriptor must stay open for
     the life of the listener. Pinned by
     ``tests/test_principal_socket.py::TestInstanceLock``.
     """
+    import errno
     import fcntl
 
     path = os.path.join(dir_path, LOCK_NAME)
@@ -260,8 +262,13 @@ def acquire_instance_lock(dir_path: str) -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            raise PrincipalSocketError(
+                f"{path} is held by another Prismind instance; refusing to start"
+            ) from exc
         raise PrincipalSocketError(
-            f"{path} is held by another Prismind instance; refusing to start"
+            f"cannot lock {path} ({errno.errorcode.get(exc.errno, exc.errno)}: "
+            f"{exc.strerror}); refusing to start"
         ) from exc
     return fd
 
