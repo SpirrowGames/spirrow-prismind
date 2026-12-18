@@ -106,8 +106,9 @@ class TestKnowledgeToolsRagPath:
     def test_bare_string_excludes_one_category(
         self, knowledge_tools, mock_rag_client
     ):
-        """PR #56 gate round 1, finding 1: ``"X"`` is the category ``X``,
-        not its characters, on the KnowledgeTools entry point too."""
+        """PR #56 gate round 1, finding 1: ``"技術Tips"`` is the category
+        ``技術Tips``, not its characters, on the KnowledgeTools entry point
+        too."""
         _seed_rag(mock_rag_client)
 
         result = knowledge_tools.search_knowledge(
