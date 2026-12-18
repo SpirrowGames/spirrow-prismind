@@ -133,3 +133,43 @@ sudo systemctl disable --now spirrow-prismind-healthcheck.timer
 # （= 本 PR が直した障害モードごと戻ることになる点に注意）
 sudo systemctl daemon-reload && sudo systemctl restart spirrow-prismind.service
 ```
+
+## principal socket（Phase 2a、まだ有効にしない）
+
+T-prismind-session-user-from-authenticated-principal の Phase 2a。Magickit
+だけが `_meta` で principal を主張できる Unix socket
+`/run/spirrow-prismind/principal.sock` を、TCP :8112 と並べて同じプロセスで出す。
+TCP 側は 2b まで今の `unauthenticated-legacy` のまま。
+
+**このリポジトリのコードが入っても、socket は有効にならない。**
+`--principal-peer-uid`（env `PRISMIND_PRINCIPAL_PEER_UID`）を渡したときだけ listen する。
+既定は未設定で、今の `spirrow-prismind.service` は渡していない。
+
+有効にするのは 2a の deploy で、人の指示による（ADR-24）。前提は
+spirrow-magickit/T-magickit-runs-as-dedicated-service-user（P）の preflight で、その中身は次のとおり。
+
+- 専用アカウント `spirrow-prismind`（Prismind 用）と Magickit 用のアカウントがある
+- group `prismind-principal` がある。メンバーは Magickit のアカウントだけで、
+  これを primary group にするアカウントは無い
+- unit を `User=spirrow-prismind` / `Group=spirrow-prismind` にし、
+  `SupplementaryGroups=` と `RuntimeDirectory=` は付けない。
+  `ExecStart` に `--principal-peer-uid <Magickit の uid>` を足す
+- `deploy/spirrow-prismind-principal.tmpfiles.conf` を `/etc/tmpfiles.d/` に置き、
+  `systemd-tmpfiles --create` を実行する
+
+起動時の検査は次の順で、どれかが外れたら起動しない（TCP 側も上がらず、READY も出さない）。
+
+1. peer uid が未設定・0・自分の uid・`{{USER_SERVICES}}`（[[platform:infra-registry]]） の uid でない
+2. ディレクトリが実ディレクトリで、所有者が自分の uid、group が `prismind-principal`、mode が `2750`
+3. 既存の `principal.sock` は、自分の uid の socket のときだけ消す
+4. umask `0117` で bind し、socket が自分の uid・`prismind-principal`・`0660` であることを確かめる
+5. listen
+
+接続ごとに `SO_PEERCRED` を読み、Magickit の uid でない接続は HTTP を読む前に切る。
+
+2a の受け入れは ACC-2a で、P に書く。項目は次のとおり。
+
+- ディレクトリと socket の `stat`
+- Magickit の uid からつながる
+- `{{USER_SERVICES}}`（[[platform:infra-registry]]） からは `EACCES` で失敗する
+- `spirrow-prismind` 自身からはつながるが、uid 検査で切られる

@@ -304,7 +304,7 @@ class TestRealListener:
         with _Running(spy, sock, os.getuid()):
             reply = _get(path)
         assert reply.startswith(b"HTTP/1.1 200")
-        assert reply.endswith(b"reached")
+        assert b"reached" in reply  # body is chunk-encoded
         assert spy.calls == 1
 
     def test_other_uid_is_closed_before_http(self, runtime_dir):

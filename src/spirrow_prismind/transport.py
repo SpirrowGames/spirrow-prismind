@@ -81,7 +81,36 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=int(os.environ.get("PRISMIND_PORT", DEFAULT_PORT)),
         help=f"Port for --transport sse. Default: {DEFAULT_PORT} (env: PRISMIND_PORT)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--principal-peer-uid",
+        type=_peer_uid_arg,
+        default=_env_peer_uid(),
+        help=(
+            "Phase 2a: also serve MCP on the principal socket "
+            "/run/spirrow-prismind/principal.sock and trust the principal in "
+            "_meta only from this peer uid (Magickit's service account). "
+            "Unset (the default): no principal socket. Requires --transport sse "
+            "(env: PRISMIND_PRINCIPAL_PEER_UID)"
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.principal_peer_uid is not None and args.transport != "sse":
+        parser.error("--principal-peer-uid requires --transport sse")
+    return args
+
+
+def _peer_uid_arg(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer uid: {value!r}")
+
+
+def _env_peer_uid() -> Optional[int]:
+    raw = os.environ.get("PRISMIND_PRINCIPAL_PEER_UID")
+    if raw is None or raw == "":
+        return None
+    return _peer_uid_arg(raw)
 
 
 # === systemd integration ===
@@ -312,8 +341,20 @@ async def serve_sse(
     port: int,
     tool_count: int,
     tool_worker: Optional[ToolWorkerMonitor] = None,
+    principal_server: Optional[Server] = None,
+    principal_sock: Optional[socket.socket] = None,
+    principal_peer_uid: Optional[int] = None,
 ) -> None:
-    """Serve the MCP server over SSE until the process is stopped."""
+    """Serve the MCP server over SSE until the process is stopped.
+
+    With ``principal_sock`` (already listening, from
+    ``principal_socket.open_principal_listener``) the principal MCP server
+    is served on it as well. The two share one lifetime: when either server
+    returns, for a signal or a failure, the other is told to exit too, so a
+    dead principal listener stops the process and systemd restarts it
+    instead of leaving TCP up alone
+    (``tests/test_principal_auth.py::TestSharedLifetime``).
+    """
     # Imported here so stdio runs (tests, local clients) never pay for it.
     import uvicorn
 
@@ -328,7 +369,37 @@ async def serve_sse(
         access_log=False,
     )
     logger.info("serving MCP over SSE on http://%s:%d/sse", host, port)
-    await uvicorn.Server(config).serve()
+    tcp_server = uvicorn.Server(config)
+    if principal_sock is None:
+        await tcp_server.serve()
+        return
+    if principal_server is None or principal_peer_uid is None:
+        raise ValueError("a principal socket needs its server and peer uid")
+
+    principal_app = build_sse_app(
+        principal_server, tool_count=tool_count, tool_worker=tool_worker
+    )
+    uds_server = build_principal_uvicorn_server(
+        principal_app, allowed_uid=principal_peer_uid
+    )
+    tasks = [
+        asyncio.create_task(tcp_server.serve(), name="tcp-sse"),
+        asyncio.create_task(
+            uds_server.serve(sockets=[principal_sock]), name="principal-sse"
+        ),
+    ]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        tcp_server.should_exit = True
+        uds_server.should_exit = True
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    for task, result in zip(tasks, results):
+        if isinstance(result, BaseException) and not isinstance(
+            result, asyncio.CancelledError
+        ):
+            logger.error("%s server failed: %r", task.get_name(), result)
+            raise result
 
 
 # === principal socket (Phase 2a) ===
