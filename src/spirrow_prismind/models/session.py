@@ -264,12 +264,18 @@ class ContextAuthorsResult:
 
 @dataclass
 class UpsertIdentityResult:
-    """Result of upsert_identity."""
+    """Result of upsert_identity.
+
+    ``error`` is a machine-readable refusal code, empty unless a check in
+    ``SessionTools.upsert_identity`` names one (``invalid_allowed_roles``,
+    ``human_role_grant_not_allowed``).
+    """
 
     success: bool
     identity: Optional[IdentityInfo] = None
     created: bool = False
     message: str = ""
+    error: str = ""
 
 
 @dataclass

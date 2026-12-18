@@ -119,37 +119,44 @@ def test_normalize_excludes(raw, expected):
     assert _normalize_excludes(raw) == expected
 
 
-@pytest.mark.parametrize("excludes", [None, [], [""], ()])
-def test_empty_excludes_add_no_clause(excludes):
-    """No exclusion means no clause at all: never an empty ``$nin``."""
-    assert _knowledge_where(None, None, excludes or ()) is None
-    assert _knowledge_where("task", None, excludes or ()) == {
+@pytest.mark.parametrize("raw", [None, [], [""], ()])
+def test_empty_excludes_add_no_clause(raw):
+    """No exclusion means no clause at all: never an empty ``$nin``.
+
+    ``_knowledge_where`` takes a normalized tuple (PR #56 gate round 1,
+    advisory 10), so the raw argument is normalized first, as every caller
+    does.
+    """
+    excludes = _normalize_excludes(raw)
+    assert _knowledge_where(None, None, excludes) is None
+    assert _knowledge_where("task", None, excludes) == {
         "category": {"$eq": "task"}
     }
-    assert _knowledge_where(None, "spirrow-voxelworld", excludes or ()) == (
+    assert _knowledge_where(None, "spirrow-voxelworld", excludes) == (
         PROJECT_CLAUSE
     )
 
 
 def test_one_exclude_is_a_single_nin():
-    assert _knowledge_where(None, None, ["X"]) == {"category": {"$nin": ["X"]}}
+    assert _knowledge_where(None, None, ("X",)) == {"category": {"$nin": ["X"]}}
 
 
 def test_two_excludes_are_one_nin_in_order():
-    assert _knowledge_where(None, None, ["X", " Y ", "X"]) == {
+    excludes = _normalize_excludes(["X", " Y ", "X"])
+    assert _knowledge_where(None, None, excludes) == {
         "category": {"$nin": ["X", "Y"]}
     }
 
 
 def test_excludes_with_project_join_with_and():
-    assert _knowledge_where(None, "spirrow-voxelworld", ["X", "Y"]) == {
+    assert _knowledge_where(None, "spirrow-voxelworld", ("X", "Y")) == {
         "$and": [PROJECT_CLAUSE, {"category": {"$nin": ["X", "Y"]}}]
     }
 
 
 def test_excludes_with_category_and_project_join_with_and():
     """category and exclude_categories both apply; a contradiction gives 0 hits."""
-    assert _knowledge_where("task", "spirrow-voxelworld", ["task"]) == {
+    assert _knowledge_where("task", "spirrow-voxelworld", ("task",)) == {
         "$and": [
             {"category": {"$eq": "task"}},
             PROJECT_CLAUSE,
@@ -233,3 +240,36 @@ def test_post_filter_drops_excluded_even_if_server_ignores_nin():
 
     assert [d.doc_id for d in result.documents] == ["a", "b", "c"]
     assert result.total_count == 3
+
+
+# ---------------------------------------------------------------------------
+# A bare string is one category (PR #56 gate round 1, finding 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("task", ("task",)), (" task ", ("task",)), ("   ", ()), ("a", ("a",))],
+)
+def test_bare_string_is_one_category(raw, expected):
+    """``Iterable[str]`` admits ``str``; iterating it would exclude each
+    character instead of the category."""
+    assert _normalize_excludes(raw) == expected
+
+
+def test_bare_string_excludes_that_category_only():
+    """``"task"`` drops the ``task`` row and keeps an unrelated ``a`` row,
+    in both the ``$nin`` clause and the post-filter."""
+    rows = [_doc("t", category="task"), _doc("s", category="a"), _doc("n")]
+    client = RAGClient(base_url="http://rag.invalid")
+    with patch.object(
+        RAGClient,
+        "search",
+        return_value=RAGSearchResult(success=True, documents=rows),
+    ) as search:
+        result = client.search_knowledge(
+            query="fold", n_results=5, exclude_categories="task"
+        )
+
+    assert search.call_args.kwargs["where"] == {"category": {"$nin": ["task"]}}
+    assert [d.doc_id for d in result.documents] == ["s", "n"]

@@ -20,6 +20,12 @@ DOCUMENT_TYPES_COLLECTION = "document_types"
 DEFAULT_SIMILARITY_THRESHOLD = 0.45
 
 
+# Every knowledge id, new (``_new_knowledge_id``) or legacy
+# (``knowledge:{timestamp}``), starts with this. KnowledgeTools'
+# knowledge_eligibility reads it to recognise legacy untyped rows.
+KNOWLEDGE_ID_PREFIX = "knowledge:"
+
+
 def _new_knowledge_id() -> str:
     """Return a fresh knowledge document id.
 
@@ -43,7 +49,7 @@ def _new_knowledge_id() -> str:
     new forms coexist.
     """
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')
-    return f"knowledge:{stamp}-{uuid.uuid4().hex[:8]}"
+    return f"{KNOWLEDGE_ID_PREFIX}{stamp}-{uuid.uuid4().hex[:8]}"
 
 
 def _normalize_excludes(
@@ -62,10 +68,18 @@ def _normalize_excludes(
     spirrow-prismind T-prismind-search-knowledge-exclude-categories, msg-429
     §1).
 
+    A bare string is one category, not an iterable of characters:
+    ``"task"`` gives ``("task",)``, never ``("t", "a", "s", "k")`` (PR #56
+    gate round 1, finding 1; pinned by
+    ``tests/test_rag_client_knowledge_where.py::test_bare_string_is_one_category``
+    and ``::test_bare_string_excludes_that_category_only``).
+
     Pinned by ``tests/test_rag_client_knowledge_where.py::test_normalize_excludes``.
     """
     if not exclude_categories:
         return ()
+    if isinstance(exclude_categories, str):
+        exclude_categories = (exclude_categories,)
     seen: dict[str, None] = {}
     for raw in exclude_categories:
         if not isinstance(raw, str):
@@ -79,7 +93,7 @@ def _normalize_excludes(
 def _knowledge_where(
     category: Optional[str],
     project: Optional[str],
-    exclude_categories: Iterable[str] = (),
+    excludes: tuple[str, ...] = (),
 ) -> Optional[dict[str, Any]]:
     """Build the where clause for a knowledge search.
 
@@ -101,8 +115,12 @@ def _knowledge_where(
         category: Category to match exactly, or None/empty for any.
         project: Project to match; general knowledge (empty project) is
             included too. None/empty for any.
-        exclude_categories: Categories to leave out. Normalized with
-            ``_normalize_excludes``; a non-empty result adds one
+        excludes: Categories to leave out, already normalized by the
+            caller with ``_normalize_excludes`` (the public entry points,
+            ``RAGClient.search_knowledge`` and
+            ``KnowledgeTools.search_knowledge``, normalize; this private
+            builder does not normalize again, PR #56 gate round 1,
+            advisory 10). A non-empty tuple adds one
             ``{"category": {"$nin": [...]}}`` clause, an empty one adds
             nothing (no empty ``$nin``; pinned by
             ``tests/test_rag_client_knowledge_where.py::test_empty_excludes_add_no_clause``).
@@ -125,7 +143,6 @@ def _knowledge_where(
                 {"project": {"$eq": ""}},
             ]
         })
-    excludes = _normalize_excludes(exclude_categories)
     if excludes:
         clauses.append({"category": {"$nin": list(excludes)}})
     if not clauses:
@@ -548,6 +565,11 @@ class RAGClient:
         answered it: a reply without an id list, an id other than the one
         asked for, or a document without its text is a failure, never
         "not found" (a caller deletes on found, and archives the text first).
+        The reply's shape is checked whole: an empty ``ids`` with a non-empty
+        ``documents`` or ``metadatas``, more than one id, or a ``documents``
+        / ``metadatas`` list whose length is not that of ``ids`` is a
+        failure too. Pinned by tests/test_rag_client_lookup_document.py::
+        test_malformed_reply_is_a_failure_not_not_found.
         """
         if not isinstance(doc_id, str) or not doc_id:
             return RAGLookupResult(success=False, message="document id is empty")
@@ -568,21 +590,45 @@ class RAGClient:
         ids = result.get("ids") if isinstance(result, dict) else None
         if not isinstance(ids, list):
             return RAGLookupResult(
-                success=False, message=f"reply has no id list: {str(result)[:200]}"
-            )
-        if not ids:
-            return RAGLookupResult(success=True, document=None)
-        if ids[0] != doc_id:
-            return RAGLookupResult(
-                success=False, message=f"asked for {doc_id!r}, reply is for {ids[0]!r}"
+                # fixed text: the reply may carry a document's content
+                success=False, message="reply has no id list"
             )
         documents = result.get("documents")
-        if not isinstance(documents, list) or not documents or not isinstance(documents[0], str):
+        metadatas = result.get("metadatas")
+        if not ids:
+            for name, value in (("documents", documents), ("metadatas", metadatas)):
+                if value is not None and value != []:
+                    return RAGLookupResult(
+                        success=False,
+                        message=f"reply has no id but a non-empty {name} list",
+                    )
+            return RAGLookupResult(success=True, document=None)
+        if len(ids) != 1:
+            return RAGLookupResult(
+                success=False, message=f"asked for one id, reply has {len(ids)}"
+            )
+        if ids[0] != doc_id:
+            return RAGLookupResult(
+                success=False, message=f"asked for {doc_id!r}, reply is for another id"
+            )
+        if (
+            not isinstance(documents, list)
+            or len(documents) != 1
+            or not isinstance(documents[0], str)
+        ):
             return RAGLookupResult(
                 success=False, message=f"reply has no text for {doc_id!r}"
             )
-        metadatas = result.get("metadatas")
-        metadata = metadatas[0] if isinstance(metadatas, list) and metadatas else None
+        if metadatas is None:
+            metadata = None
+        elif isinstance(metadatas, list) and len(metadatas) == 1 and (
+            metadatas[0] is None or isinstance(metadatas[0], dict)
+        ):
+            metadata = metadatas[0]
+        else:
+            return RAGLookupResult(
+                success=False, message=f"reply has malformed metadata for {doc_id!r}"
+            )
         return RAGLookupResult(
             success=True,
             document=RAGDocument(
@@ -900,7 +946,8 @@ class RAGClient:
         # Instead, we exclude project_config in post-filtering.
         # Normalized here as well as in KnowledgeTools: RAGClient is an
         # entry point of its own (called directly by measurement scripts).
-        # Normalizing an already-normalized tuple returns it unchanged.
+        # When KnowledgeTools calls, this second pass builds an equal tuple
+        # again; _knowledge_where takes the result as it is.
         excludes = _normalize_excludes(exclude_categories)
         where = _knowledge_where(category, project, excludes)
 

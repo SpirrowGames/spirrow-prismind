@@ -961,7 +961,9 @@ class TestConditionalUpdateDocument:
         )
         assert result.success is True
         assert result.conflict is False
-        assert result.revision == "sha256:aa"
+        # The store's post-write revision, not the expected one echoed back.
+        assert result.revision == mock_document_store.docs["cw"].revision
+        assert result.revision != "sha256:aa"
         assert mock_document_store.write_kwargs == [
             {"expected_revision": "sha256:aa", "frontmatter": None}
         ]
@@ -997,6 +999,98 @@ class TestConditionalUpdateDocument:
         assert result.updated_fields == ["frontmatter"]
         assert mock_document_store.docs["cw"].frontmatter == {"title": "x"}
         assert mock_document_store.docs["cw"].body == "old"
+
+    # PR #60 gate round 4, finding 2: a conditional frontmatter-only write.
+
+    def test_matching_revision_replaces_frontmatter(
+        self, document_tools, mock_document_store
+    ):
+        self._doc(mock_document_store)
+        mock_document_store.docs["cw"].frontmatter = {"title": "old"}
+        result = document_tools.update_document(
+            doc_id="cw", frontmatter={"title": "x"}, expected_revision="sha256:aa"
+        )
+        assert result.success is True
+        assert result.updated_fields == ["frontmatter"]
+        assert result.revision == mock_document_store.docs["cw"].revision
+        assert result.revision != "sha256:aa"
+        assert mock_document_store.docs["cw"].frontmatter == {"title": "x"}
+        assert mock_document_store.docs["cw"].body == "old"
+        assert mock_document_store.writes == [("cw", None, False)]
+        assert mock_document_store.write_kwargs == [
+            {"expected_revision": "sha256:aa", "frontmatter": {"title": "x"}}
+        ]
+
+    def test_stale_revision_keeps_frontmatter(
+        self, document_tools, mock_document_store
+    ):
+        self._doc(mock_document_store, revision="sha256:bb")
+        mock_document_store.docs["cw"].frontmatter = {"title": "theirs"}
+        result = document_tools.update_document(
+            doc_id="cw", frontmatter={"title": "x"}, expected_revision="sha256:aa"
+        )
+        assert result.success is False
+        assert result.conflict is True
+        assert result.current_revision == "sha256:bb"
+        assert result.revision is None
+        assert result.updated_fields == []
+        assert mock_document_store.docs["cw"].frontmatter == {"title": "theirs"}
+        assert mock_document_store.docs["cw"].body == "old"
+        assert mock_document_store.docs["cw"].revision == "sha256:bb"
+
+    # PR #60 gate round 4, finding 3: a conditional request needs a payload.
+
+    def test_conditional_metadata_only_is_refused(
+        self, document_tools, mock_document_store, monkeypatch
+    ):
+        self._doc(mock_document_store)
+        rag = MagicMock()
+        monkeypatch.setattr(document_tools, "rag", rag)
+        result = document_tools.update_document(
+            doc_id="cw", metadata={"feature": "f"}, expected_revision="sha256:aa"
+        )
+        assert result.success is False
+        assert result.conflict is False
+        assert "content" in result.message and "frontmatter" in result.message
+        assert mock_document_store.writes == []
+        assert rag.method_calls == []
+        assert mock_document_store.docs["cw"].revision == "sha256:aa"
+
+    def test_conditional_empty_frontmatter_is_a_payload(
+        self, document_tools, mock_document_store
+    ):
+        self._doc(mock_document_store)
+        mock_document_store.docs["cw"].frontmatter = {"title": "old"}
+        result = document_tools.update_document(
+            doc_id="cw", frontmatter={}, expected_revision="sha256:aa"
+        )
+        assert result.success is True
+        assert result.updated_fields == ["frontmatter"]
+        assert mock_document_store.write_kwargs == [
+            {"expected_revision": "sha256:aa", "frontmatter": {}}
+        ]
+        assert mock_document_store.docs["cw"].frontmatter == {}
+
+    def test_failure_after_write_without_revision_omits_it(
+        self, document_tools, mock_document_store, monkeypatch
+    ):
+        """PR #60 gate round 5, advisory 1: a revisionless store's write
+        followed by a catalog failure says the write was applied without
+        printing ``revision: None``."""
+        self._doc(mock_document_store, revision=None)
+        rag = MagicMock()
+        rag.search_by_metadata.side_effect = RuntimeError("catalog down")
+        monkeypatch.setattr(document_tools, "rag", rag)
+        result = document_tools.update_document(
+            doc_id="cw", content="new", metadata={"feature": "f"}
+        )
+        assert result.success is False
+        assert result.revision is None
+        assert result.updated_fields == ["content"]
+        assert "反映済み" in result.message
+        assert "None" not in result.message
+        assert "revision" not in result.message
+        assert mock_document_store.docs["cw"].body == "new"
 
     def test_unsupported_store_reports_failure(self, document_tools, monkeypatch):
         from spirrow_prismind.integrations.document_store import (

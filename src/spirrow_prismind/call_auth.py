@@ -21,8 +21,12 @@ cross-user window:
     (``REFUSED_TOOLS`` such as ``delete_knowledge`` are refused earlier, with
     ``tool_not_available``);
   - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
-    per tool from the base revision ``d3688d5`` (``origin/develop``), so no
-    network caller's behaviour changes.
+    per tool from the base revision ``d3688d5`` (``origin/develop``), so the
+    user each network call acts for is the base's. The one network behaviour
+    that does change is the PR-1b exception below.
+
+PR-1b (design r10 msg-600, r11 msg-602) adds :data:`NETWORK_REFUSED_TOOLS`:
+the network app refuses ``upsert_identity`` outright, before the resolver.
 """
 
 from __future__ import annotations
@@ -134,6 +138,9 @@ LEGACY_USER: dict[str, str] = {
     "list_sessions": LEGACY_CONSUMES_USER,
     "delete_session": LEGACY_CONSUMES_USER,
     "get_identity": LEGACY_CONSUMES_USER,
+    # Unreached on the network since PR-1b: NETWORK_REFUSED_TOOLS refuses
+    # upsert_identity before the resolver. Kept so the table stays the
+    # frozen base record and the coverage test stays one rule.
     "upsert_identity": LEGACY_CONSUMES_USER,
     "update_task_status": LEGACY_CONSUMES_USER,
     "add_task": LEGACY_CONSUMES_USER,
@@ -157,6 +164,24 @@ REFUSED_TOOLS: dict[str, str] = {
     "delete_knowledge": (
         "delete_knowledge is not available pending "
         "T-prismind-delete-knowledge-restoration"
+    ),
+}
+
+
+#: Tools refused on the network transport (``unauthenticated-legacy``) only,
+#: before any user is resolved: tool name -> (error code, message). PR-1b
+#: (design r10 B32 msg-600, contract r11 msg-602): the network app does not
+#: write identities at all -- no creation, no update, whatever the
+#: arguments. stdio is not affected. A call that reaches dispatch gets the
+#: code below; one that the MCP schema refuses first is refused there, and
+#: in both cases nothing is stored. Pinned by
+#: tests/test_identity_network_refusal.py::TestNetworkDispatchRefusal::test_refused_and_store_unchanged.
+NETWORK_REFUSED_TOOLS: dict[str, tuple[str, str]] = {
+    "upsert_identity": (
+        "identity_write_not_available_on_network",
+        "upsert_identity is not available on the network transport; "
+        "registering or updating an identity through it is refused and "
+        "nothing is written",
     ),
 }
 

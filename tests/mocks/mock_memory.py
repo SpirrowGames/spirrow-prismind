@@ -1,5 +1,6 @@
 """Mock Memory client for testing."""
 
+import copy
 from datetime import datetime
 from typing import Any, Optional
 
@@ -156,3 +157,15 @@ class MockMemoryClient(MemoryClient):
     def get_all_entries(self) -> dict[str, MemoryEntry]:
         """Get all entries (for test inspection)."""
         return dict(self._storage)
+
+    def identity_snapshot(self) -> dict[str, Any]:
+        """Every identity key, as a deep copy of the raw stored value.
+
+        Raw, i.e. before ``Identity.from_dict``, so a lost unknown key or
+        legacy ``embodiment`` shows as a difference.
+        """
+        return {
+            k: copy.deepcopy(e.value)
+            for k, e in self._storage.items()
+            if k.startswith("prismind:identity:")
+        }

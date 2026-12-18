@@ -103,6 +103,22 @@ class TestKnowledgeToolsRagPath:
 
         assert spy.call_args.kwargs["exclude_categories"] == ("X", "Y")
 
+    def test_bare_string_excludes_one_category(
+        self, knowledge_tools, mock_rag_client
+    ):
+        """PR #56 gate round 1, finding 1: ``"技術Tips"`` is the category
+        ``技術Tips``, not its characters, on the KnowledgeTools entry point
+        too."""
+        _seed_rag(mock_rag_client)
+
+        result = knowledge_tools.search_knowledge(
+            query=QUERY, project="", limit=10, exclude_categories="技術Tips"
+        )
+
+        assert _ids(result) == {
+            "knowledge:a", "knowledge:b", "knowledge:d1", "knowledge:d2",
+        }
+
 
 class TestKnowledgeToolsCachePaths:
     def test_recent_cache_merge_applies_exclusion(self, mock_rag_client, project_tools):
@@ -197,6 +213,13 @@ class TestMcpSurface:
         assert prop["type"] == "array"
         assert prop["items"] == {"type": "string"}
         assert "exclude_categories" not in schema.get("required", [])
+
+    def test_schema_describes_normalization(self):
+        """PR #56 gate round 1, advisory 2: the trimming and the dropping of
+        blank names are visible in the published description."""
+        text = self._schema()["properties"]["exclude_categories"]["description"]
+        assert "trimming surrounding whitespace" in text
+        assert "blank names are ignored" in text
 
     def test_list_tools_publishes_the_same_schema(self):
         """list_tools returns TOOLS itself, so the published schema carries
