@@ -125,13 +125,19 @@ def _wiki_fm():
     }
 
 
+def _lines(text):
+    """Stripped YAML lines, so ``sha:`` cannot match inside ``context_sha:``."""
+    return {line.strip().lstrip("- ") for line in text.splitlines()}
+
+
 class TestFingerprintQuoting:
     """D11: §6.5 fingerprints are written double-quoted."""
 
     def test_sha_and_context_sha_are_double_quoted(self):
         out = render_frontmatter(_wiki_fm(), "body\n")
-        assert f'sha: "{FP_A}"' in out
-        assert f'context_sha: "{FP_B}"' in out
+        lines = _lines(out)
+        assert f'sha: "{FP_A}"' in lines
+        assert f'context_sha: "{FP_B}"' in lines
 
     @pytest.mark.parametrize(
         "value",
@@ -191,8 +197,9 @@ class TestFingerprintQuoting:
         text = (
             root / "_work/spirrow-docs/docs/wiki/Wiki-Page.md"
         ).read_text(encoding="utf-8")
-        assert f'sha: "{FP_A}"' in text
-        assert f'context_sha: "{FP_B}"' in text
+        lines = _lines(text)
+        assert f'sha: "{FP_A}"' in lines
+        assert f'context_sha: "{FP_B}"' in lines
         fm, _ = parse_frontmatter(text)
         assert fm["sources"] == _wiki_fm()["sources"]
 
