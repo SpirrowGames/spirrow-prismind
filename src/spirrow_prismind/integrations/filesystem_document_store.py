@@ -76,6 +76,7 @@ from .doc_lock import (
     sweep_stale_temps,
     write_temp,
 )
+from .doc_links import FINGERPRINT_RE
 from .document_store import (
     DocumentAlreadyExists,
     DocumentNotFound,
@@ -163,12 +164,47 @@ def decode_text(raw: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+class _FrontmatterDumper(yaml.SafeDumper):
+    """SafeDumper that double-quotes conventions v1.5 §6.5 fingerprints.
+
+    A string scalar that fullmatches :data:`FINGERPRINT_RE`
+    (``sha256:`` + 64 lowercase hex) is emitted with ``style='"'``; every
+    other string is represented exactly as ``SafeDumper`` would. The
+    judgement is on the value's shape only, not on the key it sits under,
+    so it applies to every string scalar in any frontmatter Prismind
+    writes — mapping keys included, wiki or not, inside ``sources`` or
+    not (T-llm-wiki-links-and-lint D11, msg-784 Obj-1-2). Quoting does not
+    change the value read back.
+
+    The representer is registered on this subclass only, never on
+    ``yaml.SafeDumper``, so other YAML output in the process is unchanged
+    (tests/test_filesystem_document_store.py::TestFingerprintQuoting::
+    test_plain_safe_dump_is_not_affected).
+    """
+
+
+def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    if FINGERPRINT_RE.fullmatch(data):
+        return dumper.represent_scalar(
+            "tag:yaml.org,2002:str", data, style='"'
+        )
+    return yaml.SafeDumper.represent_str(dumper, data)
+
+
+_FrontmatterDumper.add_representer(str, _represent_str)
+
+
 def render_frontmatter(frontmatter: dict[str, Any], body: str) -> str:
-    """Inverse of :func:`parse_frontmatter`."""
+    """Inverse of :func:`parse_frontmatter`.
+
+    Fingerprints are double-quoted, as conventions v1.5 §6.5 asks; see
+    :class:`_FrontmatterDumper`.
+    """
     if not frontmatter:
         return body
-    dumped = yaml.safe_dump(
+    dumped = yaml.dump(
         frontmatter,
+        Dumper=_FrontmatterDumper,
         allow_unicode=True,
         sort_keys=False,
         default_flow_style=False,

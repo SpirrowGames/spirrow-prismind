@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from spirrow_prismind.integrations.document_store import (
     DocumentNotFound,
@@ -101,6 +102,99 @@ class TestFrontmatter:
         out = render_frontmatter({"title": "設計書"}, "body")
         assert "設計書" in out
         assert "\\u" not in out
+
+
+FP_A = "sha256:" + "a" * 64
+FP_B = "sha256:" + "0123456789abcdef" * 4
+
+
+def _wiki_fm():
+    return {
+        "id": "platform:wiki-page",
+        "type": "wiki",
+        "sources": [
+            {
+                "key": "s1",
+                "kind": "thread",
+                "decides": [
+                    {"msg": "msg-1", "sha": FP_A},
+                    {"context": "msg-2", "context_sha": FP_B},
+                ],
+            }
+        ],
+    }
+
+
+class TestFingerprintQuoting:
+    """D11: §6.5 fingerprints are written double-quoted."""
+
+    def test_sha_and_context_sha_are_double_quoted(self):
+        out = render_frontmatter(_wiki_fm(), "body\n")
+        assert f'sha: "{FP_A}"' in out
+        assert f'context_sha: "{FP_B}"' in out
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "sha256:" + "a" * 63,  # one hex short
+            "sha256:" + "a" * 65,  # one hex long
+            "sha256:" + "A" * 64,  # uppercase
+            "sha1:" + "a" * 64,
+            "platform:docs-infrastructure-design",
+        ],
+    )
+    def test_non_fingerprint_strings_render_as_before(self, value):
+        fm = {"sha": value, "title": "plain"}
+        out = render_frontmatter(fm, "")
+        before = yaml.safe_dump(
+            fm, allow_unicode=True, sort_keys=False, default_flow_style=False
+        )
+        assert out == f"---\n{before}---\n"
+
+    def test_other_keys_and_unicode_unchanged(self):
+        fm = {"id": "platform:x", "title": "設計書", "keywords": ["a", "b"]}
+        before = yaml.safe_dump(
+            fm, allow_unicode=True, sort_keys=False, default_flow_style=False
+        )
+        assert render_frontmatter(fm, "b") == f"---\n{before}---\nb"
+
+    def test_round_trip(self):
+        fm = _wiki_fm()
+        again_fm, again_body = parse_frontmatter(render_frontmatter(fm, "x\n"))
+        assert again_fm == fm
+        assert again_body == "x\n"
+
+    def test_fingerprint_as_mapping_key_is_quoted_and_round_trips(self):
+        fm = {"fingerprint_index": {FP_A: 1}}
+        out = render_frontmatter(fm, "")
+        assert f'"{FP_A}": 1' in out
+        assert parse_frontmatter(out)[0] == fm
+
+    def test_fingerprint_outside_sources_is_quoted(self):
+        out = render_frontmatter({"type": "design", "note": FP_A}, "")
+        assert f'note: "{FP_A}"' in out
+
+    def test_plain_safe_dump_is_not_affected(self):
+        render_frontmatter(_wiki_fm(), "")
+        out = yaml.safe_dump({"x": FP_A})
+        assert out == f"x: {FP_A}\n"
+        assert '"' not in out
+
+    def test_written_file_carries_quoted_fingerprint(self, store, root):
+        store.create(
+            project_id="spirrow-docs",
+            folder_path="wiki",
+            name="Wiki Page",
+            content="# page\n",
+            frontmatter=_wiki_fm(),
+        )
+        text = (
+            root / "_work/spirrow-docs/docs/wiki/Wiki-Page.md"
+        ).read_text(encoding="utf-8")
+        assert f'sha: "{FP_A}"' in text
+        assert f'context_sha: "{FP_B}"' in text
+        fm, _ = parse_frontmatter(text)
+        assert fm["sources"] == _wiki_fm()["sources"]
 
 
 class TestRead:
