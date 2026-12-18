@@ -876,10 +876,10 @@ def find_by_source(
                 continue
             matched_by: list[str] = []
             if msg_id is not None:
-                routes = {"citation": msg_id in ref.cited_msgs}
-                matched_by = [m for m in MATCHED_BY_ORDER if routes[m]]
-                if not matched_by:
+                # citation is the only route (see MATCHED_BY_ORDER)
+                if msg_id not in ref.cited_msgs:
                     continue
+                matched_by = list(MATCHED_BY_ORDER)
             hit: dict[str, Any] = {
                 "doc_id": ref.doc_id,
                 "status": ref.status,

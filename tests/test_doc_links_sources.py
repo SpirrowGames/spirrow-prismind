@@ -401,11 +401,11 @@ _BODIES = {
 
 
 class TestDecidesDoNotAffectLookup:
-    """Only the body (what get_document returns) shapes find_by_source.
+    """Frontmatter ``decides`` never shapes find_by_source.
 
     For one page, with the body and every other frontmatter field held
     fixed, each decides state gives the same whole result -- matches,
-    matched_by, skipped and their counts -- as the page without decides.
+    matched_by and skipped -- as the page without decides.
     """
 
     @staticmethod
@@ -437,8 +437,6 @@ class TestDecidesDoNotAffectLookup:
             include_dead=include_dead,
         )
         assert r == baseline
-        assert len(r["matches"]) == len(baseline["matches"])
-        assert len(r["skipped"]) == len(baseline["skipped"])
 
     @pytest.mark.parametrize("decides_state", sorted(_DECIDES_STATES))
     def test_cited_page_matches_by_citation_only(self, decides_state):
