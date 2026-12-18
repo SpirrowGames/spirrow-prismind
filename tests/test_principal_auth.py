@@ -248,8 +248,11 @@ class _Harness:
             finally:
                 self.done.set()
 
-        self.thread = threading.Thread(target=run, daemon=True)
-        self.thread.start()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        # Tracked only once started: a failed start() leaves nothing to join
+        # and its own exception propagates (round 3 advisory).
+        self.thread = thread
         deadline = time.monotonic() + 10
         while not all(s.started for s in self.servers):
             assert not self.errors, f"server failed to start: {self.errors!r}"
@@ -265,17 +268,27 @@ class _Harness:
             headers=headers, timeout=timeout, auth=auth,
         )
 
-    def __exit__(self, *exc):
-        for server in self.servers:
-            server.should_exit = True
-        if self.thread is not None:
-            self.thread.join(timeout=10)
-        if self.listener is not None:
-            self.listener.close()
-        if self.runtime_dir is not None:
-            for name in os.listdir(self.runtime_dir):
-                os.unlink(os.path.join(self.runtime_dir, name))
-            os.rmdir(self.runtime_dir)
+    def __exit__(self, exc_type, exc, tb):
+        still_running = False
+        try:
+            for server in self.servers:
+                server.should_exit = True
+            if self.thread is not None:
+                self.thread.join(timeout=10)
+                still_running = self.thread.is_alive()
+        finally:
+            try:
+                if self.listener is not None:
+                    self.listener.close()
+            finally:
+                if self.runtime_dir is not None:
+                    for name in os.listdir(self.runtime_dir):
+                        os.unlink(os.path.join(self.runtime_dir, name))
+                    os.rmdir(self.runtime_dir)
+        # A server thread that outlived the join is a failure of its own,
+        # reported unless the test is already failing for another reason.
+        if still_running and exc_type is None:
+            raise AssertionError("server thread did not stop within 10s")
         return False
 
 
