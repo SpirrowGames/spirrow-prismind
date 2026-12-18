@@ -329,3 +329,41 @@ async def serve_sse(
     )
     logger.info("serving MCP over SSE on http://%s:%d/sse", host, port)
     await uvicorn.Server(config).serve()
+
+
+# === principal socket (Phase 2a) ===
+
+
+def build_principal_uvicorn_server(app: Any, *, allowed_uid: int) -> Any:
+    """A uvicorn server for the principal socket, gated on the peer uid.
+
+    The HTTP protocol is h11's, wrapped by
+    :func:`spirrow_prismind.principal_socket.peer_checked_protocol` so a
+    connection from any uid but ``allowed_uid`` is aborted before HTTP
+    parsing. The caller passes the already-listening socket from
+    :func:`spirrow_prismind.principal_socket.open_principal_listener` to
+    ``serve(sockets=[...])``; uvicorn never binds or chmods a path itself.
+
+    Signal handling is left to the TCP server in the same process: this
+    server does not install handlers, and its owner stops it by setting
+    ``should_exit``.
+    """
+    import uvicorn
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    from .principal_socket import peer_checked_protocol
+
+    config = uvicorn.Config(
+        app,
+        http=peer_checked_protocol(H11Protocol, allowed_uid),
+        lifespan="off",
+        log_config=None,
+        access_log=False,
+    )
+
+    class _PrincipalServer(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self):  # type: ignore[override]
+            yield
+
+    return _PrincipalServer(config)
