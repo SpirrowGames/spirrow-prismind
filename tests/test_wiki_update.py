@@ -1,9 +1,11 @@
 """update_wiki_page core (PR-A), thread T-prismind-idempotent-atomic-update.
 
 The request is msg-867; the design is msg-869 as revised by msg-871, msg-873,
-msg-875 and msg-877 (go: msg-878). These tests drive the filesystem store
-directly, and the tool function only for decision 1: the tool is not
-published on any transport in PR-A.
+msg-875 and msg-877 (go: msg-878). Most tests drive the filesystem store
+directly. The tool function is tested for decision 1 with the real
+predicate, and for its argument forwarding and response mapping with the
+imported ``is_producer`` patched in that test only (PR #68 gate round 1,
+finding 3). The tool is not published on any transport in PR-A.
 """
 
 import asyncio
@@ -23,6 +25,7 @@ from spirrow_prismind.integrations.document_store import (
     DocumentStore,
     DocumentStoreError,
     InternalFieldProtected,
+    WikiUpdateResult,
 )
 from spirrow_prismind.integrations.filesystem_document_store import (
     FilesystemDocumentStore,
@@ -815,3 +818,166 @@ class TestOtherStores:
                 content="a", sources_upsert=wu.MISSING,
                 expect_no_prior_producer_write=wu.MISSING,
             )
+
+
+# ----------------------------------------------------------------------
+# PR #68 gate round 1
+# ----------------------------------------------------------------------
+
+
+class TestInputEncoding:
+    """Findings 1 and 2: values that cannot be fingerprinted or stored
+    exactly are input errors (decision 2), before the document is read."""
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"idempotency_key": "a\u0085b"},
+            {"sources_upsert": [{**THREAD_SRC, "last_msg_id": "msg\u00851"}]},
+        ],
+    )
+    def test_non_round_tripping_values_are_refused(self, store, kw):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        args = {"expected_revision": rev, "idempotency_key": "k1", **kw}
+        with pytest.raises(wu.WikiUpdateInputError):
+            store.apply_wiki_update(doc_id, **args)
+        assert path.read_bytes() == before
+
+    def test_round_trip_refusal_comes_before_reading(self, store):
+        with pytest.raises(wu.WikiUpdateInputError):
+            _apply(store, "spirrow-docs:no/such", "sha256:x", "a\u0085b")
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"content": "x\ud800"},
+            {"idempotency_key": "k\ud800"},
+            {"sources_upsert": [{**THREAD_SRC, "last_msg_id": "m\ud800"}]},
+        ],
+    )
+    def test_unpaired_surrogates_are_input_errors(self, store, kw):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        args = {"expected_revision": rev, "idempotency_key": "k1", **kw}
+        with pytest.raises(wu.WikiUpdateInputError):
+            store.apply_wiki_update(doc_id, **args)
+        assert path.read_bytes() == before
+
+    def test_other_line_breaks_round_trip_and_replay(self, root):
+        store = _store(root)
+        doc_id, _, rev = _page(store)
+        key = "k\u2028\r\n\tx"
+        r1 = _apply(store, doc_id, rev, key, content="a\n")
+        assert r1.status == "applied"
+        again = _apply(_store(root), doc_id, rev, key, content="a\n")
+        assert (again.status, again.revision) == ("already_applied", r1.revision)
+
+
+def _producer_tools(monkeypatch, store):
+    from unittest.mock import MagicMock
+
+    from spirrow_prismind.tools import document_tools
+
+    # Only the imported predicate is replaced, in this test: production
+    # authorisation still refuses everyone (TestUnauthorized).
+    monkeypatch.setattr(document_tools, "is_producer", lambda auth: True)
+    return document_tools.DocumentTools(store, MagicMock(), MagicMock(), MagicMock())
+
+
+class TestAuthorizedAdapter:
+    """Finding 3: the tool's argument forwarding and response mapping."""
+
+    @pytest.mark.parametrize(
+        "result,expected",
+        [
+            (WikiUpdateResult("applied", revision="R"),
+             {"success": True, "status": "applied", "revision": "R"}),
+            (WikiUpdateResult("already_applied", revision="R1"),
+             {"success": True, "status": "already_applied", "applied_revision": "R1"}),
+            (WikiUpdateResult("already_applied", revision=None,
+                              applied_revision_status=wu.UNKNOWN_AFTER_UNMANAGED_EDIT),
+             {"success": True, "status": "already_applied", "applied_revision": None,
+              "applied_revision_status": "unknown_after_unmanaged_edit"}),
+            (WikiUpdateResult("idempotency_conflict"),
+             {"success": False, "status": "idempotency_conflict"}),
+            (WikiUpdateResult("prior_producer_write_exists"),
+             {"success": False, "status": "prior_producer_write_exists"}),
+            (WikiUpdateResult("revision_mismatch", current_revision="C"),
+             {"success": False, "status": "revision_mismatch", "current_revision": "C"}),
+        ],
+    )
+    def test_result_mapping(self, monkeypatch, result, expected):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.return_value = result
+        out = _producer_tools(monkeypatch, store).update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        assert out == expected
+        assert "sources" not in out
+
+    @pytest.mark.parametrize(
+        "error,status",
+        [
+            (wu.WikiUpdateInputError("bad"), "invalid_input"),
+            (ConditionalWriteUnsupported("d:x", "update_wiki_page"), "unsupported"),
+            (wu.SealRenderInvariantError("0 lines"), "internal_error"),
+        ],
+    )
+    def test_errors_are_distinct_from_success(self, monkeypatch, error, status):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.side_effect = error
+        out = _producer_tools(monkeypatch, store).update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        assert out["success"] is False
+        assert out["status"] == status
+
+    def test_forwarding_keeps_omitted_apart_from_null(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.return_value = WikiUpdateResult("applied", revision="R")
+        tools = _producer_tools(monkeypatch, store)
+        tools.update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        _, kwargs = store.apply_wiki_update.call_args
+        assert kwargs["content"] is wu.MISSING
+        assert kwargs["sources_upsert"] is wu.MISSING
+        assert kwargs["expect_no_prior_producer_write"] is wu.MISSING
+        tools.update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k",
+             "content": None, "sources_upsert": [THREAD_SRC],
+             "expect_no_prior_producer_write": True}
+        )
+        args, kwargs = store.apply_wiki_update.call_args
+        assert args == ("d:x",)
+        assert kwargs == {
+            "expected_revision": "r", "idempotency_key": "k", "content": None,
+            "sources_upsert": [THREAD_SRC], "expect_no_prior_producer_write": True,
+        }
+
+    def test_end_to_end_on_the_filesystem_store(self, monkeypatch, store):
+        doc_id, path, rev = _page(store)
+        tools = _producer_tools(monkeypatch, store)
+        base = {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1"}
+        assert tools.update_wiki_page({**base, "content": None})["status"] == "invalid_input"
+        assert tools.update_wiki_page({**base, "content": "\ud800"})["status"] == "invalid_input"
+        first = tools.update_wiki_page({**base, "content": "a\n"})
+        assert first["status"] == "applied"
+        again = tools.update_wiki_page({**base, "content": "a\n"})
+        assert again == {"success": True, "status": "already_applied",
+                         "applied_revision": first["revision"]}
+        path.write_bytes(path.read_bytes() + b"edited\n")
+        unknown = tools.update_wiki_page({**base, "content": "a\n"})
+        assert unknown == {
+            "success": True, "status": "already_applied", "applied_revision": None,
+            "applied_revision_status": "unknown_after_unmanaged_edit",
+        }
+        conflict = tools.update_wiki_page({**base, "content": "b\n"})
+        assert conflict == {"success": False, "status": "idempotency_conflict"}

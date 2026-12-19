@@ -30,7 +30,7 @@ import re
 import secrets
 from typing import Any, Optional
 
-from .doc_links import SOURCE_KINDS, source_refs
+from .doc_links import FINGERPRINT_RE, SOURCE_KINDS, source_refs
 
 __all__ = [
     "IDEMPOTENCY_FIELD",
@@ -64,7 +64,6 @@ UNKNOWN = "unknown"
 UNKNOWN_AFTER_UNMANAGED_EDIT = "unknown_after_unmanaged_edit"
 
 SEAL_LINE_RE = re.compile(r'^[ ]+seal: "sha256:([0-9a-f]{64})"$', re.MULTILINE)
-_FINGERPRINT_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
 
 
@@ -214,9 +213,20 @@ def validate_request(
                 doc_id, expected_revision, content, sources_upsert,
                 expect_no_prior_producer_write,
             )
-        )
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        # e.g. an unpaired surrogate: the fingerprint could not be computed
+        raise WikiUpdateInputError(
+            "request contains text that is not valid Unicode"
+        ) from None
     except (TypeError, ValueError) as e:
         raise WikiUpdateInputError(f"request is not plain JSON data: {e}") from None
+    try:
+        idempotency_key.encode("utf-8")
+    except UnicodeEncodeError:
+        raise WikiUpdateInputError(
+            "idempotency_key is not valid Unicode"
+        ) from None
 
 
 def _fingerprint_payload(
@@ -346,8 +356,8 @@ def seal_matches(raw: bytes, record: Any) -> bool:
         return False
     seal, pad = record.get("seal"), record.get("seal_pad")
     if not (
-        isinstance(seal, str) and _FINGERPRINT_RE.fullmatch(seal)
-        and isinstance(pad, str) and _FINGERPRINT_RE.fullmatch(pad)
+        isinstance(seal, str) and FINGERPRINT_RE.fullmatch(seal)
+        and isinstance(pad, str) and FINGERPRINT_RE.fullmatch(pad)
     ):
         return False
     try:

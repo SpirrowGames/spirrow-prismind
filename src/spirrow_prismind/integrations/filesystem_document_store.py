@@ -975,17 +975,40 @@ class FilesystemDocumentStore(DocumentStore):
 
         With an empty frontmatter a body that starts with a frontmatter
         block becomes the frontmatter; this keeps such a body from setting
-        an internal field (pinned by ``tests/test_wiki_update.py::
+        an internal field. Only that case is checked, without a second
+        render (PR #68 gate round 1, advisory 5; pinned by ``tests/test_wiki_update.py::
         TestNormalSaveKeepsInternalFields::test_body_cannot_inject_internal_fields``).
         """
-        expected, _ = parse_frontmatter(render_frontmatter(frontmatter, ""))
+        if frontmatter:
+            # render_frontmatter writes a non-empty frontmatter first, so the
+            # body cannot become the frontmatter.
+            return
         actual, _ = parse_frontmatter(decode_text(data))
         for name in wu.INTERNAL_FIELDS:
-            if (name in expected) != (name in actual) or (
-                name in expected
-                and not wu.strict_equal(expected[name], actual[name])
-            ):
+            if name in actual:
                 raise InternalFieldProtected(doc_id, name, "set through the body")
+
+    @staticmethod
+    def _require_yaml_round_trip(idempotency_key: str, sources_upsert: Any) -> None:
+        """Decision 2: refuse values the frontmatter cannot store exactly.
+
+        The key becomes a mapping key of the record and the upsert items
+        become ``sources``; a value YAML normalises on the way back (U+0085
+        NEXT LINE is read as a space) would make an identical resend miss
+        its record. Checked before the document is read, by rendering and
+        parsing a probe with the same renderer (PR #68 gate round 1,
+        finding 1; pinned by ``tests/test_wiki_update.py::
+        TestInputEncoding::test_non_round_tripping_values_are_refused``).
+        """
+        probe: dict[str, Any] = {"records": {idempotency_key: idempotency_key}}
+        if sources_upsert is not wu.MISSING:
+            probe["sources"] = sources_upsert
+        back, _ = parse_frontmatter(render_frontmatter(probe, ""))
+        if not wu.strict_equal(back, probe):
+            raise wu.WikiUpdateInputError(
+                "idempotency_key or sources_upsert holds text the document "
+                "frontmatter cannot store unchanged (e.g. U+0085)"
+            )
 
     @staticmethod
     def _materialize(
@@ -1046,6 +1069,7 @@ class FilesystemDocumentStore(DocumentStore):
             sources_upsert=sources_upsert,
             expect_no_prior_producer_write=expect_no_prior_producer_write,
         )
+        self._require_yaml_round_trip(idempotency_key, sources_upsert)
         fingerprint = wu.request_fingerprint(
             doc_id=doc_id,
             expected_revision=expected_revision,
