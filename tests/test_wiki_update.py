@@ -124,6 +124,17 @@ class TestFingerprint:
         with pytest.raises(TypeError):
             self._fp(idempotency_key="k")
 
+    @pytest.mark.parametrize(
+        "kw",
+        [{}, {"content": "本文\n"}, {"sources_upsert": [THREAD_SRC]},
+         {"content": "", "expect_no_prior_producer_write": False}],
+    )
+    def test_validate_returns_the_fingerprint(self, kw):
+        base = {"doc_id": "d:x", "expected_revision": "sha256:" + "0" * 64, **kw}
+        assert wu.validate_request(idempotency_key="k", **base) == (
+            wu.request_fingerprint(**base)
+        )
+
     def test_bool_and_int_differ(self):
         assert self._fp(sources_upsert=[{"n": True}]) != self._fp(
             sources_upsert=[{"n": 1}]

@@ -1061,7 +1061,7 @@ class FilesystemDocumentStore(DocumentStore):
         before any read), :class:`wiki_update.SealRenderInvariantError`
         (nothing written), and the errors :meth:`write` raises.
         """
-        wu.validate_request(
+        fingerprint = wu.validate_request(
             doc_id=doc_id,
             expected_revision=expected_revision,
             idempotency_key=idempotency_key,
@@ -1070,13 +1070,6 @@ class FilesystemDocumentStore(DocumentStore):
             expect_no_prior_producer_write=expect_no_prior_producer_write,
         )
         self._require_yaml_round_trip(idempotency_key, sources_upsert)
-        fingerprint = wu.request_fingerprint(
-            doc_id=doc_id,
-            expected_revision=expected_revision,
-            content=content,
-            sources_upsert=sources_upsert,
-            expect_no_prior_producer_write=expect_no_prior_producer_write,
-        )
 
         source = self._resolve_path(doc_id)
         repo = self._repo_of_path(source)

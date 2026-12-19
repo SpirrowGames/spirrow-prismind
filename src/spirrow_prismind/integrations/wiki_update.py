@@ -158,8 +158,14 @@ def validate_request(
     content: Any = MISSING,
     sources_upsert: Any = MISSING,
     expect_no_prior_producer_write: Any = MISSING,
-) -> None:
+) -> str:
     """Decision step 2. Raises :class:`WikiUpdateInputError`.
+
+    Returns the request fingerprint (:func:`request_fingerprint`), hashed
+    from the bytes this check already encoded, so a valid request is
+    serialised once (PR #68 gate round 2, advisory 1; equality with
+    :func:`request_fingerprint` is pinned by ``tests/test_wiki_update.py::
+    TestFingerprint::test_validate_returns_the_fingerprint``).
 
     ``content`` is optional, but ``content: null`` is an input error and is
     never read as "delete the body" (msg-867). ``sources_upsert`` items are
@@ -208,7 +214,7 @@ def validate_request(
                 )
             )
     try:
-        _canonical_json(
+        encoded = _canonical_json(
             _fingerprint_payload(
                 doc_id, expected_revision, content, sources_upsert,
                 expect_no_prior_producer_write,
@@ -227,6 +233,7 @@ def validate_request(
         raise WikiUpdateInputError(
             "idempotency_key is not valid Unicode"
         ) from None
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def _fingerprint_payload(
