@@ -191,9 +191,6 @@ LEGACY_USER: dict[str, str] = {
     "delete_knowledge": LEGACY_IGNORES_USER,
 }
 
-#: Entries of :data:`LEGACY_USER` that are not the frozen d3688d5 record.
-LEGACY_FREEZE_EXCEPTIONS = frozenset({"delete_knowledge"})
-
 #: Tools refused on the network transports (``NETWORK_MODES``: the legacy TCP
 #: app and, from Phase 2a, the principal socket) only,
 #: before any user is resolved: tool name -> (error code, message). PR-1b

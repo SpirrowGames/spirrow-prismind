@@ -398,8 +398,8 @@ class TestDeleteDispatchRegression:
     2026-02-04), so every MCP call answered ``name 'user' is not defined``
     and nothing was ever deleted. Restored by
     T-prismind-delete-knowledge-restoration; these calls carry a principal.
-    The category given to the tool must reach the store's check: a mismatch
-    keeps the row, a match deletes it."""
+    The category and project given to the tool must reach the store's
+    checks: a mismatch keeps the row, a match deletes it."""
 
     def test_delete_runs_through_dispatch(
         self, auth, knowledge_tools, project_tools, mock_rag_client
@@ -436,6 +436,28 @@ class TestDeleteDispatchRegression:
         out = asyncio.run(server._dispatch_tool(
             "delete_knowledge",
             {"knowledge_id": added.knowledge_id, "category": "その他"},
+            auth,
+        ))
+
+        assert out["success"] is False
+        assert out["rag_deleted"] is False
+        assert mock_rag_client.get_document(added.knowledge_id) is not None
+
+    def test_project_mismatch_keeps_the_row(
+        self, auth, knowledge_tools, project_tools, mock_rag_client
+    ):
+        """The project given to the tool must reach the store's check too:
+        dropping the dispatcher's ``project=`` forwarding would delete here."""
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content="kept", category=VOXEL, project="spirrow-voxelworld"
+        )
+        server, _ = _server_with_mock_knowledge()
+        server._knowledge_tools = knowledge_tools
+
+        out = asyncio.run(server._dispatch_tool(
+            "delete_knowledge",
+            {"knowledge_id": added.knowledge_id, "project": "another-project"},
             auth,
         ))
 

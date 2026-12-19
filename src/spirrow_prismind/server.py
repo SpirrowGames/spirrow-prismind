@@ -148,8 +148,8 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     or ``None`` so the handler's default applies. Pinned against the base
     revision by ``tests/test_legacy_user_frozen.py``.
 
-    A legacy ``delete_knowledge`` (the one ``LEGACY_FREEZE_EXCEPTIONS``
-    entry) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
+    A legacy ``delete_knowledge`` (the one deliberate exception to the
+    ``LEGACY_USER`` freeze) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
     on this module's logger before the deletion runs. It lives in this legacy
     branch so it goes away with the legacy mode in Phase 2b. Pinned by
     ``tests/test_delete_knowledge_restoration.py::TestLegacyNoPrincipal::test_deletes_by_id_and_logs``.

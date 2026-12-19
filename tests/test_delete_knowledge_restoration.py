@@ -29,7 +29,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from spirrow_prismind.call_auth import (
-    LEGACY_FREEZE_EXCEPTIONS,
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     CallAuth,
@@ -49,8 +48,8 @@ FROZEN_BASE_TOOLS = {
 
 
 def test_legacy_freeze_exceptions_are_only_delete_knowledge():
-    assert LEGACY_FREEZE_EXCEPTIONS == {"delete_knowledge"}
-    assert set(LEGACY_USER) - LEGACY_FREEZE_EXCEPTIONS == FROZEN_BASE_TOOLS
+    assert set(LEGACY_USER) - FROZEN_BASE_TOOLS == {"delete_knowledge"}
+    assert FROZEN_BASE_TOOLS <= set(LEGACY_USER)
     assert LEGACY_USER["delete_knowledge"] == LEGACY_IGNORES_USER
 
 

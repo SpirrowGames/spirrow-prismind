@@ -163,7 +163,8 @@ Calls without `thread` keep the raw author and are not resolved.
 
 | Path | Condition | Result |
 |------|-----------|--------|
-| stdio (`MODE_STDIO`) | always | the principal is `user_name`; deletes. A different `user` is refused with `user_mismatch` |
+| stdio (`MODE_STDIO`) | usable `user_name` configured | the principal is `user_name`; deletes. A different `user` is refused with `user_mismatch` |
+| stdio (`MODE_STDIO`) | `user_name` missing, empty or blank | refused with `principal_required`; nothing is deleted |
 | legacy TCP/SSE app (`MODE_LEGACY`) | no principal | deletes by ID only; `user` is not passed on; logs `delete_knowledge.unauthenticated-legacy` |
 | principal socket (`MODE_PRINCIPAL`) | no principal | refused with `principal_required`; nothing is deleted |
 | principal socket (`MODE_PRINCIPAL`) | principal | deletes. A different `user` is refused with `user_mismatch` |

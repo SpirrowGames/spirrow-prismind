@@ -163,7 +163,8 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 
 | 経路 | 条件 | 結果 |
 |------|------|------|
-| stdio(`MODE_STDIO`) | 常に | principal は `user_name`。削除できる。違う `user` を付けると `user_mismatch` |
+| stdio(`MODE_STDIO`) | 使える `user_name` が設定されている | principal は `user_name`。削除できる。違う `user` を付けると `user_mismatch` |
+| stdio(`MODE_STDIO`) | `user_name` が無い・空・空白だけ | `principal_required` で拒否する。何も削除しない |
 | legacy TCP/SSE app(`MODE_LEGACY`) | principal 無し | ID だけで削除できる。`user` は渡さない。`delete_knowledge.unauthenticated-legacy` のログを出す |
 | principal socket(`MODE_PRINCIPAL`) | principal 無し | `principal_required` で拒否する。何も削除しない |
 | principal socket(`MODE_PRINCIPAL`) | principal あり | 削除できる。違う `user` を付けると `user_mismatch` |
