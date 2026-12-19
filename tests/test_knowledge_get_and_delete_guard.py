@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from spirrow_prismind.call_auth import CallAuth
 from spirrow_prismind.integrations.rag_client import RAGDocument, RAGLookupResult
 from spirrow_prismind.models import DeleteKnowledgeResult
 from spirrow_prismind.server import TOOLS, PrismindServer
@@ -346,10 +347,10 @@ class TestDispatch:
     def test_get_knowledge_is_declared(self):
         assert _schema("get_knowledge")["required"] == ["knowledge_id"]
 
-    def test_refused_delete_knowledge_does_not_advertise_category(self):
-        # the MCP tool is refused (REFUSED_TOOLS); its schema advertises no
-        # new parameter until T-prismind-delete-knowledge-restoration
-        assert "category" not in _schema("delete_knowledge")["properties"]
+    def test_delete_knowledge_advertises_category(self):
+        # restored with main's schema (T-prismind-delete-knowledge-restoration)
+        prop = _schema("delete_knowledge")["properties"]["category"]
+        assert prop["type"] == "string"
 
     def test_get_knowledge_response_shape(self, knowledge_tools, project_tools):
         _setup(project_tools)
@@ -388,13 +389,42 @@ class TestDispatch:
         }
 
 
-class TestDeleteDispatchRefused:
-    """delete_knowledge's MCP dispatch stays refused (REFUSED_TOOLS, #54 r8
-    B21) until T-prismind-delete-knowledge-restoration; tests of a working
-    dispatch belong with that restoration."""
+@pytest.mark.parametrize(
+    "auth", [CallAuth.stdio("Alice"), CallAuth.uds("Alice")],
+    ids=["stdio", "principal-socket"],
+)
+class TestDeleteDispatchRegression:
+    """delete_knowledge's dispatch read an undefined ``user`` (since dadae15,
+    2026-02-04), so every MCP call answered ``name 'user' is not defined``
+    and nothing was ever deleted. Restored by
+    T-prismind-delete-knowledge-restoration; these calls carry a principal.
+    The category given to the tool must reach the store's check: a mismatch
+    keeps the row, a match deletes it."""
 
-    def test_delete_is_refused_and_nothing_is_deleted(
-        self, knowledge_tools, project_tools, mock_rag_client
+    def test_delete_runs_through_dispatch(
+        self, auth, knowledge_tools, project_tools, mock_rag_client
+    ):
+        _setup(project_tools)
+        added = knowledge_tools.add_knowledge(
+            content="to be deleted", category=VOXEL, project="spirrow-voxelworld"
+        )
+        server, _ = _server_with_mock_knowledge()
+        server._knowledge_tools = knowledge_tools
+
+        out = asyncio.run(server._dispatch_tool(
+            "delete_knowledge",
+            {"knowledge_id": added.knowledge_id, "category": VOXEL},
+            auth,
+        ))
+
+        assert "error" not in out
+        assert out["success"] is True
+        assert out["rag_deleted"] is True
+        assert out["category"] == VOXEL
+        assert mock_rag_client.get_document(added.knowledge_id) is None
+
+    def test_category_mismatch_keeps_the_row(
+        self, auth, knowledge_tools, project_tools, mock_rag_client
     ):
         _setup(project_tools)
         added = knowledge_tools.add_knowledge(
@@ -405,9 +435,10 @@ class TestDeleteDispatchRefused:
 
         out = asyncio.run(server._dispatch_tool(
             "delete_knowledge",
-            {"knowledge_id": added.knowledge_id, "category": VOXEL},
+            {"knowledge_id": added.knowledge_id, "category": "その他"},
+            auth,
         ))
 
         assert out["success"] is False
-        assert out["error"] == "tool_not_available"
+        assert out["rag_deleted"] is False
         assert mock_rag_client.get_document(added.knowledge_id) is not None

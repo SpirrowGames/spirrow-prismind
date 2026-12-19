@@ -157,7 +157,18 @@ Calls without `thread` keep the raw author and are not resolved.
 | `search_knowledge` | Search knowledge base |
 | `update_knowledge` | Update an existing knowledge entry |
 | `get_knowledge` | Read one knowledge entry by ID (not found vs. unreadable are distinct) |
-| `delete_knowledge` | Temporarily unavailable: every call is refused with `tool_not_available` (pending T-prismind-delete-knowledge-restoration) |
+| `delete_knowledge` | Delete a shared knowledge entry by ID (optional `project` / `category` safety checks). Who may call it depends on the transport; see below |
+
+**Who may delete knowledge** (T-prismind-delete-knowledge-restoration, ruling A msg-829; its "enforce_principal off / on" is not a setting but the transport modes below, msg-898 / msg-901):
+
+| Path | Condition | Result |
+|------|-----------|--------|
+| stdio (`MODE_STDIO`) | always | the principal is `user_name`; deletes. A different `user` is refused with `user_mismatch` |
+| legacy TCP/SSE app (`MODE_LEGACY`) | no principal | deletes by ID only; `user` is not passed on; logs `delete_knowledge.unauthenticated-legacy` |
+| principal socket (`MODE_PRINCIPAL`) | no principal | refused with `principal_required`; nothing is deleted |
+| principal socket (`MODE_PRINCIPAL`) | principal | deletes. A different `user` is refused with `user_mismatch` |
+
+When a delete is allowed, the creator of the entry does not limit it: any allowed caller may delete any shared entry. There is no `enforce_principal` setting. While the legacy TCP/SSE app is served, enabling the principal socket does not stop principal-less deletion: a process on the same host can still delete through the legacy app. It stops only when Phase 2b removes the legacy mode (completion condition in T-prismind-session-user-from-authenticated-principal msg-864). The deployed unit (`deploy/spirrow-prismind.service`) starts the SSE app with `--host 127.0.0.1`, so there the legacy path is reachable only from processes on the Prismind host.
 
 ### Progress Management
 | Tool | Description |
