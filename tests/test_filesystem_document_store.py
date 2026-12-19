@@ -217,13 +217,27 @@ class TestFingerprintQuoting:
         assert '"' not in out
 
     def test_written_file_carries_quoted_fingerprint(self, store, root):
-        store.create(
+        # sources is a Prismind-only field: create refuses it, and only
+        # update_wiki_page sets it (T-prismind-idempotent-atomic-update,
+        # msg-871 R7).
+        fm = _wiki_fm()
+        sources = fm.pop("sources")
+        # update_wiki_page validates items as the sources index does
+        sources[0].update(project="spirrow-prismind", thread_id="T-x")
+        created = store.create(
             project_id="spirrow-docs",
             folder_path="wiki",
             name="Wiki Page",
             content="# page\n",
-            frontmatter=_wiki_fm(),
+            frontmatter=fm,
         )
+        result = store.apply_wiki_update(
+            created.doc_id,
+            expected_revision=created.revision,
+            idempotency_key="k1",
+            sources_upsert=sources,
+        )
+        assert result.status == "applied"
         text = (
             root / "_work/spirrow-docs/docs/wiki/Wiki-Page.md"
         ).read_text(encoding="utf-8")
@@ -231,7 +245,7 @@ class TestFingerprintQuoting:
         assert f'sha: "{FP_A}"' in lines
         assert f'context_sha: "{FP_B}"' in lines
         fm, _ = parse_frontmatter(text)
-        assert fm["sources"] == _wiki_fm()["sources"]
+        assert fm["sources"] == sources
 
 
 class TestRead:
@@ -1637,11 +1651,11 @@ class TestFrontmatterWrite:
     def test_frontmatter_is_replaced_wholesale(self, store):
         store.write(
             DESIGN_ID, None,
-            frontmatter={"id": DESIGN_ID, "title": "T", "sources": [{"key": "k"}]},
+            frontmatter={"id": DESIGN_ID, "title": "T", "tags": [{"key": "k"}]},
         )
         doc = store.read(DESIGN_ID)
         assert doc.frontmatter == {
-            "id": DESIGN_ID, "title": "T", "sources": [{"key": "k"}]
+            "id": DESIGN_ID, "title": "T", "tags": [{"key": "k"}]
         }
         assert doc.body.strip().startswith("# 設計書")
 

@@ -2,8 +2,10 @@
 
 import logging
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
+from ..call_auth import CallAuth, is_producer
+from ..integrations import wiki_update as wu
 from ..integrations import (
     ConditionalWriteUnsupported,
     DocumentAlreadyExists,
@@ -603,6 +605,63 @@ class DocumentTools:
                 doc_id, updated_fields, revision,
                 f"ドキュメントの更新に失敗しました: {e}",
             )
+
+    def update_wiki_page(
+        self,
+        arguments: dict[str, Any],
+        *,
+        auth: Optional[CallAuth] = None,
+    ) -> dict[str, Any]:
+        """``update_wiki_page`` (PR-A: not registered on any transport).
+
+        Decision 1 is authorisation, before anything else: a caller that
+        :func:`~..call_auth.is_producer` does not accept gets
+        ``{"success": False, "status": "unauthorized"}`` and nothing more --
+        no input check, no store call, no idempotency verdict (msg-867).
+        :func:`is_producer` accepts nobody yet, so every call ends there
+        (pinned by ``tests/test_wiki_update.py::TestUnauthorized``).
+        Decisions 2-6 are the store's
+        (:meth:`DocumentStore.apply_wiki_update`). An argument that was not
+        sent is passed on as not sent, so ``content`` absent and
+        ``content: null`` stay different.
+        """
+        if not is_producer(auth):
+            return {"success": False, "status": "unauthorized"}
+        args = {
+            name: arguments[name] if name in arguments else wu.MISSING
+            for name in (
+                "doc_id", "expected_revision", "idempotency_key", "content",
+                "sources_upsert", "expect_no_prior_producer_write",
+            )
+        }
+        doc_id = args.pop("doc_id")
+        try:
+            result = self.store.apply_wiki_update(doc_id, **args)
+        except wu.WikiUpdateInputError as e:
+            return {"success": False, "status": "invalid_input", "message": str(e)}
+        except ConditionalWriteUnsupported as e:
+            return {
+                "success": False,
+                "status": "unsupported",
+                "message": f"このストアは {e.what} に対応していません。何も書いていません。",
+            }
+        except wu.SealRenderInvariantError as e:
+            # Nothing was written and no record exists, so a resend starts
+            # again from decision 1 (msg-877 R3'''', msg-878).
+            return {"success": False, "status": "internal_error", "message": str(e)}
+        response: dict[str, Any] = {
+            "success": result.status in ("applied", "already_applied"),
+            "status": result.status,
+        }
+        if result.status == "applied":
+            response["revision"] = result.revision
+        elif result.status == "already_applied":
+            response["applied_revision"] = result.revision
+            if result.applied_revision_status is not None:
+                response["applied_revision_status"] = result.applied_revision_status
+        elif result.status == "revision_mismatch":
+            response["current_revision"] = result.current_revision
+        return response
 
     @staticmethod
     def _failed_after_write(
