@@ -55,6 +55,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -78,15 +79,20 @@ from .doc_lock import (
     sweep_stale_temps,
     write_temp,
 )
+from .doc_links import FINGERPRINT_RE
 from .document_store import (
+    ConcurrentExternalEdit,
     DocumentAlreadyExists,
     DocumentNotFound,
     DocumentStore,
     DocumentStoreError,
+    InternalFieldProtected,
     RevisionMismatch,
     StoredDoc,
+    WikiUpdateResult,
     slugify,
 )
+from . import wiki_update as wu
 from .infra_registry import Finding, Registry, load_registry, registry_path_for
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -216,12 +222,47 @@ def decode_text(raw: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+class _FrontmatterDumper(yaml.SafeDumper):
+    """SafeDumper that double-quotes conventions v1.5 §6.5 fingerprints.
+
+    A string scalar that fullmatches :data:`FINGERPRINT_RE`
+    (``sha256:`` + 64 lowercase hex) is emitted with ``style='"'``; every
+    other string is represented exactly as ``SafeDumper`` would. The
+    judgement is on the value's shape only, not on the key it sits under,
+    so it applies to every string scalar in any frontmatter Prismind
+    writes — mapping keys included, wiki or not, inside ``sources`` or
+    not (T-llm-wiki-links-and-lint D11, msg-784 Obj-1-2). Quoting does not
+    change the value read back.
+
+    The representer is registered on this subclass only, never on
+    ``yaml.SafeDumper``, so other YAML output in the process is unchanged
+    (tests/test_filesystem_document_store.py::TestFingerprintQuoting::
+    test_plain_safe_dump_is_not_affected).
+    """
+
+
+def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    if FINGERPRINT_RE.fullmatch(data):
+        return dumper.represent_scalar(
+            "tag:yaml.org,2002:str", data, style='"'
+        )
+    return yaml.SafeDumper.represent_str(dumper, data)
+
+
+_FrontmatterDumper.add_representer(str, _represent_str)
+
+
 def render_frontmatter(frontmatter: dict[str, Any], body: str) -> str:
-    """Inverse of :func:`parse_frontmatter`."""
+    """Inverse of :func:`parse_frontmatter`.
+
+    Fingerprints are double-quoted, as conventions v1.5 §6.5 asks; see
+    :class:`_FrontmatterDumper`.
+    """
     if not frontmatter:
         return body
-    dumped = yaml.safe_dump(
+    dumped = yaml.dump(
         frontmatter,
+        Dumper=_FrontmatterDumper,
         allow_unicode=True,
         sort_keys=False,
         default_flow_style=False,
@@ -706,6 +747,10 @@ class FilesystemDocumentStore(DocumentStore):
         canonical_twin = self._docs_dir(repo, CANONICAL) / relative
 
         frontmatter = dict(frontmatter or {})
+        for field_name in wu.INTERNAL_FIELDS:
+            if field_name in frontmatter:
+                # A new document has no stored value to repeat (msg-871 R7).
+                raise InternalFieldProtected(name, field_name, "set")
         frontmatter.setdefault("title", name)
         if "id" not in frontmatter:
             product = str(frontmatter.get("product") or repo)
@@ -716,6 +761,7 @@ class FilesystemDocumentStore(DocumentStore):
         data = render_frontmatter(
             frontmatter, self._for_disk(repo, content)
         ).encode("utf-8")
+        self._check_rendered_internal_fields(name, frontmatter, data)
 
         with doc_lock(path):
             if path.exists() or canonical_twin.exists():
@@ -799,38 +845,9 @@ class FilesystemDocumentStore(DocumentStore):
                 )
 
         with doc_lock(target), contextlib.ExitStack() as held:
-            if target.exists():
-                current = target
-            elif source_is_canonical and source.exists():
-                # The id resolved to canonical, but the walk that resolved it
-                # may have run while a move of the working copy was between
-                # paths and missed it. Take the id lock -- after the path
-                # lock, per the order rule in doc_lock -- and hold it until
-                # the publish: every move of this document holds it across
-                # its link and unlink, so the walk below sees each move
-                # either not started or finished, a first move from this
-                # path or a later one between two other paths alike. If a
-                # working copy exists elsewhere, writing here would
-                # duplicate it, conditional or not: a caller may pass the
-                # revision of a working copy whose bytes equal the
-                # canonical ones (pinned by tests/
-                # test_filesystem_document_store.py::TestConditionalWrite::
-                # test_write_resolved_to_canonical_during_move_is_not_found
-                # and ::TestSecondMove).
-                held.enter_context(id_lock(doc_id))
-                if self._index(refresh=True).get(doc_id) != source:
-                    raise DocumentNotFound(doc_id)
-                current = source
-            else:
-                raise DocumentNotFound(doc_id)
-
-            try:
-                current_raw = read_bytes(current)
-            except FileNotFoundError:
-                raise DocumentNotFound(doc_id) from None
-            self._check_identity(doc_id, current, current_raw)
-            if current is target:
-                self._check_writable(target)
+            current, current_raw = self._enter_write(
+                held, doc_id, source, target, source_is_canonical
+            )
             current_revision = revision_of(current_raw)
             if (
                 expected_revision is not None
@@ -840,11 +857,14 @@ class FilesystemDocumentStore(DocumentStore):
 
             current_fm, current_body = parse_frontmatter(decode_text(current_raw))
             if frontmatter is None:
-                new_fm = current_fm
+                new_fm = dict(current_fm)
             else:
-                new_fm = dict(frontmatter)
+                new_fm = self._guard_internal_fields(
+                    doc_id, dict(frontmatter), current_fm
+                )
                 if "id" not in new_fm and current_fm.get("id") is not None:
                     new_fm = {"id": current_fm["id"], **new_fm}
+            sealed_before = self._materialize(new_fm, current_raw, current_revision)
             if content is None:
                 new_body = current_body
             else:
@@ -853,6 +873,7 @@ class FilesystemDocumentStore(DocumentStore):
                 )
             data = render_frontmatter(new_fm, new_body).encode("utf-8")
             self._check_replacement_id(doc_id, repo, target, data)
+            self._check_rendered_internal_fields(doc_id, new_fm, data)
 
             if source_is_canonical and current is source:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -861,12 +882,296 @@ class FilesystemDocumentStore(DocumentStore):
                 )
 
             self._publish(
-                doc_id, target, current, current_raw, expected_revision, data
+                doc_id, target, current, current_raw, expected_revision, data,
+                require_same_bytes=sealed_before,
             )
             if current is not target:
                 self._index_cache = None
 
         return revision_of(data)
+
+    def _enter_write(
+        self,
+        held: contextlib.ExitStack,
+        doc_id: str,
+        source: Path,
+        target: Path,
+        source_is_canonical: bool,
+    ) -> tuple[Path, bytes]:
+        """Under ``target``'s lock: pick the file to read, read it once.
+
+        Shared by :meth:`write` and :meth:`apply_wiki_update`, so both see
+        the same document the same way (the canonical-during-move rule, the
+        identity and writability checks). Returns ``(current, raw)``.
+        """
+        if target.exists():
+            current = target
+        elif source_is_canonical and source.exists():
+            # The id resolved to canonical, but the walk that resolved it
+            # may have run while a move of the working copy was between
+            # paths and missed it. Take the id lock -- after the path
+            # lock, per the order rule in doc_lock -- and hold it until
+            # the publish: every move of this document holds it across
+            # its link and unlink, so the walk below sees each move
+            # either not started or finished, a first move from this
+            # path or a later one between two other paths alike. If a
+            # working copy exists elsewhere, writing here would
+            # duplicate it, conditional or not: a caller may pass the
+            # revision of a working copy whose bytes equal the
+            # canonical ones (pinned by tests/
+            # test_filesystem_document_store.py::TestConditionalWrite::
+            # test_write_resolved_to_canonical_during_move_is_not_found
+            # and ::TestSecondMove).
+            held.enter_context(id_lock(doc_id))
+            if self._index(refresh=True).get(doc_id) != source:
+                raise DocumentNotFound(doc_id)
+            current = source
+        else:
+            raise DocumentNotFound(doc_id)
+
+        try:
+            current_raw = read_bytes(current)
+        except FileNotFoundError:
+            raise DocumentNotFound(doc_id) from None
+        self._check_identity(doc_id, current, current_raw)
+        if current is target:
+            self._check_writable(target)
+        return current, current_raw
+
+    # ------------------------------------------------------------------
+    # Prismind-only fields and update_wiki_page (thread
+    # T-prismind-idempotent-atomic-update; PR-A: not published as a tool)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _guard_internal_fields(
+        doc_id: str, new_fm: dict[str, Any], current_fm: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Keep ``sources`` / ``ingested`` / ``prismind_idempotency`` as stored.
+
+        A field the caller omits keeps its stored value. A field the caller
+        sends must be stored already and equal it type-strictly
+        (:func:`wiki_update.strict_equal`), and the stored value is what is
+        written, never the caller's. Anything else raises
+        :class:`InternalFieldProtected` (msg-869 §5, msg-871 R7; pinned by
+        ``tests/test_wiki_update.py::TestNormalSaveKeepsInternalFields``).
+        """
+        for name in wu.INTERNAL_FIELDS:
+            if name in new_fm:
+                if name not in current_fm:
+                    raise InternalFieldProtected(doc_id, name, "set")
+                if not wu.strict_equal(new_fm[name], current_fm[name]):
+                    raise InternalFieldProtected(doc_id, name, "changed")
+                new_fm[name] = current_fm[name]
+            elif name in current_fm:
+                new_fm[name] = current_fm[name]
+        return new_fm
+
+    @staticmethod
+    def _check_rendered_internal_fields(
+        doc_id: str, frontmatter: dict[str, Any], data: bytes
+    ) -> None:
+        """Refuse bytes whose internal fields differ from ``frontmatter``'s.
+
+        With an empty frontmatter a body that starts with a frontmatter
+        block becomes the frontmatter; this keeps such a body from setting
+        an internal field. Only that case is checked, without a second
+        render (PR #68 gate round 1, advisory 5; pinned by ``tests/test_wiki_update.py::
+        TestNormalSaveKeepsInternalFields::test_body_cannot_inject_internal_fields``).
+        """
+        if frontmatter:
+            # render_frontmatter writes a non-empty frontmatter first, so the
+            # body cannot become the frontmatter.
+            return
+        actual, _ = parse_frontmatter(decode_text(data))
+        for name in wu.INTERNAL_FIELDS:
+            if name in actual:
+                raise InternalFieldProtected(doc_id, name, "set through the body")
+
+    @staticmethod
+    def _require_yaml_round_trip(idempotency_key: str, sources_upsert: Any) -> None:
+        """Decision 2: refuse values the frontmatter cannot store exactly.
+
+        The key becomes a mapping key of the record and the upsert items
+        become ``sources``; a value YAML normalises on the way back (U+0085
+        NEXT LINE is read as a space) would make an identical resend miss
+        its record. Checked before the document is read, by rendering and
+        parsing a probe with the same renderer (PR #68 gate round 1,
+        finding 1; pinned by ``tests/test_wiki_update.py::
+        TestInputEncoding::test_non_round_tripping_values_are_refused``).
+        """
+        probe: dict[str, Any] = {"records": {idempotency_key: idempotency_key}}
+        if sources_upsert is not wu.MISSING:
+            probe["sources"] = sources_upsert
+        back, _ = parse_frontmatter(render_frontmatter(probe, ""))
+        if not wu.strict_equal(back, probe):
+            raise wu.WikiUpdateInputError(
+                "idempotency_key or sources_upsert holds text the document "
+                "frontmatter cannot store unchanged (e.g. U+0085)"
+            )
+
+    @staticmethod
+    def _materialize(
+        frontmatter: dict[str, Any], first_raw: bytes, revision: str
+    ) -> bool:
+        """Materialise a ``current`` record in place; True if there was one.
+
+        Every managed save that changes bytes calls this with the bytes it
+        read first under the lock (msg-871 R4).
+        """
+        if not wu.has_current_record(frontmatter):
+            return False
+        frontmatter[wu.IDEMPOTENCY_FIELD] = wu.materialize_records(
+            frontmatter[wu.IDEMPOTENCY_FIELD], first_raw, revision
+        )
+        return True
+
+    def apply_wiki_update(
+        self,
+        doc_id: str,
+        *,
+        expected_revision: Any,
+        idempotency_key: Any,
+        content: Any = wu.MISSING,
+        sources_upsert: Any = wu.MISSING,
+        expect_no_prior_producer_write: Any = wu.MISSING,
+        now: Optional[Any] = None,
+    ) -> WikiUpdateResult:
+        """Decisions 2-6 of ``update_wiki_page``, in one write under the lock.
+
+        Order (msg-867, fixed): 2 input -> 3 idempotency record (same
+        fingerprint: ``already_applied``; different: ``idempotency_conflict``)
+        -> 4 ``expect_no_prior_producer_write`` (only when it is ``True``,
+        msg-871 R6) -> 5 ``expected_revision`` -> 6 apply. Decision 1
+        (authorisation) is the caller's and comes before this.
+        ``prior_producer_write_exists`` and ``revision_mismatch`` are only
+        returned after decision 3 found the key not applied (pinned by
+        ``tests/test_wiki_update.py::TestDecisionOrder``).
+
+        Decisions 3-5 and the new body, ``sources``, ``ingested`` and the
+        record are settled from one read under ``target``'s lock and
+        published with one ``os.replace``; the record is part of the same
+        bytes, so the file is either unchanged or carries all of it
+        (``tests/test_wiki_update.py::TestInterruption``). The
+        new record is ``current`` and sealed; an older ``current`` record is
+        materialised from the bytes read first (msg-873 R4''). An omitted
+        ``content`` keeps the body and ``ingested``.
+
+        Raises :class:`wiki_update.WikiUpdateInputError` (decision 2,
+        before any read), :class:`wiki_update.SealRenderInvariantError`
+        (nothing written), and the errors :meth:`write` raises.
+        """
+        fingerprint = wu.validate_request(
+            doc_id=doc_id,
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            content=content,
+            sources_upsert=sources_upsert,
+            expect_no_prior_producer_write=expect_no_prior_producer_write,
+        )
+        self._require_yaml_round_trip(idempotency_key, sources_upsert)
+
+        source = self._resolve_path(doc_id)
+        repo = self._repo_of_path(source)
+        source_is_canonical = self._tier_of(source) == CANONICAL
+        target = self._working_twin(repo, source) if source_is_canonical else source
+
+        with doc_lock(target), contextlib.ExitStack() as held:
+            current, current_raw = self._enter_write(
+                held, doc_id, source, target, source_is_canonical
+            )
+            current_revision = revision_of(current_raw)
+            current_fm, current_body = parse_frontmatter(decode_text(current_raw))
+            records = current_fm.get(wu.IDEMPOTENCY_FIELD)
+            if records is None:
+                records = {}
+            if not isinstance(records, dict):
+                raise DocumentStoreError(
+                    f"Document '{doc_id}': '{wu.IDEMPOTENCY_FIELD}' is not a "
+                    "mapping; refusing to judge idempotency from it"
+                )
+
+            # 3. the record of this key
+            record = next(
+                (
+                    v for k, v in records.items()
+                    if isinstance(k, str) and k == idempotency_key
+                ),
+                wu.MISSING,
+            )
+            if record is not wu.MISSING:
+                if not (isinstance(record, dict) and record.get("fp") == fingerprint):
+                    return WikiUpdateResult(status="idempotency_conflict")
+                applied = record.get("applied_revision")
+                if applied == wu.CURRENT and wu.seal_matches(current_raw, record):
+                    return WikiUpdateResult(
+                        status="already_applied", revision=current_revision
+                    )
+                if (
+                    isinstance(applied, str)
+                    and applied not in (wu.CURRENT, wu.UNKNOWN)
+                ):
+                    return WikiUpdateResult(status="already_applied", revision=applied)
+                return WikiUpdateResult(
+                    status="already_applied",
+                    revision=None,
+                    applied_revision_status=wu.UNKNOWN_AFTER_UNMANAGED_EDIT,
+                )
+
+            # 4. first producer write expected
+            if expect_no_prior_producer_write is True and records:
+                return WikiUpdateResult(status="prior_producer_write_exists")
+
+            # 5. revision
+            if current_revision != expected_revision:
+                return WikiUpdateResult(
+                    status="revision_mismatch", current_revision=current_revision
+                )
+
+            # 6. apply
+            new_fm = dict(current_fm)
+            self._materialize(new_fm, current_raw, current_revision)
+            if sources_upsert is not wu.MISSING:
+                try:
+                    new_fm["sources"] = wu.merge_sources(
+                        current_fm.get("sources"), sources_upsert
+                    )
+                except wu.WikiUpdateInputError as e:
+                    raise DocumentStoreError(f"Document '{doc_id}': {e}") from None
+            if content is not wu.MISSING:
+                new_body = self._for_disk(repo, content)
+                stamp = now if now is not None else datetime.now(timezone.utc)
+                new_fm["ingested"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                new_body = current_body
+            pad = wu.new_seal_pad()
+            new_records = dict(new_fm.get(wu.IDEMPOTENCY_FIELD) or {})
+            new_records[idempotency_key] = {
+                "fp": fingerprint,
+                "applied_revision": wu.CURRENT,
+                "seal_pad": pad,
+                "seal": pad,
+            }
+            new_fm[wu.IDEMPOTENCY_FIELD] = new_records
+            data = wu.seal_text(render_frontmatter(new_fm, new_body), pad).encode(
+                "utf-8"
+            )
+            self._check_replacement_id(doc_id, repo, target, data)
+
+            if source_is_canonical and current is source:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self._publish(
+                    doc_id, target, current, current_raw, expected_revision, data
+                )
+            except RevisionMismatch as e:
+                return WikiUpdateResult(
+                    status="revision_mismatch", current_revision=e.current_revision
+                )
+            if current is not target:
+                self._index_cache = None
+
+        return WikiUpdateResult(status="applied", revision=revision_of(data))
 
     def _check_replacement_id(
         self, doc_id: str, repo: str, target: Path, data: bytes
@@ -900,6 +1205,8 @@ class FilesystemDocumentStore(DocumentStore):
         current_raw: bytes,
         expected_revision: Optional[str],
         data: bytes,
+        *,
+        require_same_bytes: bool = False,
     ) -> None:
         """Prepare ``data`` in a temp file, recheck, and replace ``target``.
 
@@ -920,7 +1227,8 @@ class FilesystemDocumentStore(DocumentStore):
         )
         try:
             self._recheck(
-                doc_id, target, current, current_raw, expected_revision, tmp
+                doc_id, target, current, current_raw, expected_revision, tmp,
+                require_same_bytes=require_same_bytes,
             )
             replace_file(tmp, target)
         except BaseException:
@@ -965,6 +1273,8 @@ class FilesystemDocumentStore(DocumentStore):
         current_raw: bytes,
         expected_revision: Optional[str],
         tmp: Path,
+        *,
+        require_same_bytes: bool = False,
     ) -> None:
         """Last look before ``os.replace``, still inside the lock.
 
@@ -984,6 +1294,16 @@ class FilesystemDocumentStore(DocumentStore):
         copied its settings. Either way, settings that differ from ``tmp``'s
         now are refused with ``PermissionError``
         (:meth:`_require_same_access`).
+
+        ``require_same_bytes`` makes an unconditional write compare too:
+        bytes that differ from the first read raise
+        :class:`ConcurrentExternalEdit`. It is set when the document carries
+        a ``current`` idempotency record, whose materialisation was computed
+        from the first read (thread T-prismind-idempotent-atomic-update,
+        msg-875 R4'''; pinned by ``tests/test_wiki_update.py::
+        TestConcurrentExternalEdit``). Only a difference this read observes
+        counts: an A -> B -> A change, or a change after this read, is not
+        caught (guarantee 3).
         """
         if current is not target:
             try:
@@ -993,10 +1313,13 @@ class FilesystemDocumentStore(DocumentStore):
             if twin_raw is not None:
                 self._check_identity(doc_id, target, twin_raw)
                 self._check_writable(target)
-                if expected_revision is not None and twin_raw != current_raw:
-                    raise RevisionMismatch(
-                        doc_id, expected_revision, revision_of(twin_raw)
-                    )
+                if twin_raw != current_raw:
+                    if expected_revision is not None:
+                        raise RevisionMismatch(
+                            doc_id, expected_revision, revision_of(twin_raw)
+                        )
+                    if require_same_bytes:
+                        raise ConcurrentExternalEdit(doc_id)
                 self._require_same_access(target, tmp, "working copy")
                 return
         try:
@@ -1004,8 +1327,13 @@ class FilesystemDocumentStore(DocumentStore):
         except FileNotFoundError:
             raise DocumentNotFound(doc_id) from None
         self._check_identity(doc_id, current, again)
-        if expected_revision is not None and again != current_raw:
-            raise RevisionMismatch(doc_id, expected_revision, revision_of(again))
+        if again != current_raw:
+            if expected_revision is not None:
+                raise RevisionMismatch(
+                    doc_id, expected_revision, revision_of(again)
+                )
+            if require_same_bytes:
+                raise ConcurrentExternalEdit(doc_id)
         if current is target:
             # Its access settings may have changed since tmp copied them
             # (PR #60 gate round 3, finding 1).
@@ -1375,12 +1703,16 @@ class FilesystemDocumentStore(DocumentStore):
             self._check_writable(path)
             frontmatter, body = parse_frontmatter(decode_text(raw))
             frontmatter["status"] = "archived"
+            sealed_before = self._materialize(frontmatter, raw, revision_of(raw))
             data = render_frontmatter(frontmatter, body).encode("utf-8")
             # The same procedure as write, final recheck included (PR #60
             # gate round 3, finding 2; pinned by tests/
             # test_filesystem_document_store.py::TestReusedPath::
             # test_b_replacing_a_before_the_archive_recheck_is_refused).
-            self._publish(doc_id, path, path, raw, None, data)
+            self._publish(
+                doc_id, path, path, raw, None, data,
+                require_same_bytes=sealed_before,
+            )
 
     def scan(self, project_id: Optional[str] = None) -> list[StoredDoc]:
         """Every document in both tiers, working shadowing canonical."""
