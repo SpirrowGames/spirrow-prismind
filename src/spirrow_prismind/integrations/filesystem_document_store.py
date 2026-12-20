@@ -1052,14 +1052,15 @@ class FilesystemDocumentStore(DocumentStore):
         ``tests/test_wiki_update.py::TestDecisionOrder`` and
         ``tests/test_wiki_update.py::TestPriorSources``).
 
-        Decisions 3-5 and the new body, ``sources``, ``ingested`` and the
-        record are settled from one read under ``target``'s lock and
+        Decisions 3-5 and the new body, ``sources`` (with its per-item
+        ``ingested``) and the record are settled from one read under ``target``'s lock and
         published with one ``os.replace``; the record is part of the same
         bytes, so the file is either unchanged or carries all of it
         (``tests/test_wiki_update.py::TestInterruption``). The
         new record is ``current`` and sealed; an older ``current`` record is
         materialised from the bytes read first (msg-873 R4''). An omitted
-        ``content`` keeps the body and ``ingested``.
+        ``content`` keeps the body and the ``ingested`` of each item already
+        on the page (:func:`wiki_update.merge_sources`).
 
         Raises :class:`wiki_update.WikiUpdateInputError` (decision 2,
         before any read), :class:`wiki_update.SealRenderInvariantError`
@@ -1139,19 +1140,24 @@ class FilesystemDocumentStore(DocumentStore):
                 )
 
             # 6. apply
+            # ``ingested`` is per ``sources`` item (msg-1031 §2, msg-1034);
+            # the top-level ``ingested`` is no longer written, and a value a
+            # page already has stays as it is (msg-1036 B1/B3).
             new_fm = dict(current_fm)
             self._materialize(new_fm, current_raw, current_revision)
             if sources_upsert is not wu.MISSING:
+                stamp = now if now is not None else datetime.now(timezone.utc)
                 try:
                     new_fm["sources"] = wu.merge_sources(
-                        current_fm.get("sources"), sources_upsert
+                        current_fm.get("sources"),
+                        sources_upsert,
+                        ingested=stamp.strftime(wu.INGESTED_DATE_FORMAT),
+                        content_sent=content is not wu.MISSING,
                     )
                 except wu.WikiUpdateInputError as e:
                     raise DocumentStoreError(f"Document '{doc_id}': {e}") from None
             if content is not wu.MISSING:
                 new_body = self._for_disk(repo, content)
-                stamp = now if now is not None else datetime.now(timezone.utc)
-                new_fm["ingested"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
             else:
                 new_body = current_body
             pad = wu.new_seal_pad()

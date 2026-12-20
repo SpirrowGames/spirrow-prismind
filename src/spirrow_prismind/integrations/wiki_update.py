@@ -35,6 +35,8 @@ from .doc_links import FINGERPRINT_RE, duplicate_source_keys
 __all__ = [
     "IDEMPOTENCY_FIELD",
     "INTERNAL_FIELDS",
+    "INGESTED_FIELD",
+    "INGESTED_DATE_FORMAT",
     "CURRENT",
     "UNKNOWN",
     "MISSING",
@@ -58,6 +60,11 @@ IDEMPOTENCY_FIELD = "prismind_idempotency"
 # 守る」). A normal save keeps them as they are; only update_wiki_page changes
 # them.
 INTERNAL_FIELDS: tuple[str, ...] = ("sources", "ingested", IDEMPOTENCY_FIELD)
+
+# The per-item field of ``sources`` that only Prismind sets (msg-1031 §2).
+INGESTED_FIELD = "ingested"
+# Its form: the UTC date, ``YYYY-MM-DD`` (msg-1034 「その日の日付」).
+INGESTED_DATE_FORMAT = "%Y-%m-%d"
 
 CURRENT = "current"
 UNKNOWN = "unknown"
@@ -219,7 +226,8 @@ def validate_request(
     never read as "delete the body" (msg-867). Each ``sources_upsert`` item
     is checked for its shape: a known ``kind`` and that kind's fields as
     strings, and ``key`` unique within the upsert (:func:`_source_refs`).
-    The key length is not limited (msg-873 Obj-2-6).
+    The key length is not limited (msg-873 Obj-2-6). An item that carries
+    ``ingested`` is refused (msg-1034).
     """
     if not _non_empty_str(doc_id):
         raise WikiUpdateInputError("doc_id must be a non-empty string")
@@ -248,6 +256,13 @@ def validate_request(
             if item.get("kind") not in _SOURCE_KINDS:
                 raise WikiUpdateInputError(
                     f"sources_upsert[{i}].kind must be one of {list(_SOURCE_KINDS)}"
+                )
+            if INGESTED_FIELD in item:
+                # Prismind alone sets ``ingested`` (msg-867, msg-1034); the
+                # key is refused whatever its value, ``null`` included.
+                raise WikiUpdateInputError(
+                    f"sources_upsert[{i}].{INGESTED_FIELD} is set by Prismind; "
+                    "do not send it"
                 )
         skipped = _source_refs(sources_upsert)
         if skipped:
@@ -322,11 +337,26 @@ def request_fingerprint(
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def merge_sources(existing: Any, upsert: list[dict[str, Any]]) -> list[Any]:
+def merge_sources(
+    existing: Any,
+    upsert: list[dict[str, Any]],
+    *,
+    ingested: str,
+    content_sent: bool,
+) -> list[Any]:
     """Replace the item with the same ``key`` or append; others untouched.
 
     ``existing`` absent (``None``) starts an empty list. Where the page
     already repeats a key, the first occurrence is replaced.
+
+    ``ingested`` is per item (msg-1031 §2, design msg-1034 as revised by
+    msg-1036, go msg-1037). An appended item gets ``ingested`` whether or
+    not ``content`` was sent. A replaced item gets ``ingested`` when
+    ``content_sent``; otherwise it keeps the replaced item's ``ingested``,
+    and stays without one if it had none. Items not in ``upsert`` are not
+    touched. The caller never sends ``ingested`` itself
+    (:func:`validate_request` refuses it). Pinned by
+    ``tests/test_wiki_update.py::TestPerItemIngested``.
     """
     if existing is None:
         merged: list[Any] = []
@@ -337,12 +367,18 @@ def merge_sources(existing: Any, upsert: list[dict[str, Any]]) -> list[Any]:
             "the page's sources is not a list; it cannot be upserted into"
         )
     for item in upsert:
+        new_item = dict(item)
         for i, old in enumerate(merged):
             if isinstance(old, dict) and strict_equal(old.get("key"), item["key"]):
-                merged[i] = dict(item)
+                if content_sent:
+                    new_item[INGESTED_FIELD] = ingested
+                elif INGESTED_FIELD in old:
+                    new_item[INGESTED_FIELD] = old[INGESTED_FIELD]
+                merged[i] = new_item
                 break
         else:
-            merged.append(dict(item))
+            new_item[INGESTED_FIELD] = ingested
+            merged.append(new_item)
     return merged
 
 
