@@ -1042,11 +1042,15 @@ class FilesystemDocumentStore(DocumentStore):
         Order (msg-867, fixed): 2 input -> 3 idempotency record (same
         fingerprint: ``already_applied``; different: ``idempotency_conflict``)
         -> 4 ``expect_no_prior_producer_write`` (only when it is ``True``,
-        msg-871 R6) -> 5 ``expected_revision`` -> 6 apply. Decision 1
+        msg-871 R6): producer records -> ``prior_producer_write_exists``,
+        else non-empty ``sources`` -> ``prior_sources_exist`` (msg-969
+        R3-a) -> 5 ``expected_revision`` -> 6 apply. Decision 1
         (authorisation) is the caller's and comes before this.
-        ``prior_producer_write_exists`` and ``revision_mismatch`` are only
-        returned after decision 3 found the key not applied (pinned by
-        ``tests/test_wiki_update.py::TestDecisionOrder``).
+        ``prior_producer_write_exists``, ``prior_sources_exist`` and
+        ``revision_mismatch`` are only returned after decision 3 found the
+        key not applied (pinned by
+        ``tests/test_wiki_update.py::TestDecisionOrder`` and
+        ``tests/test_wiki_update.py::TestPriorSources``).
 
         Decisions 3-5 and the new body, ``sources``, ``ingested`` and the
         record are settled from one read under ``target``'s lock and
@@ -1118,9 +1122,15 @@ class FilesystemDocumentStore(DocumentStore):
                     applied_revision_status=wu.UNKNOWN_AFTER_UNMANAGED_EDIT,
                 )
 
-            # 4. first producer write expected
-            if expect_no_prior_producer_write is True and records:
-                return WikiUpdateResult(status="prior_producer_write_exists")
+            # 4. first producer write expected. The flag's activation
+            # condition is PR #68's (``is True``) and R3-a does not change
+            # it; inside it, prior producer history comes first, then
+            # non-empty ``sources`` (msg-969 R3-a, msg-1001 A1/A3).
+            if expect_no_prior_producer_write is True:
+                if records:
+                    return WikiUpdateResult(status="prior_producer_write_exists")
+                if wu.sources_present(current_fm):
+                    return WikiUpdateResult(status="prior_sources_exist")
 
             # 5. revision
             if current_revision != expected_revision:

@@ -433,6 +433,26 @@ def seal_matches(raw: bytes, record: Any) -> bool:
 # ----------------------------------------------------------------------
 
 
+def sources_present(frontmatter: dict[str, Any]) -> bool:
+    """Whether ``frontmatter`` counts as having non-empty ``sources`` (R3-a).
+
+    Empty: the key absent, ``None``, or an empty list. Non-empty: a list
+    with at least one element. Any other value (a string, a mapping,
+    ``False``, ``0`` ...) counts as non-empty, so a value that cannot be
+    judged refuses the first write instead of overwriting it (msg-1001
+    A3). Judged by type and length, not truthiness. Pinned by
+    ``tests/test_wiki_update.py::TestPriorSources::test_boundary_values``.
+    """
+    if "sources" not in frontmatter:
+        return False
+    value = frontmatter["sources"]
+    if value is None:
+        return False
+    if isinstance(value, list):
+        return len(value) > 0
+    return True
+
+
 def has_current_record(frontmatter: dict[str, Any]) -> bool:
     records = frontmatter.get(IDEMPOTENCY_FIELD)
     return isinstance(records, dict) and any(

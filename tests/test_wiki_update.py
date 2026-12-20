@@ -1,7 +1,8 @@
 """update_wiki_page core (PR-A), thread T-prismind-idempotent-atomic-update.
 
 The request is msg-867; the design is msg-869 as revised by msg-871, msg-873,
-msg-875 and msg-877 (go: msg-878). Most tests drive the filesystem store
+msg-875 and msg-877 (go: msg-878). R3-a (``prior_sources_exist``) is msg-969,
+designed in msg-999 as revised by msg-1001 (go: msg-1002). Most tests drive the filesystem store
 directly. The tool function is tested for decision 1 with the real
 predicate, and for its argument forwarding and response mapping with the
 imported ``is_producer`` patched in that test only (PR #68 gate round 1,
@@ -237,6 +238,146 @@ class TestDecisionOrder:
         assert r.current_revision == rev
         assert path.read_bytes() == before
         assert _records(path) is None
+
+
+_OTHER_REV = "sha256:" + "f" * 64
+
+
+def _set_sources_unmanaged(store, doc_id, value):
+    """Put ``sources`` on the page by hand, outside every save path.
+
+    Normal saves refuse internal fields, so a page with ``sources`` but no
+    producer record can only come from an unmanaged edit (or a hand-made
+    page). Returns the revision after the edit.
+    """
+    path = store._resolve_path(doc_id)
+    fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+    fm["sources"] = value
+    path.write_bytes(fds.render_frontmatter(fm, body).encode("utf-8"))
+    assert parse_frontmatter(fds.decode_text(path.read_bytes()))[0]["sources"] == value
+    return revision_of(path.read_bytes())
+
+
+class TestPriorSources:
+    """R3-a (msg-969, design msg-999 as revised by msg-1001)."""
+
+    def _producer_page_with_sources(self, store):
+        doc_id, path, rev = _page(store)
+        r = _apply(store, doc_id, rev, "k1", content="a\n", sources_upsert=[THREAD_SRC])
+        assert r.status == "applied"
+        return doc_id, path, r.revision
+
+    @pytest.mark.parametrize("matching_revision", [True, False])
+    def test_history_and_sources(self, store, matching_revision):
+        doc_id, path, rev = self._producer_page_with_sources(store)
+        before = path.read_bytes()
+        r = _apply(store, doc_id, rev if matching_revision else _OTHER_REV, "k2",
+                   content="b\n", expect_no_prior_producer_write=True)
+        assert r.status == "prior_producer_write_exists"
+        assert path.read_bytes() == before
+
+    @pytest.mark.parametrize("matching_revision", [True, False])
+    def test_history_without_sources(self, store, matching_revision):
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert "sources" not in parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        before = path.read_bytes()
+        r = _apply(store, doc_id, r1.revision if matching_revision else _OTHER_REV,
+                   "k2", content="b\n", expect_no_prior_producer_write=True)
+        assert r.status == "prior_producer_write_exists"
+        assert path.read_bytes() == before
+
+    @pytest.mark.parametrize("matching_revision", [True, False])
+    def test_sources_without_history(self, store, matching_revision):
+        """Obj-2-2: decision 4 answers before decision 5 looks at the revision."""
+        doc_id, path, _ = _page(store)
+        rev = _set_sources_unmanaged(store, doc_id, [THREAD_SRC])
+        before = path.read_bytes()
+        r = _apply(store, doc_id, rev if matching_revision else _OTHER_REV, "k1",
+                   content="b\n", sources_upsert=[THREAD_SRC],
+                   expect_no_prior_producer_write=True)
+        assert r.status == "prior_sources_exist"
+        assert r.revision is None
+        assert path.read_bytes() == before
+        assert _records(path) is None
+
+    def test_neither_goes_on_to_decision_5(self, store):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        r = _apply(store, doc_id, _OTHER_REV, "k1", content="b\n",
+                   expect_no_prior_producer_write=True)
+        assert r.status == "revision_mismatch"
+        assert path.read_bytes() == before
+        r = _apply(store, doc_id, rev, "k1", content="b\n",
+                   expect_no_prior_producer_write=True)
+        assert r.status == "applied"
+
+    @pytest.mark.parametrize(
+        "value,refused",
+        [
+            ([], False),
+            (None, False),
+            ([THREAD_SRC], True),
+            (["anything"], True),
+            ("", True),
+            ("s1", True),
+            ({}, True),
+            (False, True),
+            (0, True),
+        ],
+    )
+    def test_boundary_values(self, store, value, refused):
+        doc_id, path, _ = _page(store)
+        rev = _set_sources_unmanaged(store, doc_id, value)
+        before = path.read_bytes()
+        r = _apply(store, doc_id, rev, "k1", content="b\n",
+                   expect_no_prior_producer_write=True)
+        if refused:
+            assert r.status == "prior_sources_exist"
+            assert path.read_bytes() == before
+        else:
+            # goes on to decision 5, which matches, and applies
+            assert r.status == "applied"
+
+    def test_absent_key_goes_on_to_decision_5(self, store):
+        doc_id, path, rev = _page(store)
+        assert "sources" not in parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        r = _apply(store, doc_id, rev, "k1", content="b\n",
+                   expect_no_prior_producer_write=True)
+        assert r.status == "applied"
+
+    @pytest.mark.parametrize("flag", [wu.MISSING, False])
+    def test_flag_absent_or_false_skips_decision_4(self, store, flag):
+        """Obj-2-1: PR #68's activation condition (``is True``) is kept."""
+        doc_id, path, _ = _page(store)
+        rev = _set_sources_unmanaged(store, doc_id, [THREAD_SRC])
+        r = _apply(store, doc_id, rev, "k1", content="b\n",
+                   expect_no_prior_producer_write=flag)
+        assert r.status == "applied"
+
+    def test_resend_is_already_applied_even_with_sources(self, store):
+        """Decision 3 comes before decision 4."""
+        doc_id, path, rev = _page(store)
+        args = dict(content="a\n", sources_upsert=[THREAD_SRC],
+                    expect_no_prior_producer_write=True)
+        first = _apply(store, doc_id, rev, "k1", **args)
+        assert first.status == "applied"
+        assert parse_frontmatter(fds.decode_text(path.read_bytes()))[0]["sources"]
+        before = path.read_bytes()
+        again = _apply(store, doc_id, rev, "k1", **args)
+        assert again.status == "already_applied"
+        assert again.revision == first.revision
+        assert path.read_bytes() == before
+
+    def test_conflict_comes_before_prior_sources(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n", sources_upsert=[THREAD_SRC],
+               expect_no_prior_producer_write=True)
+        before = path.read_bytes()
+        r = _apply(store, doc_id, rev, "k1", content="b\n",
+                   expect_no_prior_producer_write=True)
+        assert r.status == "idempotency_conflict"
+        assert path.read_bytes() == before
 
 
 class TestIdempotency:
@@ -915,6 +1056,8 @@ class TestAuthorizedAdapter:
              {"success": False, "status": "idempotency_conflict"}),
             (WikiUpdateResult("prior_producer_write_exists"),
              {"success": False, "status": "prior_producer_write_exists"}),
+            (WikiUpdateResult("prior_sources_exist"),
+             {"success": False, "status": "prior_sources_exist"}),
             (WikiUpdateResult("revision_mismatch", current_revision="C"),
              {"success": False, "status": "revision_mismatch", "current_revision": "C"}),
         ],
@@ -993,6 +1136,17 @@ class TestAuthorizedAdapter:
         }
         conflict = tools.update_wiki_page({**base, "content": "b\n"})
         assert conflict == {"success": False, "status": "idempotency_conflict"}
+
+    def test_prior_sources_exist_end_to_end(self, monkeypatch, store):
+        doc_id, path, _ = _page(store)
+        rev = _set_sources_unmanaged(store, doc_id, [THREAD_SRC])
+        before = path.read_bytes()
+        out = _producer_tools(monkeypatch, store).update_wiki_page(
+            {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1",
+             "content": "b\n", "expect_no_prior_producer_write": True}
+        )
+        assert out == {"success": False, "status": "prior_sources_exist"}
+        assert path.read_bytes() == before
 
 
 # ----------------------------------------------------------------------
