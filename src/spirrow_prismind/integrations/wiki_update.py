@@ -37,8 +37,8 @@ __all__ = [
     "IDEMPOTENCY_FIELD",
     "INTERNAL_FIELDS",
     "INGESTED_FIELD",
-    "INGESTED_DATE_FORMAT",
     "ingested_date",
+    "utc_clock",
     "CURRENT",
     "UNKNOWN",
     "MISSING",
@@ -65,8 +65,8 @@ INTERNAL_FIELDS: tuple[str, ...] = ("sources", "ingested", IDEMPOTENCY_FIELD)
 
 # The per-item field of ``sources`` that only Prismind sets (msg-1031 §2).
 INGESTED_FIELD = "ingested"
-# Its form: the UTC date, ``YYYY-MM-DD`` (msg-1034 「その日の日付」).
-INGESTED_DATE_FORMAT = "%Y-%m-%d"
+# Its form: the UTC date, ``YYYY-MM-DD`` (msg-1034 「その日の日付」), made by
+# :func:`ingested_date`.
 
 CURRENT = "current"
 UNKNOWN = "unknown"
@@ -339,23 +339,49 @@ def request_fingerprint(
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def ingested_date(now: Any = None) -> str:
-    """The UTC date (``YYYY-MM-DD``) written as a ``sources`` item's ``ingested``.
+def _utc_now() -> datetime:
+    """The production clock (current UTC time). Tests patch this name."""
+    return datetime.now(timezone.utc)
 
-    ``now`` is an injectable clock. ``None`` reads the current UTC time. A
-    timezone-aware ``datetime`` is converted to UTC before the date is
-    taken, so ``2026-12-04 00:30+09:00`` gives ``2026-12-03``. A naive
-    ``datetime`` (no timezone, so no UTC date can be derived) and any
-    non-``datetime`` value raise :class:`ValueError`. Pinned by
+
+def utc_clock(now: Any = None) -> Optional[datetime]:
+    """Check an injected clock and convert it to UTC; ``None`` stays ``None``.
+
+    ``None`` means "use the production clock when the date is needed", so
+    nothing is sampled here. A timezone-aware ``datetime`` is returned in
+    UTC. A naive ``datetime`` (no UTC date can be derived), any
+    non-``datetime`` value, and an aware value whose UTC conversion falls
+    outside ``datetime``'s range raise :class:`ValueError`. Pinned by
     ``tests/test_wiki_update.py::TestIngestedDate``.
     """
     if now is None:
-        return datetime.now(timezone.utc).strftime(INGESTED_DATE_FORMAT)
+        return None
     if not isinstance(now, datetime):
         raise ValueError("now must be a timezone-aware datetime")
     if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
         raise ValueError("now must be timezone-aware; a naive datetime has no UTC date")
-    return now.astimezone(timezone.utc).strftime(INGESTED_DATE_FORMAT)
+    try:
+        return now.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("now is outside the range of a UTC datetime") from None
+
+
+def ingested_date(now: Any = None) -> str:
+    """The UTC date (``YYYY-MM-DD``) written as a ``sources`` item's ``ingested``.
+
+    ``now`` is an injectable clock, checked by :func:`utc_clock`. ``None``
+    samples the production clock (:func:`_utc_now`) at the moment of this
+    call, so the store calls it inside decision 6, under the document
+    lock. A timezone-aware ``datetime`` is converted to UTC before the date
+    is taken, so ``2026-12-04 00:30+09:00`` gives ``2026-12-03``. The date
+    is formatted with :meth:`date.isoformat`, which always zero-pads the
+    year to four digits (year 999 gives ``0999-01-02``). Pinned by
+    ``tests/test_wiki_update.py::TestIngestedDate``.
+    """
+    clock = utc_clock(now)
+    if clock is None:
+        clock = _utc_now()
+    return clock.date().isoformat()
 
 
 def merge_sources(

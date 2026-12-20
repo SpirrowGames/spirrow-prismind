@@ -936,6 +936,46 @@ class TestIngestedDate:
                now=datetime(2026, 12, 4, 0, 30, tzinfo=jst))
         assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-03"
 
+    def test_three_digit_year_is_zero_padded(self):
+        assert wu.ingested_date(datetime(999, 1, 2, tzinfo=timezone.utc)) == "0999-01-02"
+
+    def test_three_digit_year_from_the_default_clock_is_zero_padded(self, monkeypatch):
+        monkeypatch.setattr(wu, "_utc_now", lambda: datetime(999, 1, 2, tzinfo=timezone.utc))
+        assert wu.ingested_date(None) == "0999-01-02"
+
+    def test_utc_conversion_out_of_range_is_refused(self):
+        jst = timezone(timedelta(hours=9))
+        with pytest.raises(ValueError):
+            wu.ingested_date(datetime(1, 1, 1, 0, 30, tzinfo=jst))
+
+    def test_utc_clock_none_samples_nothing(self, monkeypatch):
+        def boom():
+            raise AssertionError("the production clock was sampled")
+        monkeypatch.setattr(wu, "_utc_now", boom)
+        assert wu.utc_clock(None) is None
+
+    def test_default_clock_is_read_under_the_lock(self, store, monkeypatch):
+        """Round 2: a wait for the lock across midnight stamps the new day.
+
+        The production clock reads 23:59:59 UTC until the store has taken
+        the document lock and read the page, then 00:00:01 the next day.
+        The added item must carry the later date.
+        """
+        doc_id, path, rev = _page(store)
+        clock = {"t": datetime(2026, 12, 3, 23, 59, 59, tzinfo=timezone.utc)}
+        monkeypatch.setattr(wu, "_utc_now", lambda: clock["t"])
+        enter = store._enter_write
+
+        def enter_after_midnight(*args, **kwargs):
+            got = enter(*args, **kwargs)
+            clock["t"] = datetime(2026, 12, 4, 0, 0, 1, tzinfo=timezone.utc)
+            return got
+
+        monkeypatch.setattr(store, "_enter_write", enter_after_midnight)
+        r = _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A])
+        assert r.status == "applied"
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-04"
+
     def test_store_refuses_a_naive_now_and_changes_nothing(self, store):
         doc_id, path, rev = _page(store)
         before = path.read_bytes()

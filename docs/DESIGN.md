@@ -1302,7 +1302,7 @@ MCP の口：`get_document` は `document.revision` を返します。`update_do
 - 指紋：`idempotency_key` を除く引数全体を正規化した JSON（`sort_keys`、区切り文字固定、UTF-8）の sha256。送られなかったキーは指紋に含めません。`expected_revision` も含みます。
 - `content` を送らなければ本文は変わりません。`content: null` は入力エラーです。
 - `sources_upsert` は `key` が同じ要素を置き換え、無ければ末尾に足します。要素は `sources` の索引と同じ規則で検証します。
-- `ingested` は `sources` の要素ごとの項目で、Prismind だけが付けます（依頼は msg-1031 §2、設計は msg-1034 を msg-1036 で改訂したもの、go は msg-1037。PR-A3）。値は UTC の日付（`YYYY-MM-DD`）です。時計を注入する場合（`now`）、timezone 付きの `datetime` は UTC に変換してから日付を取り、timezone の無い `datetime` やそれ以外の値は `ValueError` で断ります（`wiki_update.ingested_date`、`tests/test_wiki_update.py::TestIngestedDate`）。`sources_upsert` の要素に `ingested` キーがあれば（`null` を含む）判定 2 の入力エラーで、何も変更しません。
+- `ingested` は `sources` の要素ごとの項目で、Prismind だけが付けます（依頼は msg-1031 §2、設計は msg-1034 を msg-1036 で改訂したもの、go は msg-1037。PR-A3）。値は UTC の日付（`YYYY-MM-DD`、年は常に 4 桁に 0 埋め）です。時計を注入しない場合（`now=None`）、時刻は判定 6 で文書のロックを取ったあとに読みます（ロック待ちで日付をまたいでも、要素を足した日の日付になります）。時計を注入する場合（`now`）、ファイルを読む前に検査し、timezone 付きの `datetime` は UTC に変換してから日付を取り、timezone の無い `datetime`、それ以外の値、UTC に変換すると範囲外になる値は `ValueError` で断ります（`wiki_update.utc_clock` / `wiki_update.ingested_date`、`tests/test_wiki_update.py::TestIngestedDate`）。`sources_upsert` の要素に `ingested` キーがあれば（`null` を含む）判定 2 の入力エラーで、何も変更しません。
 
   | 場合 | その要素の `ingested` |
   |---|---|

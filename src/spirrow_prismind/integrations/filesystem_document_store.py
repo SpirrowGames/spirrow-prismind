@@ -1063,7 +1063,7 @@ class FilesystemDocumentStore(DocumentStore):
 
         Raises :class:`wiki_update.WikiUpdateInputError` (decision 2,
         before any read), :class:`ValueError` for a ``now`` that is not a
-        timezone-aware ``datetime`` (:func:`wiki_update.ingested_date`,
+        timezone-aware ``datetime`` (:func:`wiki_update.utc_clock`,
         before any read), :class:`wiki_update.SealRenderInvariantError`
         (nothing written), and the errors :meth:`write` raises.
         """
@@ -1076,9 +1076,14 @@ class FilesystemDocumentStore(DocumentStore):
             expect_no_prior_producer_write=expect_no_prior_producer_write,
         )
         self._require_yaml_round_trip(idempotency_key, sources_upsert)
-        # The clock is read (and an injected ``now`` checked and converted
-        # to UTC) before any file is read, so a bad ``now`` changes nothing.
-        ingested = wu.ingested_date(now)
+        # An injected ``now`` is checked and converted to UTC before any
+        # file is read, so a bad ``now`` changes nothing. The production
+        # clock (``now=None``) is not sampled here: it is read in decision
+        # 6, under the lock, so a wait for the lock across midnight still
+        # stamps the date the source is added on
+        # (``tests/test_wiki_update.py::TestIngestedDate::
+        # test_default_clock_is_read_under_the_lock``).
+        clock = wu.utc_clock(now)
 
         source = self._resolve_path(doc_id)
         repo = self._repo_of_path(source)
@@ -1154,7 +1159,7 @@ class FilesystemDocumentStore(DocumentStore):
                     new_fm["sources"] = wu.merge_sources(
                         current_fm.get("sources"),
                         sources_upsert,
-                        ingested=ingested,
+                        ingested=wu.ingested_date(clock),
                         content_sent=content is not wu.MISSING,
                     )
                 except wu.WikiUpdateInputError as e:
