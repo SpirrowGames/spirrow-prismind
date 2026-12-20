@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import secrets
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .doc_links import FINGERPRINT_RE, duplicate_source_keys
@@ -35,6 +36,9 @@ from .doc_links import FINGERPRINT_RE, duplicate_source_keys
 __all__ = [
     "IDEMPOTENCY_FIELD",
     "INTERNAL_FIELDS",
+    "INGESTED_FIELD",
+    "ingested_date",
+    "utc_clock",
     "CURRENT",
     "UNKNOWN",
     "MISSING",
@@ -58,6 +62,11 @@ IDEMPOTENCY_FIELD = "prismind_idempotency"
 # 守る」). A normal save keeps them as they are; only update_wiki_page changes
 # them.
 INTERNAL_FIELDS: tuple[str, ...] = ("sources", "ingested", IDEMPOTENCY_FIELD)
+
+# The per-item field of ``sources`` that only Prismind sets (msg-1031 §2).
+INGESTED_FIELD = "ingested"
+# Its form: the UTC date, ``YYYY-MM-DD`` (msg-1034 「その日の日付」), made by
+# :func:`ingested_date`.
 
 CURRENT = "current"
 UNKNOWN = "unknown"
@@ -219,7 +228,8 @@ def validate_request(
     never read as "delete the body" (msg-867). Each ``sources_upsert`` item
     is checked for its shape: a known ``kind`` and that kind's fields as
     strings, and ``key`` unique within the upsert (:func:`_source_refs`).
-    The key length is not limited (msg-873 Obj-2-6).
+    The key length is not limited (msg-873 Obj-2-6). An item that carries
+    ``ingested`` is refused (msg-1034).
     """
     if not _non_empty_str(doc_id):
         raise WikiUpdateInputError("doc_id must be a non-empty string")
@@ -248,6 +258,13 @@ def validate_request(
             if item.get("kind") not in _SOURCE_KINDS:
                 raise WikiUpdateInputError(
                     f"sources_upsert[{i}].kind must be one of {list(_SOURCE_KINDS)}"
+                )
+            if INGESTED_FIELD in item:
+                # Prismind alone sets ``ingested`` (msg-867, msg-1034); the
+                # key is refused whatever its value, ``null`` included.
+                raise WikiUpdateInputError(
+                    f"sources_upsert[{i}].{INGESTED_FIELD} is set by Prismind; "
+                    "do not send it"
                 )
         skipped = _source_refs(sources_upsert)
         if skipped:
@@ -322,11 +339,71 @@ def request_fingerprint(
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def merge_sources(existing: Any, upsert: list[dict[str, Any]]) -> list[Any]:
+def _utc_now() -> datetime:
+    """The production clock (current UTC time). Tests patch this name."""
+    return datetime.now(timezone.utc)
+
+
+def utc_clock(now: Any = None) -> Optional[datetime]:
+    """Check an injected clock and convert it to UTC; ``None`` stays ``None``.
+
+    ``None`` means "use the production clock when the date is needed", so
+    nothing is sampled here. A timezone-aware ``datetime`` is returned in
+    UTC. A naive ``datetime`` (no UTC date can be derived), any
+    non-``datetime`` value, and an aware value whose UTC conversion falls
+    outside ``datetime``'s range raise :class:`ValueError`. Pinned by
+    ``tests/test_wiki_update.py::TestIngestedDate``.
+    """
+    if now is None:
+        return None
+    if not isinstance(now, datetime):
+        raise ValueError("now must be a timezone-aware datetime")
+    if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+        raise ValueError("now must be timezone-aware; a naive datetime has no UTC date")
+    try:
+        return now.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("now is outside the range of a UTC datetime") from None
+
+
+def ingested_date(now: Any = None) -> str:
+    """The UTC date (``YYYY-MM-DD``) written as a ``sources`` item's ``ingested``.
+
+    ``now`` is an injectable clock, checked by :func:`utc_clock`. ``None``
+    samples the production clock (:func:`_utc_now`) at the moment of this
+    call, so the store calls it inside decision 6, under the document
+    lock. A timezone-aware ``datetime`` is converted to UTC before the date
+    is taken, so ``2026-12-04 00:30+09:00`` gives ``2026-12-03``. The date
+    is formatted with :meth:`date.isoformat`, which always zero-pads the
+    year to four digits (year 999 gives ``0999-01-02``). Pinned by
+    ``tests/test_wiki_update.py::TestIngestedDate``.
+    """
+    clock = utc_clock(now)
+    if clock is None:
+        clock = _utc_now()
+    return clock.date().isoformat()
+
+
+def merge_sources(
+    existing: Any,
+    upsert: list[dict[str, Any]],
+    *,
+    ingested: str,
+    content_sent: bool,
+) -> list[Any]:
     """Replace the item with the same ``key`` or append; others untouched.
 
     ``existing`` absent (``None``) starts an empty list. Where the page
     already repeats a key, the first occurrence is replaced.
+
+    ``ingested`` is per item (msg-1031 §2, design msg-1034 as revised by
+    msg-1036, go msg-1037). An appended item gets ``ingested`` whether or
+    not ``content`` was sent. A replaced item gets ``ingested`` when
+    ``content_sent``; otherwise it keeps the replaced item's ``ingested``,
+    and stays without one if it had none. Items not in ``upsert`` are not
+    touched. The caller never sends ``ingested`` itself
+    (:func:`validate_request` refuses it). Pinned by
+    ``tests/test_wiki_update.py::TestPerItemIngested``.
     """
     if existing is None:
         merged: list[Any] = []
@@ -337,12 +414,18 @@ def merge_sources(existing: Any, upsert: list[dict[str, Any]]) -> list[Any]:
             "the page's sources is not a list; it cannot be upserted into"
         )
     for item in upsert:
+        new_item = dict(item)
         for i, old in enumerate(merged):
             if isinstance(old, dict) and strict_equal(old.get("key"), item["key"]):
-                merged[i] = dict(item)
+                if content_sent:
+                    new_item[INGESTED_FIELD] = ingested
+                elif INGESTED_FIELD in old:
+                    new_item[INGESTED_FIELD] = old[INGESTED_FIELD]
+                merged[i] = new_item
                 break
         else:
-            merged.append(dict(item))
+            new_item[INGESTED_FIELD] = ingested
+            merged.append(new_item)
     return merged
 
 

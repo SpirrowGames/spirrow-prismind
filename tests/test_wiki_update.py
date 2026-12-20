@@ -2,7 +2,9 @@
 
 The request is msg-867; the design is msg-869 as revised by msg-871, msg-873,
 msg-875 and msg-877 (go: msg-878). R3-a (``prior_sources_exist``) is msg-969,
-designed in msg-999 as revised by msg-1001 (go: msg-1002). Most tests drive the filesystem store
+designed in msg-999 as revised by msg-1001 (go: msg-1002). Per-item
+``ingested`` (PR-A3) is msg-1031 §2, designed in msg-1034 as revised by
+msg-1036 (go: msg-1037). Most tests drive the filesystem store
 directly. The tool function is tested for decision 1 with the real
 predicate, and for its argument forwarding and response mapping with the
 imported ``is_producer`` patched in that test only (PR #68 gate round 1,
@@ -13,6 +15,7 @@ import ast
 import asyncio
 import re
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -42,6 +45,11 @@ THREAD_SRC = {
     "thread_id": "T-llm-wiki-ingest-and-query",
     "last_msg_id": "msg-10",
 }
+
+
+_D1 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+_D2 = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
+_D3 = datetime(2026, 12, 3, 23, 59, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -417,33 +425,40 @@ class TestIdempotency:
 
 
 class TestContentAndSources:
-    def test_absent_content_keeps_body_and_ingested(self, store):
+    def test_absent_content_keeps_body(self, store):
         doc_id, path, rev = _page(store)
         r1 = _apply(store, doc_id, rev, "k1", content="body\n")
-        ingested = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]["ingested"]
         r2 = _apply(store, doc_id, r1.revision, "k2",
                     sources_upsert=[THREAD_SRC])
         assert r2.status == "applied"
         fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
         assert body == "body\n"
-        assert fm["ingested"] == ingested
-        assert fm["sources"] == [THREAD_SRC]
+        assert [{k: v for k, v in s.items() if k != "ingested"}
+                for s in fm["sources"]] == [THREAD_SRC]
 
-    def test_content_sets_ingested(self, store):
+    def test_content_alone_writes_no_top_level_ingested(self, store):
+        """msg-1034: ``ingested`` is per ``sources`` item, not page-wide."""
         doc_id, path, rev = _page(store)
         _apply(store, doc_id, rev, "k1", content="body\n")
         fm, _ = parse_frontmatter(fds.decode_text(path.read_bytes()))
-        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", fm["ingested"])
+        assert "ingested" not in fm
+        assert "sources" not in fm
 
     def test_upsert_replaces_by_key_and_appends(self, store):
         doc_id, path, rev = _page(store)
         s2 = {"key": "s2", "kind": "knowledge", "id": "kn-1"}
-        r1 = _apply(store, doc_id, rev, "k1", sources_upsert=[THREAD_SRC, s2])
+        r1 = _apply(store, doc_id, rev, "k1", sources_upsert=[THREAD_SRC, s2],
+                    now=_D1)
         changed = {**THREAD_SRC, "last_msg_id": "msg-20"}
         s3 = {"key": "s3", "kind": "knowledge", "id": "kn-2"}
-        _apply(store, doc_id, r1.revision, "k2", sources_upsert=[changed, s3])
+        _apply(store, doc_id, r1.revision, "k2", sources_upsert=[changed, s3],
+               now=_D2)
         fm, _ = parse_frontmatter(fds.decode_text(path.read_bytes()))
-        assert fm["sources"] == [changed, s2, s3]
+        assert fm["sources"] == [
+            {**changed, "ingested": "2026-12-01"},
+            {**s2, "ingested": "2026-12-01"},
+            {**s3, "ingested": "2026-12-02"},
+        ]
 
 
 # ----------------------------------------------------------------------
@@ -768,6 +783,209 @@ class TestConcurrentExternalEdit:
 
 
 # ----------------------------------------------------------------------
+# per-item ingested (PR-A3: msg-1031 §2, msg-1034, msg-1036, go msg-1037)
+# ----------------------------------------------------------------------
+
+_SRC_A = {"key": "a", "kind": "thread", "project": "p", "thread_id": "T-a",
+          "last_msg_id": "msg-1"}
+_SRC_B = {"key": "b", "kind": "thread", "project": "p", "thread_id": "T-b",
+          "last_msg_id": "msg-1"}
+_SRC_C = {"key": "c", "kind": "knowledge", "id": "kn-c"}
+
+
+def _fm(path):
+    return parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+
+
+def _by_key(fm):
+    return {s["key"]: s for s in fm["sources"]}
+
+
+class TestPerItemIngested:
+    def _a_and_b(self, store):
+        """A page with A (ingested 2026-12-01) and B (2026-12-02)."""
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="x\n",
+                    sources_upsert=[_SRC_A], now=_D1)
+        r2 = _apply(store, doc_id, r1.revision, "k2", content="y\n",
+                    sources_upsert=[_SRC_B], now=_D2)
+        items = _by_key(_fm(path))
+        assert items["a"]["ingested"] == "2026-12-01"
+        assert items["b"]["ingested"] == "2026-12-02"
+        return doc_id, path, r2.revision
+
+    def test_content_update_touching_b_restamps_only_b(self, store):
+        doc_id, path, rev = self._a_and_b(store)
+        r = _apply(store, doc_id, rev, "k3", content="z\n",
+                   sources_upsert=[{**_SRC_B, "last_msg_id": "msg-2"}], now=_D3)
+        assert r.status == "applied"
+        items = _by_key(_fm(path))
+        assert items["b"]["ingested"] == "2026-12-03"
+        assert items["b"]["last_msg_id"] == "msg-2"
+        assert items["a"] == {**_SRC_A, "ingested": "2026-12-01"}
+
+    def test_boundary_update_of_b_keeps_its_ingested(self, store):
+        doc_id, path, rev = self._a_and_b(store)
+        r = _apply(store, doc_id, rev, "k3",
+                   sources_upsert=[{**_SRC_B, "last_msg_id": "msg-2"}], now=_D3)
+        assert r.status == "applied"
+        items = _by_key(_fm(path))
+        assert items["b"] == {**_SRC_B, "last_msg_id": "msg-2",
+                              "ingested": "2026-12-02"}
+        assert items["a"] == {**_SRC_A, "ingested": "2026-12-01"}
+
+    @pytest.mark.parametrize("with_content", [True, False])
+    def test_adding_c_stamps_only_c(self, store, with_content):
+        """msg-1036 B2: with and without ``content``."""
+        doc_id, path, rev = self._a_and_b(store)
+        kw = {"content": "z\n"} if with_content else {}
+        r = _apply(store, doc_id, rev, "k3", sources_upsert=[_SRC_C],
+                   now=_D3, **kw)
+        assert r.status == "applied"
+        items = _by_key(_fm(path))
+        assert items["c"] == {**_SRC_C, "ingested": "2026-12-03"}
+        assert items["a"] == {**_SRC_A, "ingested": "2026-12-01"}
+        assert items["b"] == {**_SRC_B, "ingested": "2026-12-02"}
+
+    def test_boundary_update_of_item_without_ingested_leaves_it_absent(self, store):
+        doc_id, path, _ = _page(store)
+        rev = _set_sources_unmanaged(store, doc_id, [dict(_SRC_A)])
+        r = _apply(store, doc_id, rev, "k1",
+                   sources_upsert=[{**_SRC_A, "last_msg_id": "msg-9"}], now=_D3)
+        assert r.status == "applied"
+        assert _fm(path)["sources"] == [{**_SRC_A, "last_msg_id": "msg-9"}]
+
+    def test_no_top_level_ingested_is_written(self, store):
+        doc_id, path, _ = self._a_and_b(store)
+        assert "ingested" not in _fm(path)
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"content": "z\n",
+             "sources_upsert": [{**_SRC_B, "last_msg_id": "msg-2"}]},
+            {"sources_upsert": [_SRC_C]},
+        ],
+    )
+    def test_existing_top_level_ingested_is_kept(self, store, kw):
+        """msg-1036 B3: no migration; the top-level value stays as it is."""
+        doc_id, path, rev = self._a_and_b(store)
+        fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        fm["ingested"] = "2020-01-01T00:00:00Z"
+        path.write_bytes(fds.render_frontmatter(fm, body).encode("utf-8"))
+        rev = revision_of(path.read_bytes())
+        r = _apply(store, doc_id, rev, "k3", now=_D3, **kw)
+        assert r.status == "applied"
+        assert _fm(path)["ingested"] == "2020-01-01T00:00:00Z"
+
+    @pytest.mark.parametrize("value", ["2026-12-01", None])
+    def test_caller_sent_ingested_is_an_input_error(self, store, value):
+        doc_id, path, rev = self._a_and_b(store)
+        before = path.read_bytes()
+        with pytest.raises(wu.WikiUpdateInputError):
+            _apply(store, doc_id, rev, "k3", content="z\n",
+                   sources_upsert=[{**_SRC_C, "ingested": value}])
+        assert path.read_bytes() == before
+
+    def test_resend_on_a_later_day_keeps_ingested(self, store):
+        doc_id, path, rev = _page(store)
+        kw = {"content": "x\n", "sources_upsert": [_SRC_A]}
+        first = _apply(store, doc_id, rev, "k1", now=_D1, **kw)
+        before = path.read_bytes()
+        again = _apply(store, doc_id, rev, "k1", now=_D3, **kw)
+        assert again.status == "already_applied"
+        assert again.revision == first.revision
+        assert path.read_bytes() == before
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-01"
+
+    def test_date_is_utc(self, store):
+        doc_id, path, rev = _page(store)
+        late = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)
+        _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A], now=late)
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-03"
+
+
+class TestIngestedDate:
+    """The injected clock is converted to UTC; naive or non-datetime is refused."""
+
+    def test_aware_offset_crossing_midnight_gives_the_utc_date(self):
+        jst = timezone(timedelta(hours=9))
+        assert wu.ingested_date(datetime(2026, 12, 4, 0, 30, tzinfo=jst)) == "2026-12-03"
+
+    def test_negative_offset_crossing_midnight_gives_the_utc_date(self):
+        pst = timezone(timedelta(hours=-8))
+        assert wu.ingested_date(datetime(2026, 12, 3, 20, 0, tzinfo=pst)) == "2026-12-04"
+
+    def test_none_reads_the_current_utc_date(self):
+        before = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        got = wu.ingested_date(None)
+        after = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        assert got in (before, after)
+
+    @pytest.mark.parametrize(
+        "value", [datetime(2026, 12, 4, 0, 30), "2026-12-04", 0]
+    )
+    def test_naive_or_non_datetime_is_refused(self, value):
+        with pytest.raises(ValueError):
+            wu.ingested_date(value)
+
+    def test_store_persists_the_utc_date_for_an_offset_now(self, store):
+        doc_id, path, rev = _page(store)
+        jst = timezone(timedelta(hours=9))
+        _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A],
+               now=datetime(2026, 12, 4, 0, 30, tzinfo=jst))
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-03"
+
+    def test_three_digit_year_is_zero_padded(self):
+        assert wu.ingested_date(datetime(999, 1, 2, tzinfo=timezone.utc)) == "0999-01-02"
+
+    def test_three_digit_year_from_the_default_clock_is_zero_padded(self, monkeypatch):
+        monkeypatch.setattr(wu, "_utc_now", lambda: datetime(999, 1, 2, tzinfo=timezone.utc))
+        assert wu.ingested_date(None) == "0999-01-02"
+
+    def test_utc_conversion_out_of_range_is_refused(self):
+        jst = timezone(timedelta(hours=9))
+        with pytest.raises(ValueError):
+            wu.ingested_date(datetime(1, 1, 1, 0, 30, tzinfo=jst))
+
+    def test_utc_clock_none_samples_nothing(self, monkeypatch):
+        def boom():
+            raise AssertionError("the production clock was sampled")
+        monkeypatch.setattr(wu, "_utc_now", boom)
+        assert wu.utc_clock(None) is None
+
+    def test_default_clock_is_read_under_the_lock(self, store, monkeypatch):
+        """Round 2: a wait for the lock across midnight stamps the new day.
+
+        The production clock reads 23:59:59 UTC until the store has taken
+        the document lock and read the page, then 00:00:01 the next day.
+        The added item must carry the later date.
+        """
+        doc_id, path, rev = _page(store)
+        clock = {"t": datetime(2026, 12, 3, 23, 59, 59, tzinfo=timezone.utc)}
+        monkeypatch.setattr(wu, "_utc_now", lambda: clock["t"])
+        enter = store._enter_write
+
+        def enter_after_midnight(*args, **kwargs):
+            got = enter(*args, **kwargs)
+            clock["t"] = datetime(2026, 12, 4, 0, 0, 1, tzinfo=timezone.utc)
+            return got
+
+        monkeypatch.setattr(store, "_enter_write", enter_after_midnight)
+        r = _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A])
+        assert r.status == "applied"
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-04"
+
+    def test_store_refuses_a_naive_now_and_changes_nothing(self, store):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        with pytest.raises(ValueError):
+            _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A],
+                   now=datetime(2026, 12, 4, 0, 30))
+        assert path.read_bytes() == before
+
+
+# ----------------------------------------------------------------------
 # internal fields on normal saves (msg-867, msg-871 R7)
 # ----------------------------------------------------------------------
 
@@ -785,8 +1003,23 @@ class TestNormalSaveKeepsInternalFields:
         fm = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
         assert fm["title"] == "New"
         assert fm["sources"] == fm_before["sources"]
-        assert fm["ingested"] == fm_before["ingested"]
         assert fm[wu.IDEMPOTENCY_FIELD]["k1"]["applied_revision"] == r1.revision
+
+    def test_legacy_top_level_ingested_survives_a_normal_save(self, store):
+        """msg-1036 B1: the top-level ``ingested`` stays protected on normal saves.
+
+        PR-A3 stopped writing it, so the page is seeded with a legacy value
+        written straight into the file, then saved through ``store.write``
+        with frontmatter that omits every internal field.
+        """
+        doc_id, path, _ = self._producer_page(store)
+        fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        fm["ingested"] = "2020-01-01T00:00:00Z"
+        path.write_bytes(fds.render_frontmatter(fm, body).encode("utf-8"))
+        store.write(doc_id, None, frontmatter={"type": "wiki", "title": "New"})
+        after = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        assert after["title"] == "New"
+        assert after["ingested"] == "2020-01-01T00:00:00Z"
 
     @pytest.mark.parametrize(
         "name,value",
@@ -828,11 +1061,14 @@ class TestNormalSaveKeepsInternalFields:
         doc_id, path, _ = self._producer_page(store)
         fm = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
         records = fm[wu.IDEMPOTENCY_FIELD]
+        sources = fm["sources"]
         fm["title"] = "Renamed"
         store.write(doc_id, None, frontmatter=fm)
         after = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
         assert after["title"] == "Renamed"
-        assert after["sources"] == [THREAD_SRC]
+        assert after["sources"] == sources
+        assert [{k: v for k, v in x.items() if k != "ingested"}
+                for x in after["sources"]] == [THREAD_SRC]
         # the stored record was kept and materialised, not taken from input
         assert after[wu.IDEMPOTENCY_FIELD]["k1"]["applied_revision"] != wu.CURRENT
         assert after[wu.IDEMPOTENCY_FIELD]["k1"]["fp"] == records["k1"]["fp"]
@@ -1173,7 +1409,7 @@ class TestSourcesUpsertValidation:
             [_K],
             [_T, _K],
             [],
-            [{**_T, "last_msg_id": 5, "ingested": 3, "extra": 1}],
+            [{**_T, "last_msg_id": 5, "extra": 1}],
             [{"key": "", "kind": "thread", "project": "", "thread_id": ""}],
         ],
     )
@@ -1208,6 +1444,10 @@ class TestSourcesUpsertValidation:
             ([{"key": "s1", "kind": "knowledge"}],
              "sources_upsert is malformed: location=sources[0], "
              "reason=bad_field, field=id"),
+            ([{**_T, "ingested": "2026-12-01"}],
+             "sources_upsert[0].ingested is set by Prismind; do not send it"),
+            ([_K, {**_T, "ingested": None}],
+             "sources_upsert[1].ingested is set by Prismind; do not send it"),
             ([{"key": "s1", "kind": "knowledge", "id": 3}],
              "sources_upsert is malformed: location=sources[0], "
              "reason=bad_field, field=id"),

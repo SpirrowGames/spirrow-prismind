@@ -245,7 +245,12 @@ class TestFingerprintQuoting:
         assert f'sha: "{FP_A}"' in lines
         assert f'context_sha: "{FP_B}"' in lines
         fm, _ = parse_frontmatter(text)
-        assert fm["sources"] == sources
+        # Prismind adds ``ingested`` to each added item (PR-A3, msg-1034)
+        assert [
+            {k: v for k, v in item.items() if k != "ingested"}
+            for item in fm["sources"]
+        ] == sources
+        assert all("ingested" in item for item in fm["sources"])
 
 
 class TestRead:

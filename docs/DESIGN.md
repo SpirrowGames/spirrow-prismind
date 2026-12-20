@@ -1300,8 +1300,18 @@ MCP の口：`get_document` は `document.revision` を返します。`update_do
 判定の順序（固定）：1 認可 → 2 入力検証 → 3 同じ `doc_id` と `idempotency_key` の記録の照合（指紋が同じなら `already_applied`、違えば `idempotency_conflict`）→ 4 `expect_no_prior_producer_write` が `true` のときだけ（この発動条件は PR #68 のもので、R3-a でも変えません。`false` を明示した要求と、キーを送らない要求は 4 を飛ばします）、上から順に確かめます：記録が 1 件以上あれば `prior_producer_write_exists`、記録が無く frontmatter に空でない `sources` があれば `prior_sources_exist`（R3-a）→ 5 `expected_revision` が合わなければ `revision_mismatch` → 6 適用して `applied`。`sources` は、キーが無い・`null`・空の list のとき空、要素が 1 つ以上の list のとき空でない、`null` 以外で list でない値（空文字列、空の mapping、`false`、`0` を含みます）は判断できない値として空でない側に倒します（真偽値ではなく型と要素の数で判定します）。`prior_producer_write_exists`・`prior_sources_exist`・`revision_mismatch` は、3 で「このキーはまだ適用されていない」と確かめたあとにしか返らず、どれも何も変更せず冪等記録も残しません。再送も毎回 1 の認可と 2 の入力検証から始まります。失敗した書き込み（`SealRenderInvariantError` を含む）は冪等記録を残さないので、3 はその失敗を適用済みとして扱いません。PR-A の認可（`call_auth.is_producer`）は誰も producer と認めないので、すべての呼び出しが `unauthorized` で終わり、入力検証も store の呼び出しも起きません。
 
 - 指紋：`idempotency_key` を除く引数全体を正規化した JSON（`sort_keys`、区切り文字固定、UTF-8）の sha256。送られなかったキーは指紋に含めません。`expected_revision` も含みます。
-- `content` を送らなければ本文と `ingested` は変わりません。`content: null` は入力エラーです。`ingested` は `content` を適用したときに Prismind が UTC の時刻で付けます。
+- `content` を送らなければ本文は変わりません。`content: null` は入力エラーです。
 - `sources_upsert` は `key` が同じ要素を置き換え、無ければ末尾に足します。要素は `sources` の索引と同じ規則で検証します。
+- `ingested` は `sources` の要素ごとの項目で、Prismind だけが付けます（依頼は msg-1031 §2、設計は msg-1034 を msg-1036 で改訂したもの、go は msg-1037。PR-A3）。値は UTC の日付（`YYYY-MM-DD`、年は常に 4 桁に 0 埋め）です。時計を注入しない場合（`now=None`）、時刻は判定 6 で文書のロックを取ったあとに読みます（ロック待ちで日付をまたいでも、要素を足した日の日付になります）。時計を注入する場合（`now`）、ファイルを読む前に検査し、timezone 付きの `datetime` は UTC に変換してから日付を取り、timezone の無い `datetime`、それ以外の値、UTC に変換すると範囲外になる値は `ValueError` で断ります（`wiki_update.utc_clock` / `wiki_update.ingested_date`、`tests/test_wiki_update.py::TestIngestedDate`）。`sources_upsert` の要素に `ingested` キーがあれば（`null` を含む）判定 2 の入力エラーで、何も変更しません。
+
+  | 場合 | その要素の `ingested` |
+  |---|---|
+  | `sources_upsert` で新しく足した要素（`content` の有無は問わない） | その日の日付を付ける |
+  | `content` を伴う更新で、`sources_upsert` に含まれていた既存の要素 | その日の日付にする |
+  | `content` の無い更新で、`sources_upsert` に含まれていた既存の要素 | 変えない（もともと無ければ無いまま） |
+  | `sources_upsert` に含まれていない要素 | 変えない |
+
+  frontmatter の最上位の `ingested` は `update_wiki_page` が書かなくなりました。すでに値がある文書ではそのまま残します（移行処理はしません）。最上位の `ingested` は、下の内部の項目として通常の保存経路から守る扱いのままです。`ingested` は要求に含まれないので指紋は変わらず、`already_applied` の再送では何も書かないので日付も変わりません（`tests/test_wiki_update.py::TestPerItemIngested`）。
 - filesystem store だけが実装します。Google store は `ConditionalWriteUnsupported` で断ります。
 
 revision の定義は変えません（ファイル全体のバイト列の sha256）。冪等記録は frontmatter の `prismind_idempotency` に `{<key>: {fp, applied_revision}}` の形で置き、判定と本文・`sources`・`ingested`・記録を、既存の lock の中の 1 回の読み取りと 1 回の `os.replace` で確定します。初版では記録を消しません。
