@@ -244,11 +244,10 @@ _OTHER_REV = "sha256:" + "f" * 64
 
 
 def _set_sources_unmanaged(store, doc_id, value):
-    """Put ``sources`` on the page by hand, outside every save path.
+    """Fixture: write ``sources`` straight into the file, bypassing the store.
 
-    Normal saves refuse internal fields, so a page with ``sources`` but no
-    producer record can only come from an unmanaged edit (or a hand-made
-    page). Returns the revision after the edit.
+    This gives a page that has ``sources`` but no producer record, without
+    going through any save path. Returns the revision after the edit.
     """
     path = store._resolve_path(doc_id)
     fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
