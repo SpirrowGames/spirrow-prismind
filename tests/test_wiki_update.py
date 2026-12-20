@@ -8,6 +8,7 @@ imported ``is_producer`` patched in that test only (PR #68 gate round 1,
 finding 3). The tool is not published on any transport in PR-A.
 """
 
+import ast
 import asyncio
 import re
 import threading
@@ -992,3 +993,103 @@ class TestAuthorizedAdapter:
         }
         conflict = tools.update_wiki_page({**base, "content": "b\n"})
         assert conflict == {"success": False, "status": "idempotency_conflict"}
+
+
+# ----------------------------------------------------------------------
+# sources_upsert shape checks, kept private to wiki_update
+# ----------------------------------------------------------------------
+
+_T = {"key": "s1", "kind": "thread", "project": "p", "thread_id": "T-a"}
+_K = {"key": "s2", "kind": "knowledge", "id": "k-1"}
+
+
+class TestSourcesUpsertValidation:
+    """The checks #68 ran through doc_links.SOURCE_KINDS / source_refs.
+
+    #66 (ruling A) withdrew those public names with the R1 search; the
+    main -> develop merge moved the write-side checks into wiki_update
+    (thread T-prismind-memory-server-url-hits-mcp-proxy msg-927). The
+    expected results below were captured from validate_request on develop
+    6e6e61b, before the move, so the move changes no outcome.
+    """
+
+    @pytest.mark.parametrize(
+        "upsert",
+        [
+            [_T],
+            [_K],
+            [_T, _K],
+            [],
+            [{**_T, "last_msg_id": 5, "ingested": 3, "extra": 1}],
+            [{"key": "", "kind": "thread", "project": "", "thread_id": ""}],
+        ],
+    )
+    def test_accepted(self, upsert):
+        wu.validate_request(
+            doc_id="d:x", expected_revision="r", idempotency_key="k",
+            sources_upsert=upsert,
+        )
+
+    @pytest.mark.parametrize(
+        "upsert, message",
+        [
+            ({"key": "s1"}, "sources_upsert must be a list when given"),
+            (["s1"], "sources_upsert[0] is not a mapping"),
+            ([{"key": "s1", "kind": "nope"}],
+             "sources_upsert[0].kind must be one of ['thread', 'knowledge']"),
+            ([{"key": "s1"}],
+             "sources_upsert[0].kind must be one of ['thread', 'knowledge']"),
+            ([{"key": "s1", "kind": "thread"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=project"),
+            ([{"kind": "thread", "project": "p", "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], reason=bad_key"),
+            ([{"key": 1, "kind": "thread", "project": "p", "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], reason=bad_key"),
+            ([{"key": "s1", "kind": "thread", "project": 1, "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=project"),
+            ([{"key": "s1", "kind": "thread", "project": "p", "thread_id": None}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=thread_id"),
+            ([{"key": "s1", "kind": "knowledge"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=id"),
+            ([{"key": "s1", "kind": "knowledge", "id": 3}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=id"),
+            ([_T, {**_K, "key": "s1"}],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+            ([_T, _T],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+            ([_K, {**_K, "id": 4}],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s2"),
+            ([_T, {"key": "s3", "kind": "thread", "project": "p"}, dict(_T)],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+        ],
+    )
+    def test_refused(self, upsert, message):
+        with pytest.raises(wu.WikiUpdateInputError) as e:
+            wu.validate_request(
+                doc_id="d:x", expected_revision="r", idempotency_key="k",
+                sources_upsert=upsert,
+            )
+        assert str(e.value) == message
+
+    def test_does_not_use_withdrawn_doc_links_names(self):
+        # Every import in the module, whatever its form (relative or
+        # absolute, one line or several, aliased or not).
+        tree = ast.parse(Path(wu.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
+                "doc_links"
+            ):
+                imported.update(alias.name for alias in node.names)
+        for name in ("SOURCE_KINDS", "source_refs"):
+            assert name not in imported
+            assert not hasattr(wu, name)

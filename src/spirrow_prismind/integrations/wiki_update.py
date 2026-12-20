@@ -30,7 +30,7 @@ import re
 import secrets
 from typing import Any, Optional
 
-from .doc_links import FINGERPRINT_RE, SOURCE_KINDS, source_refs
+from .doc_links import FINGERPRINT_RE, duplicate_source_keys
 
 __all__ = [
     "IDEMPOTENCY_FIELD",
@@ -140,6 +140,54 @@ def _non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and value != ""
 
 
+# The fields a ``sources_upsert`` item of each kind must carry as strings
+# (conventions §6.2). Private to this module: the public ``SOURCE_KINDS`` /
+# ``source_refs`` of doc_links went with the R1 search (#66, ruling A), and
+# only these write-side checks remain. The keys are the accepted kinds.
+_SOURCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "thread": ("key", "project", "thread_id"),
+    "knowledge": ("key", "id"),
+}
+_SOURCE_KINDS: tuple[str, ...] = tuple(_SOURCE_REQUIRED_FIELDS)
+
+
+def _source_refs(sources: list[Any]) -> list[dict[str, Any]]:
+    """The problems found in a ``sources_upsert`` list, first one first.
+
+    The caller has already refused an item that is not a mapping or whose
+    ``kind`` is not in :data:`_SOURCE_KINDS` (:func:`validate_request` does,
+    before calling this), so only keys and required fields are checked here.
+    A key repeated in the list comes first, one entry per key
+    (``{location: "sources", key, reason: "duplicate_key_citation_disabled"}``),
+    then one entry per item: ``bad_key`` (``key`` not a string) or
+    ``bad_field`` with the first required field that is not a string. An
+    empty list means the items are well formed.
+    Pinned by tests/test_wiki_update.py::TestSourcesUpsertValidation.
+    """
+    problems: list[dict[str, Any]] = [
+        {
+            "location": "sources",
+            "key": d["key"],
+            "reason": "duplicate_key_citation_disabled",
+        }
+        for d in duplicate_source_keys({"type": "wiki", "sources": sources})
+    ]
+    for i, item in enumerate(sources):
+        loc = f"sources[{i}]"
+        bad = [
+            f for f in _SOURCE_REQUIRED_FIELDS[item["kind"]]
+            if not isinstance(item.get(f), str)
+        ]
+        if bad:
+            if bad[0] == "key":
+                problems.append({"location": loc, "reason": "bad_key"})
+            else:
+                problems.append(
+                    {"location": loc, "reason": "bad_field", "field": bad[0]}
+                )
+    return problems
+
+
 def _canonical_json(value: Any) -> str:
     return json.dumps(
         value,
@@ -168,9 +216,9 @@ def validate_request(
     TestFingerprint::test_validate_returns_the_fingerprint``).
 
     ``content`` is optional, but ``content: null`` is an input error and is
-    never read as "delete the body" (msg-867). ``sources_upsert`` items are
-    checked with the same rules the wiki ``sources`` index uses
-    (:func:`~.doc_links.source_refs`) plus unique ``key`` within the upsert.
+    never read as "delete the body" (msg-867). Each ``sources_upsert`` item
+    is checked for its shape: a known ``kind`` and that kind's fields as
+    strings, and ``key`` unique within the upsert (:func:`_source_refs`).
     The key length is not limited (msg-873 Obj-2-6).
     """
     if not _non_empty_str(doc_id):
@@ -197,13 +245,11 @@ def validate_request(
         for i, item in enumerate(sources_upsert):
             if not isinstance(item, dict):
                 raise WikiUpdateInputError(f"sources_upsert[{i}] is not a mapping")
-            if item.get("kind") not in SOURCE_KINDS:
+            if item.get("kind") not in _SOURCE_KINDS:
                 raise WikiUpdateInputError(
-                    f"sources_upsert[{i}].kind must be one of {list(SOURCE_KINDS)}"
+                    f"sources_upsert[{i}].kind must be one of {list(_SOURCE_KINDS)}"
                 )
-        _, skipped = source_refs(
-            "update_wiki_page", {"type": "wiki", "sources": sources_upsert}, ""
-        )
+        skipped = _source_refs(sources_upsert)
         if skipped:
             first = skipped[0]
             raise WikiUpdateInputError(
