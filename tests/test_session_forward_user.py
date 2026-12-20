@@ -317,6 +317,8 @@ class TestU8WriteToolsRefuseOnlyMismatch:
 
         assert out["success"] is False
         assert store.calls == []
+        # The refusal does not name the server-resolved user (gate round 4).
+        assert DEFAULT_USER not in out["error"]
 
     def test_c_matching_current_user_succeeds_under_it(
         self, server, store, tools, name
@@ -337,6 +339,8 @@ class TestU8WriteToolsRefuseOnlyMismatch:
 
         assert out["success"] is False
         assert store.calls == []
+        # Nor the active user it resolved to (gate round 4).
+        assert "'Y'" not in out["error"]
 
     @pytest.mark.parametrize("value", (None, "a:b"), ids=repr)
     def test_e_invalid_user_rejected(self, server, store, name, value):

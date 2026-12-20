@@ -42,8 +42,8 @@ from .tools import (
 )
 from .call_auth import (
     LEGACY_CONSUMES_USER,
-    LEGACY_F1_REQUIRES_USER,
-    LEGACY_F1_SELECTS_USER,
+    LEGACY_REQUIRES_USER,
+    LEGACY_SELECTS_USER,
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     MODE_LEGACY,
@@ -164,9 +164,9 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
     revision by ``tests/test_legacy_user_frozen.py``. The four F1 session
     tools follow F1's rules there instead (the follow-up thread's "base with
     #49" rule, msg-524): ``start_session`` reads the partition of the
-    caller's ``user`` (``LEGACY_F1_SELECTS_USER``), and the three session
+    caller's ``user`` (``LEGACY_SELECTS_USER``), and the three session
     writes keep the default partition and refuse a ``user`` that differs
-    from it (``LEGACY_F1_REQUIRES_USER``). An explicit JSON ``null`` raises
+    from it (``LEGACY_REQUIRES_USER``). An explicit JSON ``null`` raises
     ``SessionPartitionError`` for both. Pinned by
     ``tests/test_session_forward_user.py`` (legacy CallAuth throughout).
     With a principal, F1 does not apply: those four tools follow the
@@ -191,7 +191,7 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
             return UserSelection(args.get("user"))
         if kind == LEGACY_IGNORES_USER:
             return UserSelection(None)
-        if kind in (LEGACY_F1_SELECTS_USER, LEGACY_F1_REQUIRES_USER):
+        if kind in (LEGACY_SELECTS_USER, LEGACY_REQUIRES_USER):
             # F1 tells omission from JSON null: a missing field is None (the
             # server resolves the user as before); an explicit null is
             # refused, not collapsed into omission. Any other value is passed
@@ -203,7 +203,7 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
                 explicit = args["user"]
                 if explicit is None:
                     validate_explicit_user(None)  # always raises
-            if kind == LEGACY_F1_SELECTS_USER:
+            if kind == LEGACY_SELECTS_USER:
                 return UserSelection(explicit, user_from_caller=True)
             return UserSelection(None, require_user=explicit)
         raise UserAuthError(

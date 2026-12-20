@@ -180,10 +180,15 @@ class SessionTools:
         if require_user is not None:
             validate_explicit_user(require_user)
             if require_user != resolved_user:
+                # The resolved user is not named: an unauthenticated caller
+                # must not learn the configured or active user from a
+                # refusal. Pinned by
+                # tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch
+                # (test_b / test_d assert it is absent).
                 raise SessionPartitionError(
-                    f"user {require_user!r} does not match the server-resolved "
-                    f"user {resolved_user!r}; the write tools do not select a "
-                    "user partition from the argument"
+                    f"user {require_user!r} does not match the user this "
+                    "write acts for; the write tools do not select a user "
+                    "partition from the argument"
                 )
         resolved_author = author or ""
         resolved_thread = thread or ""
