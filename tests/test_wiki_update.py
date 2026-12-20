@@ -8,6 +8,7 @@ imported ``is_producer`` patched in that test only (PR #68 gate round 1,
 finding 3). The tool is not published on any transport in PR-A.
 """
 
+import ast
 import asyncio
 import re
 import threading
@@ -1080,11 +1081,15 @@ class TestSourcesUpsertValidation:
         assert str(e.value) == message
 
     def test_does_not_use_withdrawn_doc_links_names(self):
-        source = Path(wu.__file__).read_text(encoding="utf-8")
-        imports = [
-            line for line in source.splitlines() if line.startswith("from .doc_links")
-        ]
-        assert imports, "wiki_update is expected to import from doc_links"
+        # Every import in the module, whatever its form (relative or
+        # absolute, one line or several, aliased or not).
+        tree = ast.parse(Path(wu.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
+                "doc_links"
+            ):
+                imported.update(alias.name for alias in node.names)
         for name in ("SOURCE_KINDS", "source_refs"):
-            assert not any(re.search(rf"\b{name}\b", line) for line in imports)
+            assert name not in imported
             assert not hasattr(wu, name)

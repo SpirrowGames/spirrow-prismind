@@ -154,11 +154,14 @@ _SOURCE_KINDS: tuple[str, ...] = tuple(_SOURCE_REQUIRED_FIELDS)
 def _source_refs(sources: list[Any]) -> list[dict[str, Any]]:
     """The problems found in a ``sources_upsert`` list, first one first.
 
+    The caller has already refused an item that is not a mapping or whose
+    ``kind`` is not in :data:`_SOURCE_KINDS` (:func:`validate_request` does,
+    before calling this), so only keys and required fields are checked here.
     A key repeated in the list comes first, one entry per key
     (``{location: "sources", key, reason: "duplicate_key_citation_disabled"}``),
-    then one entry per item: ``not_mapping``, ``unknown_kind``, ``bad_key``
-    (``key`` not a string) or ``bad_field`` with the first required field
-    that is not a string. An empty list means the items are well formed.
+    then one entry per item: ``bad_key`` (``key`` not a string) or
+    ``bad_field`` with the first required field that is not a string. An
+    empty list means the items are well formed.
     Pinned by tests/test_wiki_update.py::TestSourcesUpsertValidation.
     """
     problems: list[dict[str, Any]] = [
@@ -171,15 +174,8 @@ def _source_refs(sources: list[Any]) -> list[dict[str, Any]]:
     ]
     for i, item in enumerate(sources):
         loc = f"sources[{i}]"
-        if not isinstance(item, dict):
-            problems.append({"location": loc, "reason": "not_mapping"})
-            continue
-        kind = item.get("kind")
-        if kind not in _SOURCE_KINDS:
-            problems.append({"location": loc, "reason": "unknown_kind"})
-            continue
         bad = [
-            f for f in _SOURCE_REQUIRED_FIELDS[kind]
+            f for f in _SOURCE_REQUIRED_FIELDS[item["kind"]]
             if not isinstance(item.get(f), str)
         ]
         if bad:
