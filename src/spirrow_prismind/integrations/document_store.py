@@ -160,7 +160,7 @@ class WikiUpdateResult:
 
     ``status`` is one of ``applied``, ``already_applied``,
     ``idempotency_conflict``, ``prior_producer_write_exists``,
-    ``revision_mismatch``.
+    ``prior_sources_exist``, ``revision_mismatch``.
 
     - ``applied``: ``revision`` is the revision after the write.
     - ``already_applied``: ``revision`` is the revision the key was applied
