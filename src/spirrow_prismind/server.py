@@ -169,6 +169,9 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
     from it (``LEGACY_F1_REQUIRES_USER``). An explicit JSON ``null`` raises
     ``SessionPartitionError`` for both. Pinned by
     ``tests/test_session_forward_user.py`` (legacy CallAuth throughout).
+    With a principal, F1 does not apply: those four tools follow the
+    uniform rule above like every other ``user_scoped`` tool. Pinned by
+    ``tests/test_session_forward_user.py::TestPrincipalPathsIgnoreF1``.
 
     A legacy ``delete_knowledge`` (the one deliberate exception to the
     ``LEGACY_USER`` freeze) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
@@ -374,7 +377,7 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                 },
                 "user": {
                     "type": "string",
-                    "description": "User partition to read (omit for the server default). Affects this call only: it is not remembered for later save/end/progress calls, which always write under the server-resolved user. Must be a non-empty string that is not whitespace only and does not contain ':'.",
+                    "description": "On the network app without a principal: user partition to read (omit for the server default); affects this call only and is not remembered for later save/end/progress calls, which always write under the server-resolved user; must be a non-empty string that is not whitespace only and does not contain ':'. With a principal (stdio, principal socket): must name the principal or is refused with user_mismatch.",
                 },
             },
         },

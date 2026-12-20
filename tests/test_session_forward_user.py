@@ -13,6 +13,11 @@ Scope B (human ruling msg-338, design msg-360 / msg-362):
   non-string, ``""``, whitespace only, containing ``:``) is refused, never
   replaced by the default.
 
+These rules hold on the legacy network app (``unauthenticated-legacy``),
+which is the CallAuth ``call`` gets. With a principal (stdio, principal
+socket) the follow-up's uniform rule applies instead
+(``TestPrincipalPathsIgnoreF1``).
+
 The behavioural tests run through ``PrismindServer._handle_tool_call`` so a
 missing dispatcher line fails them. The exceptions are the method-level tests
 (``test_method_level_none_still_means_omitted``,
@@ -23,10 +28,13 @@ The store and fixtures are the ones of
 ``tests/test_session_thread_partition.py``.
 """
 
+import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
 
+from spirrow_prismind.call_auth import CallAuth
 from spirrow_prismind.server import TOOLS
 from spirrow_prismind.tools.session_tools import SessionPartitionError
 from tests.test_session_thread_partition import (  # noqa: F401  (fixtures)
@@ -357,3 +365,78 @@ def test_u8f_mismatch_stops_at_the_single_resolution(tools, store, name):
 
     assert spy.call_count == 1
     assert store.calls == []
+
+
+# --------------------------------------------------------------------------
+# Principal paths: F1 is legacy-only (merge with develop's CallAuth work)
+# --------------------------------------------------------------------------
+
+
+PRINCIPAL = "alice"  # differs from DEFAULT_USER, the configured user_name
+
+
+def _call_as(srv, name: str, args: dict, auth) -> dict:
+    """Like ``call`` but with an injected CallAuth (stdio / principal socket)."""
+    out = asyncio.run(srv._handle_tool_call(name, args, auth))
+    return json.loads(out[0].text)
+
+
+class TestPrincipalPathsIgnoreF1:
+    """With a principal, the follow-up's uniform rule applies to the four F1
+    tools, not F1 (T-prismind-session-user-from-authenticated-principal,
+    "base with #49" rule msg-524; this thread's C2'). F1's cross-user
+    ``start_session`` read exists only on the legacy app, which every other
+    test in this module uses."""
+
+    @pytest.mark.parametrize("auth_kind", ["stdio", "uds"])
+    def test_start_session_foreign_user_refused_without_store_access(
+        self, server, store, auth_kind
+    ):
+        principal = DEFAULT_USER if auth_kind == "stdio" else PRINCIPAL
+        auth = CallAuth.stdio(principal) if auth_kind == "stdio" else CallAuth.uds(principal)
+        out = _call_as(server, "start_session",
+                       {"project": PROJECT, "user": OTHER_USER}, auth)
+        assert out["success"] is False
+        assert out["error"] == "user_mismatch"
+        assert store.partition_calls() == []
+
+    @pytest.mark.parametrize("args", [{}, {"user": None}], ids=["omitted", "null"])
+    def test_start_session_reads_principal_partition(self, server, store, args):
+        """Omitted or ``null`` ``user`` means the principal (develop's rule;
+        F1's refusal of ``null`` does not apply here)."""
+        out = _call_as(server, "start_session",
+                       {"project": PROJECT, **args}, CallAuth.uds(PRINCIPAL))
+        assert out["success"] is True
+        assert _session_keys_users(store) == {PRINCIPAL}
+
+    @pytest.mark.parametrize("auth_kind", ["stdio", "uds"])
+    @pytest.mark.parametrize("name", ALL_FOUR)
+    def test_no_principal_refused_before_f1(self, server, store, name, auth_kind):
+        """A call develop refuses (no usable principal) stays refused; it
+        never falls through to F1's legacy handling."""
+        auth = CallAuth.stdio(None) if auth_kind == "stdio" else CallAuth.uds(None)
+        args = {"project": PROJECT} if name == "start_session" else _write_args(name)
+        out = _call_as(server, name, {**args, "user": OTHER_USER}, auth)
+        assert out["success"] is False
+        assert out["error"] == "principal_required"
+        assert store.partition_calls() == []
+
+    @pytest.mark.parametrize("name", WRITE_TOOLS)
+    def test_write_with_configured_user_refused_when_principal_differs(
+        self, server, store, name
+    ):
+        """C3' / Obj-5-2: principal P, configured user D, explicit ``user`` D,
+        P != D. The write partition is P, so D is refused and nothing is
+        written (no comparison against the configured user lets it through)."""
+        out = _call_as(server, name, {**_write_args(name), "user": DEFAULT_USER},
+                       CallAuth.uds(PRINCIPAL))
+        assert out["success"] is False
+        assert out["error"] == "user_mismatch"
+        assert store.partition_calls() == []
+
+    @pytest.mark.parametrize("name", WRITE_TOOLS)
+    def test_write_without_user_lands_under_principal(self, server, store, name):
+        """The principal decides the write partition on this path."""
+        out = _call_as(server, name, _write_args(name), CallAuth.uds(PRINCIPAL))
+        assert out["success"] is True
+        assert _session_keys_users(store) == {PRINCIPAL}
