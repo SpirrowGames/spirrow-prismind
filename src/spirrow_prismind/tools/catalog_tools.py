@@ -14,11 +14,8 @@ from ..integrations.doc_links import (
     DEAD_STATUSES,
     DEFAULT_STALE_AFTER_DAYS,
     build_link_graph,
-    build_source_index,
-    find_by_source,
     lint_documents,
     normalize_checks,
-    validate_source_query,
 )
 from ..models import CatalogEntry, SearchCatalogResult, SyncCatalogResult
 from .project_tools import ProjectTools
@@ -517,78 +514,6 @@ class CatalogTools:
             "message": (
                 f"{result['checked_count']} 件を検査し、"
                 f"{total} 件の所見がありました。"
-            ),
-        }
-
-    def find_wiki_by_source(
-        self,
-        kind: Any = None,
-        project: Any = None,
-        thread_id: Any = None,
-        id: Any = None,
-        msg_id: Any = None,
-        include_dead: Any = False,
-    ) -> dict[str, Any]:
-        """Wiki pages whose frontmatter ``sources`` hold a source (R1).
-
-        Filesystem backend only. Searches every repository's ``type: wiki``
-        pages as the store's scan sees them: a working copy, when there is
-        one, shadows its canonical document, as ``read`` does. Nothing is
-        cached; the files are read on every call.
-
-        ``project`` here is the source's Magickit project id (§6.2), not a
-        Prismind project, and is compared exactly, case included. See
-        :func:`~..integrations.doc_links.find_by_source` for matching.
-
-        Returns ``{success, kind, project, thread_id, id, msg_id,
-        include_dead, matches, skipped, message}``; on a bad query or a
-        failed scan ``{success: False, message}`` (no scan is done for a
-        bad query). Pinned by tests/test_catalog_tools.py::
-        TestFindWikiBySource.
-        """
-        if not isinstance(self.store, FilesystemDocumentStore):
-            return {
-                "success": False,
-                "message": (
-                    "find_wiki_by_source は filesystem バックエンド専用です。"
-                    "現在のドキュメントストアでは使えません。"
-                ),
-            }
-        query = {
-            "kind": kind,
-            "project": project,
-            "thread_id": thread_id,
-            "knowledge_id": id,
-            "msg_id": msg_id,
-            "include_dead": include_dead,
-        }
-        try:
-            validate_source_query(**query)
-        except ValueError as e:
-            return {"success": False, "message": str(e)}
-
-        try:
-            docs = self.store.scan(None)
-        except Exception as e:
-            logger.error(f"Failed to scan all repositories: {e}")
-            return {
-                "success": False,
-                "message": f"全リポジトリの走査に失敗しました: {e}",
-            }
-
-        result = find_by_source(build_source_index(docs), **query)
-        return {
-            "success": True,
-            "kind": kind,
-            "project": project,
-            "thread_id": thread_id,
-            "id": id,
-            "msg_id": msg_id,
-            "include_dead": include_dead,
-            **result,
-            "message": (
-                f"{len(result['matches'])} 件の出典が一致しました"
-                f"（出典に関する報告 {len(result['skipped'])} 件）。"
             ),
         }
 
