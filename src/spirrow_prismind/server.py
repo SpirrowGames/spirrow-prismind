@@ -52,7 +52,6 @@ from .call_auth import (
     MODE_STDIO,
     NETWORK_MODES,
     NETWORK_REFUSED_TOOLS,
-    REFUSED_TOOLS,
     USER_SCOPED,
     CallAuth,
     UserAuthError,
@@ -148,9 +147,21 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     behaviour applies (``LEGACY_USER``): the caller's ``user`` is passed on,
     or ``None`` so the handler's default applies. Pinned against the base
     revision by ``tests/test_legacy_user_frozen.py``.
+
+    A legacy ``delete_knowledge`` (the one deliberate exception to the
+    ``LEGACY_USER`` freeze) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
+    on this module's logger before the deletion runs. It lives in this legacy
+    branch so it goes away with the legacy mode in Phase 2b. Pinned by
+    ``tests/test_delete_knowledge_restoration.py::TestLegacyNoPrincipal::test_deletes_by_id_and_logs``.
     """
     if auth.mode == MODE_LEGACY:
         kind = LEGACY_USER.get(tool)
+        if tool == "delete_knowledge":
+            logger.warning(
+                "delete_knowledge.unauthenticated-legacy: no principal on the "
+                "legacy TCP/SSE app; deleting knowledge_id=%r by ID only",
+                args.get("knowledge_id"),
+            )
         if kind == LEGACY_CONSUMES_USER:
             return args.get("user")
         if kind == LEGACY_IGNORES_USER:
@@ -1379,11 +1390,7 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
     )),
     user_scoped(Tool(
         name="delete_knowledge",
-        description=(
-            "Temporarily unavailable: every call is refused with "
-            "tool_not_available and nothing is deleted, pending "
-            "T-prismind-delete-knowledge-restoration."
-        ),
+        description="Delete a knowledge entry from RAG.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -1394,6 +1401,14 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                 "project": {
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
+                },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Category for verification (optional safety check). "
+                        "When given, an entry whose category differs is not "
+                        "deleted. Omitted or empty: no category check."
+                    ),
                 },
             },
             "required": ["knowledge_id"],
@@ -2177,18 +2192,12 @@ class PrismindServer:
         """Dispatch tool call to appropriate handler.
 
         ``auth`` is this call's caller. Before any branch runs, a tool in
-        ``REFUSED_TOOLS`` is refused, a tool in ``NETWORK_REFUSED_TOOLS`` is
+        ``NETWORK_REFUSED_TOOLS`` is
         refused when ``auth`` arrived over the network (``NETWORK_MODES``),
         and a ``user_scoped`` tool gets its
         user from ``_effective_user`` -- or is refused there -- before any
         store access.
         """
-        if name in REFUSED_TOOLS:
-            return {
-                "success": False,
-                "error": "tool_not_available",
-                "message": REFUSED_TOOLS[name],
-            }
         if auth.mode in NETWORK_MODES and name in NETWORK_REFUSED_TOOLS:
             code, message = NETWORK_REFUSED_TOOLS[name]
             return {"success": False, "error": code, "message": message}
@@ -3041,8 +3050,24 @@ class PrismindServer:
                 "message": result.message,
             }
 
-        # delete_knowledge has no branch: it is in REFUSED_TOOLS and is
-        # refused at the top of this method on every transport (r8 B21).
+        elif name == "delete_knowledge":
+            # Shared knowledge: once _effective_user lets the call through,
+            # any caller may delete any entry by ID. The caller's ``user`` is
+            # never passed on (T-prismind-delete-knowledge-restoration D3).
+            result = self._knowledge_tools.delete_knowledge(
+                knowledge_id=args.get("knowledge_id", ""),
+                project=args.get("project"),
+                category=args.get("category") or None,
+            )
+            return {
+                "success": result.success,
+                "knowledge_id": result.knowledge_id,
+                "project": result.project,
+                "category": result.category,
+                "rag_deleted": result.rag_deleted,
+                "cache_cleared": result.cache_cleared,
+                "message": result.message,
+            }
 
         elif name == "get_knowledge":
             result = self._knowledge_tools.get_knowledge(

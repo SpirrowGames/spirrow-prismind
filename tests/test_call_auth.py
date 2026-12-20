@@ -2,9 +2,11 @@
 
 Design r3 (msg-520) as amended by r4 (msg-522), r5 (msg-524), r6 (msg-526),
 r7 (msg-529) and r8 (msg-531). This module covers the classification,
-``CallAuth`` plumbing, the stdio resolver, the dispatch-level conflict test,
-and the ``delete_knowledge`` refusal. Network (legacy) compatibility with the
-base revision is in ``tests/test_legacy_user_frozen.py``.
+``CallAuth`` plumbing, the stdio resolver and the dispatch-level conflict
+test. Network (legacy) compatibility with the base revision is in
+``tests/test_legacy_user_frozen.py``; the restored ``delete_knowledge``
+(T-prismind-delete-knowledge-restoration) is in
+``tests/test_delete_knowledge_restoration.py``.
 """
 
 import ast
@@ -24,7 +26,6 @@ from spirrow_prismind.call_auth import (
     LEGACY_USER,
     MODE_LEGACY,
     MODE_STDIO,
-    REFUSED_TOOLS,
     UNSCOPED,
     USER_SCOPED,
     CallAuth,
@@ -74,8 +75,7 @@ class TestClassificationCoverage:
 
     def test_legacy_table_covers_every_user_scoped_tool(self):
         scoped = {n for n, s in TOOL_USER_SCOPE.items() if s == USER_SCOPED}
-        assert set(LEGACY_USER) == scoped - set(REFUSED_TOOLS)
-        assert set(REFUSED_TOOLS) <= scoped
+        assert set(LEGACY_USER) == scoped
 
     def test_inventory_rejects_duplicates_and_rebuilds(self):
         a = Tool(name="a", description="", inputSchema={"type": "object"})
@@ -85,11 +85,6 @@ class TestClassificationCoverage:
         again, scopes2 = build_inventory([unscoped(a)])
         assert tools == again == [a]
         assert scopes == {"a": USER_SCOPED} and scopes2 == {"a": UNSCOPED}
-
-    def test_delete_knowledge_is_described_as_unavailable(self):
-        (tool,) = [t for t in TOOLS if t.name == "delete_knowledge"]
-        assert "unavailable" in tool.description
-        assert "tool_not_available" in tool.description
 
     def test_only_effective_user_reads_user_argument(self):
         """No code in server.py but ``_effective_user`` reads ``args["user"]``."""
@@ -221,6 +216,8 @@ DISPATCH = {
     "get_task": ("_progress_tools", "get_task", {"task_id": "T"}, True),
     "delete_task": ("_progress_tools", "delete_task", {"task_id": "T"}, True),
     "update_task": ("_progress_tools", "update_task", {"task_id": "T"}, True),
+    # Restored by T-prismind-delete-knowledge-restoration; never gets user (D3).
+    "delete_knowledge": ("_knowledge_tools", "delete_knowledge", {"knowledge_id": "k"}, False),
 }
 
 
@@ -234,6 +231,7 @@ def _spy_server():
     srv._project_tools = MagicMock()
     srv._session_tools = MagicMock()
     srv._progress_tools = MagicMock()
+    srv._knowledge_tools = MagicMock()
     return srv
 
 
@@ -279,6 +277,7 @@ class TestStdioResolver:
         assert out["error"] == code
         assert srv._session_tools.method_calls == []
         assert srv._progress_tools.method_calls == []
+        assert srv._knowledge_tools.method_calls == []
 
 
 @pytest.mark.parametrize("config", [
@@ -301,6 +300,7 @@ class TestStdioWithoutPrincipal:
         assert out["error"] == "principal_required"
         assert srv._session_tools.method_calls == []
         assert srv._progress_tools.method_calls == []
+        assert srv._knowledge_tools.method_calls == []
 
     def test_unscoped_tool_still_reached(self, config):
         srv = _spy_server()
@@ -447,37 +447,3 @@ class TestAuthIsPerCall:
         asyncio.run(srv._dispatch_tool("list_sessions", {"user": "Bob"}))
         calls = srv._session_tools.list_sessions.call_args_list
         assert [c.kwargs["user"] for c in calls] == [ALICE, "Bob"]
-
-
-# --------------------------------------------------------------------------
-# r8 B21: delete_knowledge refused on every transport, nothing changes
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("auth", [CallAuth.stdio(ALICE), CallAuth.legacy()],
-                         ids=["stdio", "network"])
-def test_delete_knowledge_refused_pending_restoration(
-    auth, knowledge_tools, mock_rag_client,
-):
-    """Refused until spirrow-prismind/T-prismind-delete-knowledge-restoration
-    decides otherwise. Changing this refusal means changing this test."""
-    added = knowledge_tools.add_knowledge(content="keep me", category="その他")
-    assert added.success is True
-    srv = PrismindServer()
-    srv._initialized = True
-    srv._project_tools = MagicMock()
-    srv._knowledge_tools = knowledge_tools
-    before = copy.deepcopy(mock_rag_client._storage)
-
-    for user_arg in ({}, {"user": ALICE}):
-        out = srv._dispatch_tool_sync(
-            "delete_knowledge",
-            {"knowledge_id": added.knowledge_id, **user_arg},
-            auth,
-        )
-        assert out == {
-            "success": False,
-            "error": "tool_not_available",
-            "message": REFUSED_TOOLS["delete_knowledge"],
-        }
-    assert mock_rag_client._storage == before

@@ -14,8 +14,13 @@ the base revision too; the expected values were checked there (see the PR
 body).
 
 Exception since PR-1b (r10 B32): ``upsert_identity`` is refused on the
-network, so ``test_upsert_identity_refused_on_network`` is the one case that
-does not hold on the base.
+network, so ``test_upsert_identity_refused_on_network`` does not hold on the
+base.
+
+Exception since T-prismind-delete-knowledge-restoration (ruling A msg-829,
+mapped onto the modes by msg-898 / msg-901): at the base every MCP
+``delete_knowledge`` failed, and on the network it now deletes by ID only,
+so ``TestDeleteKnowledgeRestoredOnNetwork`` does not hold on the base either.
 """
 
 import asyncio
@@ -205,12 +210,18 @@ class TestListContextAuthorsIgnoresUser:
         assert {a["user"] for a in without["authors"]} == {DEFAULT_USER, BOB}
 
 
-class TestDeleteKnowledgeFailsOnNetwork:
-    """At d3688d5 every MCP delete_knowledge failed before reaching the tool."""
+class TestDeleteKnowledgeRestoredOnNetwork:
+    """At d3688d5 every MCP delete_knowledge failed before reaching the tool.
+    Restored: the legacy app reaches the tool and never passes ``user`` on."""
 
-    def test_refused_and_tool_not_called(self, server):
+    def test_reaches_tool_without_user(self, server):
         knowledge = MagicMock()
+        knowledge.delete_knowledge.return_value = MagicMock(
+            success=True, knowledge_id="k1", project="", category="",
+            rag_deleted=True, cache_cleared=False, message="",
+        )
         server._knowledge_tools = knowledge
         out = call(server, "delete_knowledge", {"knowledge_id": "k1", "user": BOB})
-        assert out["success"] is False
-        assert knowledge.method_calls == []
+        assert out["success"] is True
+        knowledge.delete_knowledge.assert_called_once()
+        assert "user" not in knowledge.delete_knowledge.call_args.kwargs

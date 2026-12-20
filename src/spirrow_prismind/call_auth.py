@@ -16,14 +16,13 @@ cross-user window:
   arguments. It handles three states:
   - stdio with a principal (the configured ``user_name``): one uniform rule
     for every ``user_scoped`` tool;
-  - stdio with no usable ``user_name``: every ``user_scoped`` call that
-    reaches the resolver is refused with ``principal_required``
-    (``REFUSED_TOOLS`` such as ``delete_knowledge`` are refused earlier, with
-    ``tool_not_available``);
+  - stdio with no usable ``user_name``: every ``user_scoped`` call is
+    refused with ``principal_required``;
   - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
     per tool from the base revision ``d3688d5`` (``origin/develop``), so the
-    user each network call acts for is the base's. The one network behaviour
-    that does change is the PR-1b exception below.
+    user each network call acts for is the base's. The network behaviours
+    that do change are the PR-1b exception below and the restored
+    ``delete_knowledge`` (see :data:`LEGACY_USER`).
 
 PR-1b (design r10 msg-600, r11 msg-602) adds :data:`NETWORK_REFUSED_TOOLS`:
 the network app refuses ``upsert_identity`` outright, before the resolver.
@@ -178,21 +177,19 @@ LEGACY_USER: dict[str, str] = {
     "save_session": LEGACY_IGNORES_USER,
     "update_session_progress": LEGACY_IGNORES_USER,
     "list_context_authors": LEGACY_IGNORES_USER,
+    # Deliberate exception to the d3688d5 freeze: delete_knowledge failed on
+    # every MCP call there (its dispatch branch named an undefined ``user``),
+    # so there is no base behaviour to freeze. It is restored by
+    # spirrow-prismind/T-prismind-delete-knowledge-restoration (ruling A
+    # msg-829, mapped onto the transport modes by msg-898 / msg-901): on the
+    # legacy TCP/SSE app a call without a principal deletes by ID only and
+    # the caller's ``user`` is never passed on. This entry goes away with the
+    # legacy mode in Phase 2b (completion condition recorded in
+    # T-prismind-session-user-from-authenticated-principal msg-864). That it
+    # is the only exception is pinned by
+    # tests/test_delete_knowledge_restoration.py::test_legacy_freeze_exceptions_are_only_delete_knowledge.
+    "delete_knowledge": LEGACY_IGNORES_USER,
 }
-
-#: Tools refused on every transport before any user is resolved.
-#: ``delete_knowledge`` failed on every MCP call at d3688d5 (its dispatch
-#: branch named an undefined ``user``); PR-1a keeps that refusal explicit so
-#: the stdio resolver does not turn it into a working deletion (r8 B21).
-#: Restoring it is spirrow-prismind/T-prismind-delete-knowledge-restoration.
-#: Pinned by tests/test_call_auth.py::test_delete_knowledge_refused_pending_restoration.
-REFUSED_TOOLS: dict[str, str] = {
-    "delete_knowledge": (
-        "delete_knowledge is not available pending "
-        "T-prismind-delete-knowledge-restoration"
-    ),
-}
-
 
 #: Tools refused on the network transports (``NETWORK_MODES``: the legacy TCP
 #: app and, from Phase 2a, the principal socket) only,
