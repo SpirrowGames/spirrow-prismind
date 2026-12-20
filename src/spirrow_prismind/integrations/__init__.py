@@ -1,9 +1,12 @@
 """Integration modules for external services."""
 
 from .document_store import (
+    ConditionalWriteUnsupported,
+    DocumentAlreadyExists,
     DocumentNotFound,
     DocumentStore,
     DocumentStoreError,
+    RevisionMismatch,
     StoredDoc,
     UnsupportedDocumentFormat,
     slugify,
@@ -30,9 +33,12 @@ from .memory_client import (
     INDEPENDENCE_CLASS_VALUES,
     CurrentProject,
     Identity,
+    MemoryBackendError,
     MemoryClient,
     MemoryEntry,
     MemoryOperationResult,
+    MemoryStoreError,
+    MemoryWriteIndeterminateError,
     SessionState,
 )
 from .rag_client import (
@@ -51,7 +57,10 @@ from .retry import (
 
 __all__ = [
     # Document store
+    "ConditionalWriteUnsupported",
+    "DocumentAlreadyExists",
     "DocumentNotFound",
+    "RevisionMismatch",
     "DocumentStore",
     "DocumentStoreError",
     "FilesystemDocumentStore",
@@ -80,9 +89,12 @@ __all__ = [
     "HUMAN_IDENTITY_NAMES",
     "INDEPENDENCE_CLASS_VALUES",
     "Identity",
+    "MemoryBackendError",
     "MemoryClient",
     "MemoryEntry",
     "MemoryOperationResult",
+    "MemoryStoreError",
+    "MemoryWriteIndeterminateError",
     "SessionState",
     # RAG
     "RAGClient",

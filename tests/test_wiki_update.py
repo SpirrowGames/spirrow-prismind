@@ -1,0 +1,1095 @@
+"""update_wiki_page core (PR-A), thread T-prismind-idempotent-atomic-update.
+
+The request is msg-867; the design is msg-869 as revised by msg-871, msg-873,
+msg-875 and msg-877 (go: msg-878). Most tests drive the filesystem store
+directly. The tool function is tested for decision 1 with the real
+predicate, and for its argument forwarding and response mapping with the
+imported ``is_producer`` patched in that test only (PR #68 gate round 1,
+finding 3). The tool is not published on any transport in PR-A.
+"""
+
+import ast
+import asyncio
+import re
+import threading
+from pathlib import Path
+
+import pytest
+
+from spirrow_prismind.call_auth import CallAuth, is_producer
+from spirrow_prismind.integrations import filesystem_document_store as fds
+from spirrow_prismind.integrations import wiki_update as wu
+from spirrow_prismind.integrations.doc_lock import revision_of
+from spirrow_prismind.integrations.document_store import (
+    ConcurrentExternalEdit,
+    ConditionalWriteUnsupported,
+    DocumentStore,
+    DocumentStoreError,
+    InternalFieldProtected,
+    WikiUpdateResult,
+)
+from spirrow_prismind.integrations.filesystem_document_store import (
+    FilesystemDocumentStore,
+    parse_frontmatter,
+)
+from spirrow_prismind.integrations.google_document_store import GoogleDocumentStore
+
+THREAD_SRC = {
+    "key": "s1",
+    "kind": "thread",
+    "project": "spirrow-magickit",
+    "thread_id": "T-llm-wiki-ingest-and-query",
+    "last_msg_id": "msg-10",
+}
+
+
+@pytest.fixture
+def root(tmp_path):
+    (tmp_path / "spirrow-docs" / "docs").mkdir(parents=True)
+    (tmp_path / "repos.toml").write_text(
+        '[repos]\nspirrow-docs = "spirrow-docs"\n', encoding="utf-8"
+    )
+    return tmp_path
+
+
+def _store(root):
+    return FilesystemDocumentStore(
+        root=str(root), work_root=str(root / "_work"), user_name="test_user"
+    )
+
+
+@pytest.fixture
+def store(root):
+    return _store(root)
+
+
+def _page(store, title="Wiki Page", body="# page\n"):
+    doc = store.create(
+        project_id="spirrow-docs",
+        folder_path="wiki",
+        name=title,
+        content=body,
+        frontmatter={"type": "wiki", "title": title},
+    )
+    return doc.doc_id, store._resolve_path(doc.doc_id), doc.revision
+
+
+def _apply(store, doc_id, rev, key, **kw):
+    return store.apply_wiki_update(
+        doc_id, expected_revision=rev, idempotency_key=key, **kw
+    )
+
+
+def _records(path):
+    fm, _ = parse_frontmatter(fds.decode_text(path.read_bytes()))
+    return fm.get(wu.IDEMPOTENCY_FIELD)
+
+
+def _tmp_files(directory):
+    return [p for p in Path(directory).iterdir() if ".tmp" in p.name or p.name.startswith(".")]
+
+
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+
+
+class TestStrictEqual:
+    @pytest.mark.parametrize(
+        "a,b",
+        [(True, 1), (1, 1.0), ([True], [1]), ({"a": 1}, {"a": True}),
+         ({1: "x"}, {True: "x"}), (None, "")],
+    )
+    def test_different_types_differ(self, a, b):
+        assert not wu.strict_equal(a, b)
+
+    def test_equal_nested(self):
+        v = [{"key": "s1", "n": 1, "f": [1.5, None, True]}]
+        assert wu.strict_equal(v, [{"key": "s1", "n": 1, "f": [1.5, None, True]}])
+
+
+class TestFingerprint:
+    def _fp(self, **kw):
+        base = {"doc_id": "d:x", "expected_revision": "sha256:" + "0" * 64}
+        base.update(kw)
+        return wu.request_fingerprint(**base)
+
+    def test_absent_content_differs_from_any_content(self):
+        assert self._fp() != self._fp(content="")
+
+    def test_expected_revision_is_included(self):
+        assert self._fp() != self._fp(expected_revision="sha256:" + "1" * 64)
+
+    def test_key_is_not_included(self):
+        # request_fingerprint has no idempotency_key parameter at all
+        with pytest.raises(TypeError):
+            self._fp(idempotency_key="k")
+
+    @pytest.mark.parametrize(
+        "kw",
+        [{}, {"content": "本文\n"}, {"sources_upsert": [THREAD_SRC]},
+         {"content": "", "expect_no_prior_producer_write": False}],
+    )
+    def test_validate_returns_the_fingerprint(self, kw):
+        base = {"doc_id": "d:x", "expected_revision": "sha256:" + "0" * 64, **kw}
+        assert wu.validate_request(idempotency_key="k", **base) == (
+            wu.request_fingerprint(**base)
+        )
+
+    def test_bool_and_int_differ(self):
+        assert self._fp(sources_upsert=[{"n": True}]) != self._fp(
+            sources_upsert=[{"n": 1}]
+        )
+
+
+# ----------------------------------------------------------------------
+# decision order (msg-867)
+# ----------------------------------------------------------------------
+
+
+class TestDecisionOrder:
+    def test_applied_returns_revision_after_write(self, store):
+        doc_id, path, rev = _page(store)
+        r = _apply(store, doc_id, rev, "k1", content="new\n")
+        assert r.status == "applied"
+        assert r.revision == revision_of(path.read_bytes())
+        assert store.read(doc_id).body == "new\n"
+
+    def test_input_error_comes_before_reading_the_document(self, store):
+        with pytest.raises(wu.WikiUpdateInputError):
+            _apply(store, "spirrow-docs:no/such", "sha256:x", "k", content=None)
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"content": None},
+            {"content": 3},
+            {"idempotency_key": ""},
+            {"expected_revision": ""},
+            {"expect_no_prior_producer_write": 1},
+            {"sources_upsert": {"key": "s1"}},
+            {"sources_upsert": [{"key": "s1", "kind": "thread"}]},
+            {"sources_upsert": ["s1"]},
+            {"sources_upsert": [{"key": "s1", "kind": "nope"}]},
+        ],
+    )
+    def test_input_errors_write_nothing(self, store, kw):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        args = {"expected_revision": rev, "idempotency_key": "k1"}
+        args.update(kw)
+        with pytest.raises(wu.WikiUpdateInputError):
+            store.apply_wiki_update(doc_id, **args)
+        assert path.read_bytes() == before
+
+    def test_same_key_same_request_is_already_applied_even_if_stale(self, store):
+        doc_id, path, rev = _page(store)
+        first = _apply(store, doc_id, rev, "k1", content="a\n")
+        store.write(doc_id, "edited by an agent\n")
+        before = path.read_bytes()
+        again = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert again.status == "already_applied"
+        assert again.revision == first.revision
+        assert path.read_bytes() == before
+
+    def test_conflict_comes_before_flag_and_revision(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        before = path.read_bytes()
+        r = _apply(
+            store, doc_id, "sha256:" + "f" * 64, "k1", content="b\n",
+            expect_no_prior_producer_write=True,
+        )
+        assert r.status == "idempotency_conflict"
+        assert path.read_bytes() == before
+
+    def test_prior_write_comes_before_revision(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        before = path.read_bytes()
+        r = _apply(
+            store, doc_id, "sha256:" + "f" * 64, "k2", content="b\n",
+            expect_no_prior_producer_write=True,
+        )
+        assert r.status == "prior_producer_write_exists"
+        assert path.read_bytes() == before
+
+    def test_flag_true_on_a_fresh_page_applies(self, store):
+        doc_id, _, rev = _page(store)
+        r = _apply(store, doc_id, rev, "k1", content="a\n",
+                   expect_no_prior_producer_write=True)
+        assert r.status == "applied"
+
+    @pytest.mark.parametrize("flag", [wu.MISSING, False])
+    def test_flag_absent_or_false_does_not_check_records(self, store, flag):
+        """msg-871 R6: a continued update after K1 is not refused."""
+        doc_id, _, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        r2 = _apply(store, doc_id, r1.revision, "k2", content="b\n",
+                    expect_no_prior_producer_write=flag)
+        assert r2.status == "applied"
+
+    def test_revision_mismatch(self, store):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        r = _apply(store, doc_id, "sha256:" + "f" * 64, "k1", content="a\n")
+        assert r.status == "revision_mismatch"
+        assert r.current_revision == rev
+        assert path.read_bytes() == before
+        assert _records(path) is None
+
+
+class TestIdempotency:
+    def test_resend_applies_once(self, store):
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n",
+                    sources_upsert=[THREAD_SRC])
+        after = path.read_bytes()
+        for _ in range(3):
+            r = _apply(store, doc_id, rev, "k1", content="a\n",
+                       sources_upsert=[THREAD_SRC])
+            assert r.status == "already_applied"
+            assert r.revision == r1.revision
+        assert path.read_bytes() == after
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"content": "b\n", "sources_upsert": [THREAD_SRC]},
+            {"content": "a\n", "sources_upsert": [{**THREAD_SRC, "last_msg_id": "msg-11"}]},
+            {"content": "a\n"},
+        ],
+    )
+    def test_different_request_same_key_conflicts(self, store, kw):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n", sources_upsert=[THREAD_SRC])
+        before = path.read_bytes()
+        r = _apply(store, doc_id, rev, "k1", **kw)
+        assert r.status == "idempotency_conflict"
+        assert r.revision is None
+        assert path.read_bytes() == before
+
+    def test_key_scope_is_per_document(self, store):
+        a, _, rev_a = _page(store, "Page A")
+        b, _, rev_b = _page(store, "Page B")
+        assert _apply(store, a, rev_a, "k1", content="x\n").status == "applied"
+        assert _apply(store, b, rev_b, "k1", content="x\n").status == "applied"
+
+
+class TestContentAndSources:
+    def test_absent_content_keeps_body_and_ingested(self, store):
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="body\n")
+        ingested = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]["ingested"]
+        r2 = _apply(store, doc_id, r1.revision, "k2",
+                    sources_upsert=[THREAD_SRC])
+        assert r2.status == "applied"
+        fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        assert body == "body\n"
+        assert fm["ingested"] == ingested
+        assert fm["sources"] == [THREAD_SRC]
+
+    def test_content_sets_ingested(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="body\n")
+        fm, _ = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", fm["ingested"])
+
+    def test_upsert_replaces_by_key_and_appends(self, store):
+        doc_id, path, rev = _page(store)
+        s2 = {"key": "s2", "kind": "knowledge", "id": "kn-1"}
+        r1 = _apply(store, doc_id, rev, "k1", sources_upsert=[THREAD_SRC, s2])
+        changed = {**THREAD_SRC, "last_msg_id": "msg-20"}
+        s3 = {"key": "s3", "kind": "knowledge", "id": "kn-2"}
+        _apply(store, doc_id, r1.revision, "k2", sources_upsert=[changed, s3])
+        fm, _ = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        assert fm["sources"] == [changed, s2, s3]
+
+
+# ----------------------------------------------------------------------
+# concurrency and interruption
+# ----------------------------------------------------------------------
+
+
+def _race(n, target):
+    barrier = threading.Barrier(n)
+    results, errors = [None] * n, []
+
+    def run(i):
+        try:
+            barrier.wait()
+            results[i] = target(i)
+        except BaseException as e:  # pragma: no cover - surfaced below
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors, errors
+    return results
+
+
+class TestConcurrent:
+    def test_same_fingerprint_applies_once(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        results = _race(
+            4,
+            lambda i: _store(root).apply_wiki_update(
+                doc_id, expected_revision=rev, idempotency_key="k1",
+                content="same\n",
+            ),
+        )
+        statuses = sorted(r.status for r in results)
+        assert statuses == ["already_applied"] * 3 + ["applied"]
+        assert len({r.revision for r in results}) == 1
+        assert len(_records(path)) == 1
+
+    def test_different_fingerprints_one_applies(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        bodies = ["one\n", "two\n"]
+        results = _race(
+            2,
+            lambda i: _store(root).apply_wiki_update(
+                doc_id, expected_revision=rev, idempotency_key="k1",
+                content=bodies[i], sources_upsert=[{**THREAD_SRC, "last_msg_id": f"msg-{i}"}],
+            ),
+        )
+        statuses = [r.status for r in results]
+        assert sorted(statuses) == ["applied", "idempotency_conflict"]
+        winner = statuses.index("applied")
+        fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        assert body == bodies[winner]
+        assert fm["sources"][0]["last_msg_id"] == f"msg-{winner}"
+        record = fm[wu.IDEMPOTENCY_FIELD]["k1"]
+        assert record["fp"] == wu.request_fingerprint(
+            doc_id=doc_id, expected_revision=rev, content=bodies[winner],
+            sources_upsert=[{**THREAD_SRC, "last_msg_id": f"msg-{winner}"}],
+        )
+        assert results[winner].revision == revision_of(path.read_bytes())
+
+
+class TestInterruption:
+    def test_stop_before_replace_leaves_nothing_then_resend_applies(
+        self, root, monkeypatch
+    ):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+
+        def crash(tmp, target):
+            raise KeyboardInterrupt("stopped at the commit boundary")
+
+        monkeypatch.setattr(fds, "replace_file", crash)
+        with pytest.raises(KeyboardInterrupt):
+            _apply(store, doc_id, rev, "k1", content="a\n")
+        monkeypatch.undo()
+        assert path.read_bytes() == before
+        assert _records(path) is None
+        assert _tmp_files(path.parent) == []
+
+        restarted = _store(root)
+        r = _apply(restarted, doc_id, rev, "k1", content="a\n")
+        assert r.status == "applied"
+
+    def test_stop_after_replace_is_applied_with_record(self, root, monkeypatch):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        real = fds.replace_file
+
+        def replace_then_crash(tmp, target):
+            real(tmp, target)
+            raise KeyboardInterrupt("stopped right after the commit")
+
+        monkeypatch.setattr(fds, "replace_file", replace_then_crash)
+        with pytest.raises(KeyboardInterrupt):
+            _apply(store, doc_id, rev, "k1", content="a\n")
+        monkeypatch.undo()
+        committed = path.read_bytes()
+
+        restarted = _store(root)
+        r = _apply(restarted, doc_id, rev, "k1", content="a\n")
+        assert r.status == "already_applied"
+        assert r.revision == revision_of(committed)
+        assert path.read_bytes() == committed
+
+
+# ----------------------------------------------------------------------
+# applied revision across generations (msg-870 Obj-1-8, msg-872 Obj-2-5)
+# ----------------------------------------------------------------------
+
+
+class TestAppliedRevisionAcrossGenerations:
+    def test_k1_normal_update_k2_restart(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        store.write(doc_id, "agent edit\n")
+        assert _records(path)["k1"] == {
+            "fp": _records(path)["k1"]["fp"], "applied_revision": r1.revision
+        }
+        k2_expected = revision_of(path.read_bytes())
+        r3 = _apply(store, doc_id, k2_expected, "k2", content="b\n")
+        assert r3.status == "applied"
+        restarted = _store(root)
+        k1 = _apply(restarted, doc_id, rev, "k1", content="a\n")
+        assert (k1.status, k1.revision) == ("already_applied", r1.revision)
+        k2 = _apply(restarted, doc_id, k2_expected, "k2", content="b\n")
+        assert (k2.status, k2.revision) == ("already_applied", r3.revision)
+
+    def test_k1_then_k2_directly_restart_both_resend(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        r2 = _apply(store, doc_id, r1.revision, "k2", content="b\n")
+        records = _records(path)
+        assert records["k1"] == {"fp": records["k1"]["fp"], "applied_revision": r1.revision}
+        assert records["k2"]["applied_revision"] == wu.CURRENT
+        restarted = _store(root)
+        k1 = _apply(restarted, doc_id, rev, "k1", content="a\n")
+        k2 = _apply(restarted, doc_id, r1.revision, "k2", content="b\n")
+        assert (k1.status, k1.revision) == ("already_applied", r1.revision)
+        assert (k2.status, k2.revision) == ("already_applied", r2.revision)
+
+    def test_at_most_one_current_record_after_every_path(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store)
+
+        def currents():
+            recs = _records(path) or {}
+            return sum(1 for r in recs.values() if r["applied_revision"] == wu.CURRENT)
+
+        r = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert currents() == 1
+        r = _apply(store, doc_id, r.revision, "k2", sources_upsert=[THREAD_SRC])
+        assert currents() == 1
+        store.write(doc_id, "x\n")
+        assert currents() == 0
+        r = _apply(store, doc_id, revision_of(path.read_bytes()), "k3", content="c\n")
+        assert currents() == 1
+        store.write(doc_id, None, frontmatter={"type": "wiki", "title": "T2"})
+        assert currents() == 0
+        r = _apply(store, doc_id, revision_of(path.read_bytes()), "k4", content="d\n")
+        store.delete(doc_id)
+        assert currents() == 0
+        assert all(
+            set(v) == {"fp", "applied_revision"} for v in _records(path).values()
+        )
+
+
+# ----------------------------------------------------------------------
+# seal (msg-875 R3''', msg-877 R3'''' / R4'''')
+# ----------------------------------------------------------------------
+
+
+class TestSeal:
+    def test_unmanaged_body_edit_reports_unknown(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        path.write_bytes(path.read_bytes() + b"edited in an editor\n")
+        r = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert r.status == "already_applied"
+        assert r.revision is None
+        assert r.applied_revision_status == wu.UNKNOWN_AFTER_UNMANAGED_EDIT
+
+    def test_unknown_is_stored_on_next_managed_save(self, store):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        path.write_bytes(path.read_bytes() + b"edited\n")
+        store.write(doc_id, "agent\n")
+        assert _records(path)["k1"] == {
+            "fp": _records(path)["k1"]["fp"], "applied_revision": wu.UNKNOWN
+        }
+        r = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert r.applied_revision_status == wu.UNKNOWN_AFTER_UNMANAGED_EDIT
+
+    def test_concrete_value_survives_later_unmanaged_edit(self, store):
+        doc_id, path, rev = _page(store)
+        r1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        _apply(store, doc_id, r1.revision, "k2", content="b\n")
+        path.write_bytes(path.read_bytes() + b"edited\n")
+        k1 = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert k1.revision == r1.revision
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [r"    seal: sha256:\1", r"    seal: 'sha256:\1'"],
+    )
+    def test_seal_line_quote_change_reports_unknown(self, store, replacement):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        text = path.read_bytes().decode("utf-8")
+        edited = re.sub(r'^    seal: "sha256:([0-9a-f]{64})"$', replacement, text,
+                        flags=re.M)
+        assert edited != text
+        path.write_bytes(edited.encode("utf-8"))
+        r = _apply(store, doc_id, rev, "k1", content="a\n")
+        assert r.applied_revision_status == wu.UNKNOWN_AFTER_UNMANAGED_EDIT
+
+    def test_japanese_before_the_seal(self, root):
+        store = _store(root)
+        doc_id, path, rev = _page(store, title="日本語のページ", body="本文です\n")
+        r1 = _apply(store, doc_id, rev, "k1", content="更新した本文\n")
+        assert "日本語のページ" in path.read_bytes().decode("utf-8")
+        again = _apply(store, doc_id, rev, "k1", content="更新した本文\n")
+        assert again.revision == r1.revision
+        r2 = _apply(store, doc_id, r1.revision, "k2", content="二回目\n")
+        store.write(doc_id, "通常の保存\n")
+        restarted = _store(root)
+        assert _apply(restarted, doc_id, rev, "k1", content="更新した本文\n").revision == r1.revision
+        assert _apply(restarted, doc_id, r1.revision, "k2", content="二回目\n").revision == r2.revision
+
+    def test_seal_shaped_text_elsewhere_is_harmless(self, store, monkeypatch):
+        doc_id, path, rev = _page(store)
+        pad = "sha256:" + "ab" * 32
+        monkeypatch.setattr(wu, "new_seal_pad", lambda: pad)
+        body = f'quoted:\n    seal: "{pad}"\nand {pad} again\n'
+        src = {**THREAD_SRC, "last_msg_id": pad}
+        r1 = _apply(store, doc_id, rev, "k1", content=body, sources_upsert=[src])
+        assert r1.status == "applied"
+        assert _apply(store, doc_id, rev, "k1", content=body,
+                      sources_upsert=[src]).revision == r1.revision
+        monkeypatch.undo()
+        r2 = _apply(store, doc_id, r1.revision, "k2", sources_upsert=[THREAD_SRC])
+        assert r2.status == "applied"
+        assert _records(path)["k1"]["applied_revision"] == r1.revision
+
+
+class TestSealRenderInvariant:
+    def _assert_unchanged(self, path, before):
+        assert path.read_bytes() == before
+        assert _tmp_files(path.parent) == []
+
+    def test_zero_seal_lines_fails_without_writing(self, store, monkeypatch):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        real = fds.render_frontmatter
+
+        def single_quoted(fm, body):
+            return re.sub(r'^(\s+seal: )"(sha256:[0-9a-f]{64})"$', r"\1'\2'",
+                          real(fm, body), flags=re.M)
+
+        monkeypatch.setattr(fds, "render_frontmatter", single_quoted)
+        with pytest.raises(wu.SealRenderInvariantError):
+            _apply(store, doc_id, rev, "k1", content="a\n")
+        self._assert_unchanged(path, before)
+        monkeypatch.undo()
+        # the lock was released: a resend starts again and applies
+        assert _apply(store, doc_id, rev, "k1", content="a\n").status == "applied"
+
+    def test_two_seal_lines_fails_without_writing(self, store, monkeypatch):
+        doc_id, path, _ = _page(store)
+        pad = "sha256:" + "cd" * 32
+        text = path.read_bytes().decode("utf-8").replace(
+            "type: wiki\n", f'type: wiki\nother:\n  seal: "{pad}"\n', 1
+        )
+        path.write_bytes(text.encode("utf-8"))
+        before = path.read_bytes()
+        monkeypatch.setattr(wu, "new_seal_pad", lambda: pad)
+        with pytest.raises(wu.SealRenderInvariantError):
+            _apply(store, doc_id, revision_of(before), "k1", content="a\n")
+        self._assert_unchanged(path, before)
+
+
+class TestConcurrentExternalEdit:
+    def test_change_seen_by_recheck_fails_unconditional_write(
+        self, store, monkeypatch
+    ):
+        doc_id, path, rev = _page(store)
+        _apply(store, doc_id, rev, "k1", content="a\n")
+        external = path.read_bytes() + b"external\n"
+        real = FilesystemDocumentStore._recheck
+
+        def edit_then_recheck(self, *args, **kwargs):
+            path.write_bytes(external)  # stays until the recheck read
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(FilesystemDocumentStore, "_recheck", edit_then_recheck)
+        with pytest.raises(ConcurrentExternalEdit):
+            store.write(doc_id, "agent\n")
+        assert path.read_bytes() == external
+
+    def test_document_without_current_record_keeps_old_behaviour(
+        self, store, monkeypatch
+    ):
+        doc_id, path, _ = _page(store)
+        real = FilesystemDocumentStore._recheck
+
+        def edit_then_recheck(self, *args, **kwargs):
+            path.write_bytes(path.read_bytes() + b"external\n")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(FilesystemDocumentStore, "_recheck", edit_then_recheck)
+        store.write(doc_id, "agent\n")  # guarantee 2: unconditional wins
+        assert store.read(doc_id).body == "agent\n"
+
+
+# ----------------------------------------------------------------------
+# internal fields on normal saves (msg-867, msg-871 R7)
+# ----------------------------------------------------------------------
+
+
+class TestNormalSaveKeepsInternalFields:
+    def _producer_page(self, store):
+        doc_id, path, rev = _page(store)
+        r = _apply(store, doc_id, rev, "k1", content="a\n", sources_upsert=[THREAD_SRC])
+        return doc_id, path, r
+
+    def test_frontmatter_without_internal_fields_keeps_them(self, store):
+        doc_id, path, r1 = self._producer_page(store)
+        fm_before = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        store.write(doc_id, None, frontmatter={"type": "wiki", "title": "New"})
+        fm = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        assert fm["title"] == "New"
+        assert fm["sources"] == fm_before["sources"]
+        assert fm["ingested"] == fm_before["ingested"]
+        assert fm[wu.IDEMPOTENCY_FIELD]["k1"]["applied_revision"] == r1.revision
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("sources", []),
+            ("sources", None),
+            ("ingested", "2020-01-01T00:00:00Z"),
+            (wu.IDEMPOTENCY_FIELD, {}),
+        ],
+    )
+    def test_changing_an_internal_field_is_refused(self, store, name, value):
+        doc_id, path, _ = self._producer_page(store)
+        before = path.read_bytes()
+        fm = parse_frontmatter(fds.decode_text(before))[0]
+        fm[name] = value
+        with pytest.raises(InternalFieldProtected):
+            store.write(doc_id, None, frontmatter=fm)
+        assert path.read_bytes() == before
+
+    def test_type_different_equal_value_is_refused(self, store):
+        doc_id, path, rev = _page(store)
+        src = {**THREAD_SRC, "flag": True}
+        _apply(store, doc_id, rev, "k1", sources_upsert=[src])
+        before = path.read_bytes()
+        fm = parse_frontmatter(fds.decode_text(before))[0]
+        fm["sources"] = [{**src, "flag": 1}]
+        with pytest.raises(InternalFieldProtected):
+            store.write(doc_id, None, frontmatter=fm)
+        assert path.read_bytes() == before
+
+    def test_setting_an_absent_internal_field_is_refused(self, store):
+        doc_id, path, _ = _page(store)
+        before = path.read_bytes()
+        with pytest.raises(InternalFieldProtected):
+            store.write(doc_id, None, frontmatter={"type": "wiki", "sources": [THREAD_SRC]})
+        assert path.read_bytes() == before
+
+    def test_read_modify_write_back_is_accepted(self, store):
+        doc_id, path, _ = self._producer_page(store)
+        fm = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        records = fm[wu.IDEMPOTENCY_FIELD]
+        fm["title"] = "Renamed"
+        store.write(doc_id, None, frontmatter=fm)
+        after = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        assert after["title"] == "Renamed"
+        assert after["sources"] == [THREAD_SRC]
+        # the stored record was kept and materialised, not taken from input
+        assert after[wu.IDEMPOTENCY_FIELD]["k1"]["applied_revision"] != wu.CURRENT
+        assert after[wu.IDEMPOTENCY_FIELD]["k1"]["fp"] == records["k1"]["fp"]
+
+    @pytest.mark.parametrize("name", list(wu.INTERNAL_FIELDS))
+    def test_create_refuses_internal_fields(self, store, name):
+        with pytest.raises(InternalFieldProtected):
+            store.create(
+                project_id="spirrow-docs", folder_path="wiki", name="X",
+                content="", frontmatter={"type": "wiki", name: []},
+            )
+        assert not (store.work_root / "spirrow-docs/docs/wiki/X.md").exists()
+
+    def test_body_cannot_inject_internal_fields(self, store, root):
+        """A page without frontmatter: frontmatter={} renders the body
+        alone, so a body that opens with a frontmatter block would become
+        the frontmatter."""
+        folder = root / "_work/spirrow-docs/docs/wiki"
+        folder.mkdir(parents=True)
+        path = folder / "plain.md"
+        path.write_text("plain\n", encoding="utf-8")
+        doc_id = "spirrow-docs:wiki/plain"
+        assert store.read(doc_id).body == "plain\n"
+        before = path.read_bytes()
+        with pytest.raises(InternalFieldProtected):
+            store.write(doc_id, "---\nsources: []\n---\nbody\n", frontmatter={})
+        assert path.read_bytes() == before
+
+    def test_update_document_tool_refuses_and_writes_nothing(self, store):
+        from unittest.mock import MagicMock
+
+        from spirrow_prismind.tools.document_tools import DocumentTools
+
+        doc_id, path, _ = self._producer_page(store)
+        before = path.read_bytes()
+        tools = DocumentTools(store, MagicMock(), MagicMock(), MagicMock())
+        result = tools.update_document(
+            doc_id=doc_id, frontmatter={"type": "wiki", "sources": []}
+        )
+        assert result.success is False
+        assert path.read_bytes() == before
+
+
+# ----------------------------------------------------------------------
+# decision 1 and publication (msg-871 R9)
+# ----------------------------------------------------------------------
+
+
+class TestUnauthorized:
+    @pytest.mark.parametrize(
+        "auth",
+        [None, CallAuth.stdio("alice"), CallAuth(principal="magickit", mode="uds-principal"),
+         CallAuth(principal=None, mode="uds-principal"),
+         CallAuth(principal=None, mode="unauthenticated-legacy")],
+    )
+    def test_no_caller_is_a_producer_yet(self, auth):
+        assert is_producer(auth) is False
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"doc_id": "d:x", "content": None},  # invalid input
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k1",
+             "content": "a"},  # (would be) known key
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "new"},
+            {},
+        ],
+    )
+    def test_refused_without_store_access(self, arguments):
+        from unittest.mock import MagicMock
+
+        from spirrow_prismind.tools.document_tools import DocumentTools
+
+        store = MagicMock(spec=DocumentStore)
+        tools = DocumentTools(store, MagicMock(), MagicMock(), MagicMock())
+        out = tools.update_wiki_page(arguments, auth=CallAuth.stdio("alice"))
+        assert out == {"success": False, "status": "unauthorized"}
+        assert store.method_calls == []
+
+    def test_real_store_page_unchanged(self, store):
+        from unittest.mock import MagicMock
+
+        from spirrow_prismind.tools.document_tools import DocumentTools
+
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        tools = DocumentTools(store, MagicMock(), MagicMock(), MagicMock())
+        out = tools.update_wiki_page(
+            {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1",
+             "content": "x"},
+        )
+        assert out == {"success": False, "status": "unauthorized"}
+        assert path.read_bytes() == before
+
+
+class TestNotPublished:
+    def test_not_in_tool_inventory(self):
+        from spirrow_prismind.server import TOOL_USER_SCOPE, TOOLS
+
+        assert "update_wiki_page" not in {t.name for t in TOOLS}
+        assert "update_wiki_page" not in TOOL_USER_SCOPE
+
+    @pytest.mark.parametrize("app", ["server", "principal_server"])
+    def test_not_listed_and_not_callable(self, app):
+        from mcp import types
+
+        from spirrow_prismind.server import PrismindServer
+
+        srv = PrismindServer()
+        mcp_server = getattr(srv, app)
+        listed = asyncio.run(
+            mcp_server.request_handlers[types.ListToolsRequest](
+                types.ListToolsRequest(method="tools/list")
+            )
+        )
+        assert "update_wiki_page" not in {t.name for t in listed.root.tools}
+
+        out = srv._dispatch_tool_sync(
+            "update_wiki_page",
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"},
+            CallAuth.stdio("alice"),
+        )
+        assert out["success"] is False
+        assert "Unknown tool" in out.get("error", "")
+
+
+class TestOtherStores:
+    def test_google_store_refuses(self):
+        assert (
+            GoogleDocumentStore.apply_wiki_update is DocumentStore.apply_wiki_update
+        )
+        with pytest.raises(ConditionalWriteUnsupported):
+            DocumentStore.apply_wiki_update(
+                None, "d:x", expected_revision="r", idempotency_key="k",
+                content="a", sources_upsert=wu.MISSING,
+                expect_no_prior_producer_write=wu.MISSING,
+            )
+
+
+# ----------------------------------------------------------------------
+# PR #68 gate round 1
+# ----------------------------------------------------------------------
+
+
+class TestInputEncoding:
+    """Findings 1 and 2: values that cannot be fingerprinted or stored
+    exactly are input errors (decision 2), before the document is read."""
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"idempotency_key": "a\u0085b"},
+            {"sources_upsert": [{**THREAD_SRC, "last_msg_id": "msg\u00851"}]},
+        ],
+    )
+    def test_non_round_tripping_values_are_refused(self, store, kw):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        args = {"expected_revision": rev, "idempotency_key": "k1", **kw}
+        with pytest.raises(wu.WikiUpdateInputError):
+            store.apply_wiki_update(doc_id, **args)
+        assert path.read_bytes() == before
+
+    def test_round_trip_refusal_comes_before_reading(self, store):
+        with pytest.raises(wu.WikiUpdateInputError):
+            _apply(store, "spirrow-docs:no/such", "sha256:x", "a\u0085b")
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"content": "x\ud800"},
+            {"idempotency_key": "k\ud800"},
+            {"sources_upsert": [{**THREAD_SRC, "last_msg_id": "m\ud800"}]},
+        ],
+    )
+    def test_unpaired_surrogates_are_input_errors(self, store, kw):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        args = {"expected_revision": rev, "idempotency_key": "k1", **kw}
+        with pytest.raises(wu.WikiUpdateInputError):
+            store.apply_wiki_update(doc_id, **args)
+        assert path.read_bytes() == before
+
+    def test_other_line_breaks_round_trip_and_replay(self, root):
+        store = _store(root)
+        doc_id, _, rev = _page(store)
+        key = "k\u2028\r\n\tx"
+        r1 = _apply(store, doc_id, rev, key, content="a\n")
+        assert r1.status == "applied"
+        again = _apply(_store(root), doc_id, rev, key, content="a\n")
+        assert (again.status, again.revision) == ("already_applied", r1.revision)
+
+
+def _producer_tools(monkeypatch, store):
+    from unittest.mock import MagicMock
+
+    from spirrow_prismind.tools import document_tools
+
+    # Only the imported predicate is replaced, in this test: production
+    # authorisation still refuses everyone (TestUnauthorized).
+    monkeypatch.setattr(document_tools, "is_producer", lambda auth: True)
+    return document_tools.DocumentTools(store, MagicMock(), MagicMock(), MagicMock())
+
+
+class TestAuthorizedAdapter:
+    """Finding 3: the tool's argument forwarding and response mapping."""
+
+    @pytest.mark.parametrize(
+        "result,expected",
+        [
+            (WikiUpdateResult("applied", revision="R"),
+             {"success": True, "status": "applied", "revision": "R"}),
+            (WikiUpdateResult("already_applied", revision="R1"),
+             {"success": True, "status": "already_applied", "applied_revision": "R1"}),
+            (WikiUpdateResult("already_applied", revision=None,
+                              applied_revision_status=wu.UNKNOWN_AFTER_UNMANAGED_EDIT),
+             {"success": True, "status": "already_applied", "applied_revision": None,
+              "applied_revision_status": "unknown_after_unmanaged_edit"}),
+            (WikiUpdateResult("idempotency_conflict"),
+             {"success": False, "status": "idempotency_conflict"}),
+            (WikiUpdateResult("prior_producer_write_exists"),
+             {"success": False, "status": "prior_producer_write_exists"}),
+            (WikiUpdateResult("revision_mismatch", current_revision="C"),
+             {"success": False, "status": "revision_mismatch", "current_revision": "C"}),
+        ],
+    )
+    def test_result_mapping(self, monkeypatch, result, expected):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.return_value = result
+        out = _producer_tools(monkeypatch, store).update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        assert out == expected
+        assert "sources" not in out
+
+    @pytest.mark.parametrize(
+        "error,status",
+        [
+            (wu.WikiUpdateInputError("bad"), "invalid_input"),
+            (ConditionalWriteUnsupported("d:x", "update_wiki_page"), "unsupported"),
+            (wu.SealRenderInvariantError("0 lines"), "internal_error"),
+        ],
+    )
+    def test_errors_are_distinct_from_success(self, monkeypatch, error, status):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.side_effect = error
+        out = _producer_tools(monkeypatch, store).update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        assert out["success"] is False
+        assert out["status"] == status
+
+    def test_forwarding_keeps_omitted_apart_from_null(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        store = MagicMock(spec=DocumentStore)
+        store.apply_wiki_update.return_value = WikiUpdateResult("applied", revision="R")
+        tools = _producer_tools(monkeypatch, store)
+        tools.update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
+        )
+        _, kwargs = store.apply_wiki_update.call_args
+        assert kwargs["content"] is wu.MISSING
+        assert kwargs["sources_upsert"] is wu.MISSING
+        assert kwargs["expect_no_prior_producer_write"] is wu.MISSING
+        tools.update_wiki_page(
+            {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k",
+             "content": None, "sources_upsert": [THREAD_SRC],
+             "expect_no_prior_producer_write": True}
+        )
+        args, kwargs = store.apply_wiki_update.call_args
+        assert args == ("d:x",)
+        assert kwargs == {
+            "expected_revision": "r", "idempotency_key": "k", "content": None,
+            "sources_upsert": [THREAD_SRC], "expect_no_prior_producer_write": True,
+        }
+
+    def test_end_to_end_on_the_filesystem_store(self, monkeypatch, store):
+        doc_id, path, rev = _page(store)
+        tools = _producer_tools(monkeypatch, store)
+        base = {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1"}
+        assert tools.update_wiki_page({**base, "content": None})["status"] == "invalid_input"
+        assert tools.update_wiki_page({**base, "content": "\ud800"})["status"] == "invalid_input"
+        first = tools.update_wiki_page({**base, "content": "a\n"})
+        assert first["status"] == "applied"
+        again = tools.update_wiki_page({**base, "content": "a\n"})
+        assert again == {"success": True, "status": "already_applied",
+                         "applied_revision": first["revision"]}
+        path.write_bytes(path.read_bytes() + b"edited\n")
+        unknown = tools.update_wiki_page({**base, "content": "a\n"})
+        assert unknown == {
+            "success": True, "status": "already_applied", "applied_revision": None,
+            "applied_revision_status": "unknown_after_unmanaged_edit",
+        }
+        conflict = tools.update_wiki_page({**base, "content": "b\n"})
+        assert conflict == {"success": False, "status": "idempotency_conflict"}
+
+
+# ----------------------------------------------------------------------
+# sources_upsert shape checks, kept private to wiki_update
+# ----------------------------------------------------------------------
+
+_T = {"key": "s1", "kind": "thread", "project": "p", "thread_id": "T-a"}
+_K = {"key": "s2", "kind": "knowledge", "id": "k-1"}
+
+
+class TestSourcesUpsertValidation:
+    """The checks #68 ran through doc_links.SOURCE_KINDS / source_refs.
+
+    #66 (ruling A) withdrew those public names with the R1 search; the
+    main -> develop merge moved the write-side checks into wiki_update
+    (thread T-prismind-memory-server-url-hits-mcp-proxy msg-927). The
+    expected results below were captured from validate_request on develop
+    6e6e61b, before the move, so the move changes no outcome.
+    """
+
+    @pytest.mark.parametrize(
+        "upsert",
+        [
+            [_T],
+            [_K],
+            [_T, _K],
+            [],
+            [{**_T, "last_msg_id": 5, "ingested": 3, "extra": 1}],
+            [{"key": "", "kind": "thread", "project": "", "thread_id": ""}],
+        ],
+    )
+    def test_accepted(self, upsert):
+        wu.validate_request(
+            doc_id="d:x", expected_revision="r", idempotency_key="k",
+            sources_upsert=upsert,
+        )
+
+    @pytest.mark.parametrize(
+        "upsert, message",
+        [
+            ({"key": "s1"}, "sources_upsert must be a list when given"),
+            (["s1"], "sources_upsert[0] is not a mapping"),
+            ([{"key": "s1", "kind": "nope"}],
+             "sources_upsert[0].kind must be one of ['thread', 'knowledge']"),
+            ([{"key": "s1"}],
+             "sources_upsert[0].kind must be one of ['thread', 'knowledge']"),
+            ([{"key": "s1", "kind": "thread"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=project"),
+            ([{"kind": "thread", "project": "p", "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], reason=bad_key"),
+            ([{"key": 1, "kind": "thread", "project": "p", "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], reason=bad_key"),
+            ([{"key": "s1", "kind": "thread", "project": 1, "thread_id": "T"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=project"),
+            ([{"key": "s1", "kind": "thread", "project": "p", "thread_id": None}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=thread_id"),
+            ([{"key": "s1", "kind": "knowledge"}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=id"),
+            ([{"key": "s1", "kind": "knowledge", "id": 3}],
+             "sources_upsert is malformed: location=sources[0], "
+             "reason=bad_field, field=id"),
+            ([_T, {**_K, "key": "s1"}],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+            ([_T, _T],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+            ([_K, {**_K, "id": 4}],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s2"),
+            ([_T, {"key": "s3", "kind": "thread", "project": "p"}, dict(_T)],
+             "sources_upsert is malformed: location=sources, "
+             "reason=duplicate_key_citation_disabled, key=s1"),
+        ],
+    )
+    def test_refused(self, upsert, message):
+        with pytest.raises(wu.WikiUpdateInputError) as e:
+            wu.validate_request(
+                doc_id="d:x", expected_revision="r", idempotency_key="k",
+                sources_upsert=upsert,
+            )
+        assert str(e.value) == message
+
+    def test_does_not_use_withdrawn_doc_links_names(self):
+        # Every import in the module, whatever its form (relative or
+        # absolute, one line or several, aliased or not).
+        tree = ast.parse(Path(wu.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
+                "doc_links"
+            ):
+                imported.update(alias.name for alias in node.names)
+        for name in ("SOURCE_KINDS", "source_refs"):
+            assert name not in imported
+            assert not hasattr(wu, name)

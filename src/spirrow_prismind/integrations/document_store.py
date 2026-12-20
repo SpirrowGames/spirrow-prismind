@@ -29,8 +29,14 @@ __all__ = [
     "DocumentStore",
     "DocumentStoreError",
     "DocumentNotFound",
+    "DocumentAlreadyExists",
+    "RevisionMismatch",
+    "ConditionalWriteUnsupported",
     "UnsupportedDocumentFormat",
+    "InternalFieldProtected",
+    "ConcurrentExternalEdit",
     "StoredDoc",
+    "WikiUpdateResult",
     "slugify",
 ]
 
@@ -45,6 +51,52 @@ class DocumentNotFound(DocumentStoreError):
     def __init__(self, doc_id: str):
         self.doc_id = doc_id
         super().__init__(f"Document not found: {doc_id}")
+
+
+class DocumentAlreadyExists(DocumentStoreError):
+    """``create`` found the name taken: nothing was created or overwritten."""
+
+    def __init__(self, path: str):
+        self.path = path
+        super().__init__(f"Document already exists: {path}")
+
+
+class RevisionMismatch(DocumentStoreError):
+    """A conditional write saw a revision other than ``expected_revision``.
+
+    Nothing was written. ``current_revision`` is the revision the store
+    observed at the comparison that failed; ``None`` if the store could not
+    compute one.
+    """
+
+    def __init__(
+        self,
+        doc_id: str,
+        expected_revision: str,
+        current_revision: Optional[str],
+    ):
+        self.doc_id = doc_id
+        self.expected_revision = expected_revision
+        self.current_revision = current_revision
+        super().__init__(
+            f"Revision mismatch for '{doc_id}': expected "
+            f"{expected_revision}, found {current_revision}"
+        )
+
+
+class ConditionalWriteUnsupported(DocumentStoreError):
+    """The store cannot honour ``expected_revision`` / ``frontmatter``.
+
+    Raised before anything is written. ``GoogleDocumentStore`` raises it:
+    it has no revision over the bytes it stores and no frontmatter.
+    """
+
+    def __init__(self, doc_id: str, what: str):
+        self.doc_id = doc_id
+        self.what = what
+        super().__init__(
+            f"Document '{doc_id}': this store does not support {what}"
+        )
 
 
 class UnsupportedDocumentFormat(DocumentStoreError):
@@ -64,6 +116,66 @@ class UnsupportedDocumentFormat(DocumentStoreError):
         )
 
 
+class InternalFieldProtected(DocumentStoreError):
+    """A normal save tried to set, change or remove a Prismind-only field.
+
+    The fields are ``sources``, ``ingested`` and ``prismind_idempotency``
+    (``wiki_update.INTERNAL_FIELDS``). Only ``update_wiki_page`` changes
+    them; a normal save that omits them keeps them, and one that repeats
+    the stored value exactly (type included) is accepted and keeps the
+    stored value. Nothing was written (thread
+    T-prismind-idempotent-atomic-update, msg-869 §5 / msg-871 R7; pinned
+    by ``tests/test_wiki_update.py::TestNormalSaveKeepsInternalFields``).
+    """
+
+    def __init__(self, doc_id: str, field_name: str, why: str):
+        self.doc_id = doc_id
+        self.field_name = field_name
+        super().__init__(
+            f"Document '{doc_id}': '{field_name}' is kept by Prismind and "
+            f"cannot be {why} by a normal save"
+        )
+
+
+class ConcurrentExternalEdit(DocumentStoreError):
+    """An unconditional write saw the bytes change between its two reads.
+
+    Raised only for a document that carries a ``current`` idempotency
+    record, whose materialisation must come from the bytes actually being
+    replaced (msg-875 R4'''). Nothing was written (pinned by
+    ``tests/test_wiki_update.py::TestConcurrentExternalEdit``).
+    """
+
+    def __init__(self, doc_id: str):
+        self.doc_id = doc_id
+        super().__init__(
+            f"Document '{doc_id}' changed on disk while it was being written; "
+            "nothing was written, retry"
+        )
+
+
+@dataclass
+class WikiUpdateResult:
+    """The outcome of decisions 3-6 of ``update_wiki_page`` (msg-867).
+
+    ``status`` is one of ``applied``, ``already_applied``,
+    ``idempotency_conflict``, ``prior_producer_write_exists``,
+    ``revision_mismatch``.
+
+    - ``applied``: ``revision`` is the revision after the write.
+    - ``already_applied``: ``revision`` is the revision the key was applied
+      at, or ``None`` with ``applied_revision_status ==
+      "unknown_after_unmanaged_edit"`` when an unmanaged edit made it
+      unknowable (msg-873 R5').
+    - ``revision_mismatch``: ``current_revision`` is what the store saw.
+    """
+
+    status: str
+    revision: Optional[str] = None
+    applied_revision_status: Optional[str] = None
+    current_revision: Optional[str] = None
+
+
 @dataclass
 class StoredDoc:
     """A document as the backing store sees it.
@@ -81,6 +193,10 @@ class StoredDoc:
     mime_type: str
     path: Optional[str] = None  # filesystem store only; None for Google
     frontmatter: dict[str, Any] = field(default_factory=dict)
+    # ``"sha256:" + hex`` of the file's raw bytes on disk, computed from the
+    # same bytes ``body`` and ``frontmatter`` were decoded from. Filesystem
+    # store only; always None for Google.
+    revision: Optional[str] = None
 
 
 _SLUG_STRIP = re.compile(r"[^\w\s-]", re.UNICODE)
@@ -146,15 +262,56 @@ class DocumentStore(ABC):
         ...
 
     @abstractmethod
-    def write(self, doc_id: str, content: str, *, append: bool = False) -> None:
+    def write(
+        self,
+        doc_id: str,
+        content: Optional[str],
+        *,
+        append: bool = False,
+        expected_revision: Optional[str] = None,
+        frontmatter: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
         """Replace (or append to) a document's body, keeping its id.
+
+        Args:
+            content: New body (or text to append). ``None`` keeps the body.
+            expected_revision: When given, the write is conditional: it
+                fails with :class:`RevisionMismatch` and writes nothing if
+                the document's revision is not this value.
+            frontmatter: When given, replaces the frontmatter wholesale.
+
+        Returns:
+            The revision of the bytes written, or ``None`` for a store
+            without revisions.
 
         Raises:
             DocumentNotFound: no such document.
             UnsupportedDocumentFormat: the document is not rewritable text.
                 Nothing was written.
+            RevisionMismatch: conditional write lost. Nothing was written.
+            ConditionalWriteUnsupported: the store cannot honour
+                ``expected_revision`` / ``frontmatter``. Nothing was written.
         """
         ...
+
+    def apply_wiki_update(
+        self,
+        doc_id: str,
+        *,
+        expected_revision: Any,
+        idempotency_key: Any,
+        content: Any,
+        sources_upsert: Any,
+        expect_no_prior_producer_write: Any,
+    ) -> WikiUpdateResult:
+        """Decisions 2-6 of ``update_wiki_page`` in one atomic write.
+
+        Only the filesystem store implements it. This default refuses with
+        :class:`ConditionalWriteUnsupported` before anything is read or
+        written, as the Google store refuses ``expected_revision``
+        (msg-869 §2).
+        """
+        raise ConditionalWriteUnsupported(doc_id, "update_wiki_page")
 
     @abstractmethod
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:

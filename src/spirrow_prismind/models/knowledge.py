@@ -73,6 +73,25 @@ class DeleteKnowledgeResult:
     rag_deleted: bool = False
     cache_cleared: bool = False
     message: str = ""
+    # Appended after the existing fields so positional constructors keep
+    # their meaning. Pinned by tests/test_knowledge_get_and_delete_guard.py::
+    # TestDeleteKnowledgeResultFields::test_positional_fields_keep_their_order.
+    category: str = ""  # the entry's category, when it was found
+
+
+@dataclass
+class GetKnowledgeResult:
+    """Result of reading one knowledge entry by id.
+
+    ``success`` is False when the RAG server could not be read; ``found``
+    is meaningful only when ``success`` is True.
+    """
+
+    success: bool
+    found: bool = False
+    knowledge: Optional[KnowledgeEntry] = None
+    doc_type: str = ""  # metadata "type" of the returned row: "knowledge", or "" for a legacy untyped row
+    message: str = ""
 
 
 # Knowledge categories

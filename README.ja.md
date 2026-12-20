@@ -156,7 +156,20 @@ thread ごとに別のキー名前空間（`prismind:thread_session:{project}:{u
 | `add_knowledge` | 知見の追加 |
 | `search_knowledge` | 知見の検索 |
 | `update_knowledge` | 既存知見の更新 |
-| `delete_knowledge` | 知見の削除 |
+| `get_knowledge` | ID で知見を 1 件読む(「無い」と「読めない」を区別) |
+| `delete_knowledge` | 共有の知見を ID で削除する(`project` / `category` で安全確認できる)。誰が呼べるかは経路によります(下表) |
+
+**知見を削除できる呼び出し**(T-prismind-delete-knowledge-restoration、裁定 A msg-829。その「enforce_principal の off／on」は設定ではなく、下の transport のモードに当たります。msg-898 / msg-901)
+
+| 経路 | 条件 | 結果 |
+|------|------|------|
+| stdio(`MODE_STDIO`) | 使える `user_name` が設定されている | principal は `user_name`。削除できる。違う `user` を付けると `user_mismatch` |
+| stdio(`MODE_STDIO`) | `user_name` が無い・空・空白だけ | `principal_required` で拒否する。何も削除しない |
+| legacy TCP/SSE app(`MODE_LEGACY`) | principal 無し | ID だけで削除できる。`user` は渡さない。`delete_knowledge.unauthenticated-legacy` のログを出す |
+| principal socket(`MODE_PRINCIPAL`) | principal 無し | `principal_required` で拒否する。何も削除しない |
+| principal socket(`MODE_PRINCIPAL`) | principal あり | 削除できる。違う `user` を付けると `user_mismatch` |
+
+削除が許可された場合、作成者で行を絞ることはありません。`enforce_principal` という設定はありません。legacy TCP/SSE app が動いている間は、principal socket を有効にしても principal 無しの削除は止まりません(同じホストのプロセスは legacy app から削除できます)。止まるのは Phase 2b で legacy mode を外したときです(完了条件は T-prismind-session-user-from-authenticated-principal msg-864)。deploy されている unit(`deploy/spirrow-prismind.service`)は SSE app を `--host 127.0.0.1` で起動するので、そこでは legacy 経路に届くのは Prismind のホスト上のプロセスに限られます。
 
 ### 進捗管理
 | ツール | 説明 |

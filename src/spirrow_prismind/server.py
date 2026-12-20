@@ -7,7 +7,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -40,13 +40,37 @@ from .tools import (
     SessionTools,
     SetupTools,
 )
-from .partition_resolver import PartitionNotFoundError
+from .call_auth import (
+    LEGACY_CONSUMES_USER,
+    LEGACY_F1_REQUIRES_USER,
+    LEGACY_F1_SELECTS_USER,
+    LEGACY_IGNORES_USER,
+    LEGACY_USER,
+    MODE_LEGACY,
+    MODE_STDIO,
+    NETWORK_MODES,
+    NETWORK_REFUSED_TOOLS,
+    USER_SCOPED,
+    CallAuth,
+    UserAuthError,
+    build_inventory,
+    unscoped,
+    user_scoped,
+)
+from .partition_resolver import PartitionNotFoundError, normalize_author
 from .integrations.memory_client import (
     EMBODIMENT_VALUES,
     EmbodimentValueError,
     validate_embodiment,
 )
 from .tools.session_tools import SessionPartitionError, validate_explicit_user
+from .principal_socket import (
+    PRINCIPAL_META_KEY,
+    PRINCIPAL_SOCKET_DIR,
+    PRINCIPAL_SOCKET_PATH,
+    open_principal_listener,
+    resolve_production_identity,
+)
 from .transport import ToolWorkerMonitor, parse_args, serve_sse
 
 logger = logging.getLogger(__name__)
@@ -80,32 +104,140 @@ def _partition_error_response(e: Exception) -> dict:
     return response
 
 
-def _explicit_user(args: dict) -> Any:
-    """The caller's ``user`` argument, telling omission from explicit null.
+def principal_call_auth(meta: Any) -> CallAuth:
+    """The CallAuth of one call on the principal socket, from its ``_meta``.
 
-    This is the one check that needs the raw MCP arguments: a missing ``user``
-    field returns ``None`` (the server resolves the user as before), and a
-    field that is present with JSON ``null`` raises ``SessionPartitionError``
-    instead of collapsing into omission. Any other present value is returned
-    as sent; the session tools validate it (``validate_explicit_user``) before
-    any store access, so the rule lives in one place. The MCP SDK is not
-    relied on to enforce the schema before dispatch. Pinned by
-    ``tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser``.
+    The principal is ``_meta["prismind/principal_user"]``, which Magickit
+    builds from its own authentication of the caller. Tool arguments never
+    supply it. A missing ``_meta``, a missing key or a value that is not a
+    non-blank string gives a CallAuth with no principal, and every
+    ``user_scoped`` call is then refused with ``principal_required``.
+    Pinned by ``tests/test_principal_auth.py::TestPrincipalCallAuth``.
     """
-    if "user" not in args:
-        return None
-    if args["user"] is None:
-        validate_explicit_user(None)  # always raises; one diagnostic text
-    return args["user"]
+    extra = getattr(meta, "model_extra", None) or {}
+    return CallAuth.uds(extra.get(PRINCIPAL_META_KEY))
+
+
+class UserSelection(NamedTuple):
+    """What ``_effective_user`` decided for one ``user_scoped`` call.
+
+    ``user`` is the user the handler acts for (``None``: the handler's
+    default). ``require_user`` and ``user_from_caller`` are set only on the
+    legacy network app for the four F1 session tools
+    (T-prismind-forward-caller-user, PR #49): ``require_user`` is the
+    caller's ``user`` that a session write checks but never selects, and
+    ``user_from_caller`` tells ``SessionTools.start_session`` that ``user``
+    came from an MCP caller.
+    """
+
+    user: Optional[str]
+    require_user: Optional[str] = None
+    user_from_caller: bool = False
+
+
+def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
+    """The user a ``user_scoped`` call acts for. The only reader of ``args["user"]``.
+
+    That this is the only reader is pinned by
+    ``tests/test_call_auth.py::TestClassificationCoverage::test_only_effective_user_reads_user_argument``.
+
+    With a principal (stdio: the configured ``user_name``; the principal
+    socket: the principal Magickit asserted, ``principal_call_auth``) one rule
+    applies
+    to every ``user_scoped`` tool: an absent or ``null`` ``user`` means the
+    principal; a non-string, ``""`` or whitespace-only value raises
+    ``invalid_user``; a value whose ADR-11 normalised form
+    (``normalize_author``) differs from the principal's raises
+    ``user_mismatch``; an alias with the same form acts as the principal.
+    Pinned by ``tests/test_call_auth.py::TestStdioResolver``.
+
+    On stdio with no usable configured ``user_name`` (``principal`` is
+    ``None``) every ``user_scoped`` call raises ``principal_required``.
+    Pinned by ``tests/test_call_auth.py::TestStdioWithoutPrincipal``.
+    On the principal socket with no usable asserted principal every
+    ``user_scoped`` call raises ``principal_required`` too. Pinned by
+    ``tests/test_principal_auth.py::TestDispatchOnPrincipalSocket``.
+
+    On the network app (``unauthenticated-legacy``) the tool's frozen base
+    behaviour applies (``LEGACY_USER``): the caller's ``user`` is passed on,
+    or ``None`` so the handler's default applies. Pinned against the base
+    revision by ``tests/test_legacy_user_frozen.py``. The four F1 session
+    tools follow F1's rules there instead (the follow-up thread's "base with
+    #49" rule, msg-524): ``start_session`` reads the partition of the
+    caller's ``user`` (``LEGACY_F1_SELECTS_USER``), and the three session
+    writes keep the default partition and refuse a ``user`` that differs
+    from it (``LEGACY_F1_REQUIRES_USER``). An explicit JSON ``null`` raises
+    ``SessionPartitionError`` for both. Pinned by
+    ``tests/test_session_forward_user.py`` (legacy CallAuth throughout).
+
+    A legacy ``delete_knowledge`` (the one deliberate exception to the
+    ``LEGACY_USER`` freeze) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
+    on this module's logger before the deletion runs. It lives in this legacy
+    branch so it goes away with the legacy mode in Phase 2b. Pinned by
+    ``tests/test_delete_knowledge_restoration.py::TestLegacyNoPrincipal::test_deletes_by_id_and_logs``.
+    """
+    if auth.mode == MODE_LEGACY:
+        kind = LEGACY_USER.get(tool)
+        if tool == "delete_knowledge":
+            logger.warning(
+                "delete_knowledge.unauthenticated-legacy: no principal on the "
+                "legacy TCP/SSE app; deleting knowledge_id=%r by ID only",
+                args.get("knowledge_id"),
+            )
+        if kind == LEGACY_CONSUMES_USER:
+            return UserSelection(args.get("user"))
+        if kind == LEGACY_IGNORES_USER:
+            return UserSelection(None)
+        if kind in (LEGACY_F1_SELECTS_USER, LEGACY_F1_REQUIRES_USER):
+            # F1 tells omission from JSON null: a missing field is None (the
+            # server resolves the user as before); an explicit null is
+            # refused, not collapsed into omission. Any other value is passed
+            # as sent and validated by the session tools before any store
+            # access (validate_explicit_user). Pinned by
+            # tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser.
+            explicit = None
+            if "user" in args:
+                explicit = args["user"]
+                if explicit is None:
+                    validate_explicit_user(None)  # always raises
+            if kind == LEGACY_F1_SELECTS_USER:
+                return UserSelection(explicit, user_from_caller=True)
+            return UserSelection(None, require_user=explicit)
+        raise UserAuthError(
+            "principal_required", f"{tool} has no legacy behaviour recorded"
+        )
+    if auth.principal is None:
+        raise UserAuthError(
+            "principal_required",
+            (
+                f"{tool} needs a caller, and no user_name is configured"
+                if auth.mode == MODE_STDIO
+                else f"{tool} needs a caller, and this call asserts no principal"
+            ),
+        )
+
+    if args.get("user") is None:
+        return UserSelection(auth.principal)
+    value = args["user"]
+    if not isinstance(value, str) or not value.strip():
+        raise UserAuthError(
+            "invalid_user", f"user must be a non-empty string (got {value!r})"
+        )
+    if normalize_author(value) != normalize_author(auth.principal):
+        raise UserAuthError(
+            "user_mismatch",
+            f"user {value!r} is not the caller this call is authenticated as",
+        )
+    return UserSelection(auth.principal)
 
 
 def _with_partition(result: Any, response: dict) -> dict:
-    """Add ``partition`` to a save-type response when the call had a thread.
+    """Add ``partition`` to a save-type response.
 
     The echo is the ``SessionPartition`` the tool resolved and built its store
-    key from (``result.partition``), never the raw tool arguments. Calls
-    without a thread leave ``result.partition`` unset, so their response is
-    unchanged.
+    key from (``result.partition``), never the raw tool arguments. It is set
+    for legacy and threaded calls alike once the key was built; an early
+    exit leaves it unset.
     """
     if result.partition is not None:
         response["partition"] = result.partition.to_dict()
@@ -140,17 +272,21 @@ _CATALOG_TOOLS = frozenset({
 })
 
 # Tool definitions
-TOOLS = [
+# Every tool is wrapped in ``user_scoped(...)`` or ``unscoped(...)``
+# (call_auth.py): a ``user_scoped`` tool selects a user per call through
+# ``_effective_user``; an ``unscoped`` one never reads ``user``.
+# ``TOOL_USER_SCOPE`` maps each tool name to its classification.
+TOOLS, TOOL_USER_SCOPE = build_inventory([
     # Setup Wizard
-    Tool(
+    unscoped(Tool(
         name="get_setup_status",
         description="Get the configuration status of Spirrow-Prismind. Shows required and optional settings with their configured/unconfigured state.",
         inputSchema={
             "type": "object",
             "properties": {},
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="configure",
         description="Update Spirrow-Prismind configuration. Writes settings to config.toml.",
         inputSchema={
@@ -167,8 +303,8 @@ TOOLS = [
             },
             "required": ["setting", "value"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="check_services_status",
         description="Check connection status of RAG and Memory servers. Verifies server availability and collection/schema auto-creation status. Use detailed=true for protocol, latency, and other detailed info.",
         inputSchema={
@@ -181,24 +317,24 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="get_connection_info",
         description="Get current connection information. Shows connection status, latency, and version info for Memory Server, RAG Server, and Google services.",
         inputSchema={
             "type": "object",
             "properties": {},
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="export_server_config",
         description="Export server configuration for team sharing. Outputs in TOML format excluding sensitive information (paths).",
         inputSchema={
             "type": "object",
             "properties": {},
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="import_server_config",
         description="Import shared server configuration. Validates settings and reports any errors.",
         inputSchema={
@@ -211,9 +347,9 @@ TOOLS = [
             },
             "required": ["config"],
         },
-    ),
+    )),
     # Session Management
-    Tool(
+    user_scoped(Tool(
         name="start_session",
         description="Start a session and load saved state. Uses current project if project is not specified. Specify 'author' to restore a specific context-author/role partition. Optionally declare 'embodiment' (ADR-2026-05-29-12 self-declared runtime form); it is validated against the allowed values but not recorded by start_session (declare it on end_session / save_session / update_session_progress to record it).",
         inputSchema={
@@ -242,8 +378,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="end_session",
         description="End the session and save state. Uses current project if project is not specified. Optionally declare 'embodiment' to record on the saved SessionState.",
         inputSchema={
@@ -285,8 +421,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="save_session",
         description="Save session state without ending the session. Uses current project if project is not specified. Optionally declare 'embodiment' to record on SessionState.",
         inputSchema={
@@ -336,8 +472,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="update_session_progress",
         description="Update session progress (phase, task, blockers). Uses current project if project is not specified. Optionally declare 'embodiment' to record on SessionState.",
         inputSchema={
@@ -379,8 +515,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="list_sessions",
         description="List all saved sessions. Can filter by project or user.",
         inputSchema={
@@ -396,8 +532,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="delete_session",
         description="Delete a saved session state for a project.",
         inputSchema={
@@ -422,10 +558,12 @@ TOOLS = [
             },
             "required": ["project"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
+        # The reachability note in this description is pinned by
+        # tests/test_session_thread_partition.py::TestListContextAuthorsResolution::test_listed_variant_is_not_reachable_through_its_canonical_name.
         name="list_context_authors",
-        description="List the distinct context authors/roles that have saved session state for a project. Use this to avoid creating duplicate contexts from naming variations and to check whether your own author's context already exists. Each entry carries an 'identity' object (or null) joined from the cross-project identity record (see upsert_identity), so callers see allowed_roles without a second lookup.",
+        description="List the distinct context authors/roles that have saved session state for a project. Use this to avoid creating duplicate contexts from naming variations and to check whether your own author's context already exists. Each entry carries an 'identity' object (or null) joined from the cross-project identity record (see upsert_identity), so callers see allowed_roles without a second lookup. The author is resolved to its registered identity (ADR-2026-05-29-11: normalised spelling or explicit alias); 'canonical_author' is that name (null when unresolved), the identity is joined on it, and 'unresolved_reason' is null, 'not_found' or 'collision'. Spelling variants stay separate entries. A resolved canonical_author does not mean the listed state is reachable under that name: session tools read only the key built from the canonical name, so an entry stored under another spelling (e.g. 'bohr' when 'Bohr' is registered) is listed with canonical_author 'Bohr' but is not returned by start_session for either spelling.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -440,8 +578,8 @@ TOOLS = [
             },
             "required": ["project"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="get_identity",
         description=(
             "Look up ONE identity record by name (cross-project, read-only). "
@@ -468,8 +606,8 @@ TOOLS = [
             },
             "required": ["identity_name"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="upsert_identity",
         description=(
             "Create or update an identity record (cross-project actor declaration). "
@@ -482,9 +620,27 @@ TOOLS = [
             "independence_class is required on every upsert (re-declared, not preserved) -- "
             "this is the '書き忘れ不能' guarantee. allowed_roles is required unless "
             "keep_allowed_roles=True. persona_description defaults to preserve-on-omit. "
+            "Before writing, the name is checked against the user's identity set as read "
+            "at that moment: a name that would collide with a registered identity after "
+            "normalisation (case / whitespace / '_' / '-') or through an explicit alias is "
+            "refused (success=false, nothing written), and a different spelling never "
+            "updates the existing record. This check is best-effort, not atomic: two "
+            "concurrent registrations of colliding names can both pass it and both be "
+            "written (atomic creation is tracked separately); the resolver then refuses "
+            "the ambiguous name rather than picking one. "
             "The identity record has no embodiment field (removed in ADR-2026-05-29-12 "
             "step (iii) G1); the runtime form is self-declared on session state. A "
-            "non-null embodiment argument is refused and nothing is written."
+            "non-null embodiment argument is refused and nothing is written. "
+            "Not available on the network transport: every call there is refused and "
+            "nothing is written. A call that passes input-schema validation is refused "
+            "with identity_write_not_available_on_network; one that fails it gets the "
+            "schema validation error instead. Where upsert_identity is available (stdio), "
+            "granting the role 'human' to an identity whose ADR-11 normalized name "
+            "is not 'human' (so 'Human' or ' HUMAN ' count as 'human') is always "
+            "refused; a call that reaches role validation gets "
+            "human_role_grant_not_allowed, and one refused by an earlier check "
+            "(embodiment, allowed_roles type, keep_allowed_roles conflict) gets "
+            "that check's refusal instead."
         ),
         inputSchema={
             "type": "object",
@@ -519,9 +675,9 @@ TOOLS = [
             },
             "required": ["identity_name", "independence_class"],
         },
-    ),
+    )),
     # Project Management
-    Tool(
+    unscoped(Tool(
         name="setup_project",
         description="Set up a new project. If spreadsheet_id and root_folder_id are omitted, automatically creates them under the projects_folder_id configured in config.toml.",
         inputSchema={
@@ -565,8 +721,8 @@ TOOLS = [
             },
             "required": ["project", "name"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="switch_project",
         description="Switch to a different project.",
         inputSchema={
@@ -579,16 +735,16 @@ TOOLS = [
             },
             "required": ["project"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="list_projects",
         description="Get a list of registered projects.",
         inputSchema={
             "type": "object",
             "properties": {},
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="update_project",
         description="Update project settings.",
         inputSchema={
@@ -635,8 +791,8 @@ TOOLS = [
             },
             "required": ["project"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="delete_project",
         description="Delete project settings. Optionally delete the Google Drive folder as well.",
         inputSchema={
@@ -659,8 +815,8 @@ TOOLS = [
             },
             "required": ["project"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="sync_projects_from_drive",
         description="Sync folder list under projects_folder_id in Google Drive with RAG. Uses Drive as master to add/remove projects.",
         inputSchema={
@@ -673,9 +829,9 @@ TOOLS = [
                 },
             },
         },
-    ),
+    )),
     # Document Operations
-    Tool(
+    unscoped(Tool(
         name="get_document",
         description="Search and retrieve a document.",
         inputSchema={
@@ -703,8 +859,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="create_document",
         description="Create a new document and register it in the catalog.",
         inputSchema={
@@ -742,8 +898,8 @@ TOOLS = [
             },
             "required": ["name", "doc_type", "content", "phase_task"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="update_document",
         description="Update a document.",
         inputSchema={
@@ -778,11 +934,29 @@ TOOLS = [
                     "type": "string",
                     "description": "Project ID (uses current project if omitted)",
                 },
+                "expected_revision": {
+                    "type": "string",
+                    "description": (
+                        "Conditional write: the revision from get_document. "
+                        "If the document's revision differs, nothing is "
+                        "written and conflict=true is returned. Requires "
+                        "content or frontmatter (a metadata-only request is "
+                        "rejected), and cannot be combined with doc_type "
+                        "(a move)."
+                    ),
+                },
+                "frontmatter": {
+                    "type": "object",
+                    "description": (
+                        "Replace the document's frontmatter wholesale "
+                        "(filesystem store). The id cannot be changed."
+                    ),
+                },
             },
             "required": ["doc_id"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="delete_document",
         description="Delete a document and its catalog entries. Requires project name to prevent accidental deletion.",
         inputSchema={
@@ -809,8 +983,8 @@ TOOLS = [
             },
             "required": ["doc_id", "project"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="list_documents",
         description="List documents in a project with filtering and pagination.",
         inputSchema={
@@ -854,17 +1028,17 @@ TOOLS = [
                 },
             },
         },
-    ),
+    )),
     # Document Type Management
-    Tool(
+    unscoped(Tool(
         name="list_document_types",
         description="Get a list of available document types. Returns both global types (shared across projects) and project-specific types. When same type_id exists in both, project type takes precedence.",
         inputSchema={
             "type": "object",
             "properties": {},
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="register_document_type",
         description="Register a new document type. Use scope='global' for types shared across all projects, or scope='project' for project-specific types.",
         inputSchema={
@@ -909,8 +1083,8 @@ TOOLS = [
             },
             "required": ["type_id", "name", "folder_name"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="delete_document_type",
         description="Delete a document type. Use scope='global' for global types, or scope='project' for project-specific types.",
         inputSchema={
@@ -929,8 +1103,8 @@ TOOLS = [
             },
             "required": ["type_id"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="find_similar_document_type",
         description="Find a document type semantically similar to the query. Uses RAG-based semantic search (BGE-M3 embeddings) for multilingual matching. For example, 'api仕様' can match 'api_spec'.",
         inputSchema={
@@ -948,9 +1122,9 @@ TOOLS = [
             },
             "required": ["type_query"],
         },
-    ),
+    )),
     # Catalog Operations
-    Tool(
+    unscoped(Tool(
         name="search_catalog",
         description="Search the document catalog. Uses current project if project is not specified.",
         inputSchema={
@@ -990,8 +1164,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="sync_catalog",
         description="Sync the catalog from Google Sheets to RAG cache.",
         inputSchema={
@@ -1003,8 +1177,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="check_document_links",
         description=(
             "Read-only lint of links between documents (filesystem backend "
@@ -1073,9 +1247,9 @@ TOOLS = [
                 },
             },
         },
-    ),
+    )),
     # Knowledge Operations
-    Tool(
+    unscoped(Tool(
         name="add_knowledge",
         description="Add a knowledge entry to RAG. Store insights, tips, best practices, and lessons learned.",
         inputSchema={
@@ -1105,8 +1279,8 @@ TOOLS = [
             },
             "required": ["content", "category"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="search_knowledge",
         description="Search knowledge entries. Find relevant insights, tips, and lessons learned.",
         inputSchema={
@@ -1129,6 +1303,24 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Tag filter (AND condition)",
                 },
+                # "never returned" is pinned by
+                # tests/test_rag_client_knowledge_where.py::test_post_filter_drops_excluded_even_if_server_ignores_nin
+                # and tests/test_knowledge_exclude_categories.py::TestKnowledgeToolsCachePaths.
+                "exclude_categories": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Categories to leave out. Each name is matched after "
+                        "trimming surrounding whitespace, and blank names are "
+                        "ignored. Omitted or empty excludes "
+                        "nothing; entries without a category are never "
+                        "excluded. The exclusion is sent to the RAG server "
+                        "with the search, and results are filtered again "
+                        "afterwards, so excluded categories are never "
+                        "returned; if the RAG server ignores the filter, "
+                        "fewer than `limit` results may come back."
+                    ),
+                },
                 "include_general": {
                     "type": "boolean",
                     "description": "Include general (non-project) knowledge",
@@ -1142,8 +1334,8 @@ TOOLS = [
             },
             "required": ["query"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="update_knowledge",
         description="Update an existing knowledge entry.",
         inputSchema={
@@ -1173,8 +1365,8 @@ TOOLS = [
             },
             "required": ["knowledge_id"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="delete_knowledge",
         description="Delete a knowledge entry from RAG.",
         inputSchema={
@@ -1188,12 +1380,38 @@ TOOLS = [
                     "type": "string",
                     "description": "Project name for verification (optional safety check)",
                 },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Category for verification (optional safety check). "
+                        "When given, an entry whose category differs is not "
+                        "deleted. Omitted or empty: no category check."
+                    ),
+                },
             },
             "required": ["knowledge_id"],
         },
-    ),
+    )),
+    unscoped(Tool(
+        name="get_knowledge",
+        description=(
+            "Read one knowledge entry by ID. Tells 'not found' "
+            "(success=true, found=false) apart from 'could not read' "
+            "(success=false)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "knowledge_id": {
+                    "type": "string",
+                    "description": "ID of the knowledge entry to read",
+                },
+            },
+            "required": ["knowledge_id"],
+        },
+    )),
     # Progress Management
-    Tool(
+    unscoped(Tool(
         name="get_progress",
         description="Get project progress from Google Sheets.",
         inputSchema={
@@ -1209,8 +1427,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="update_task_status",
         description="Update task status in Google Sheets.",
         inputSchema={
@@ -1261,8 +1479,8 @@ TOOLS = [
             },
             "required": ["task_id", "status", "phase"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="add_task",
         description="Add a new task to the progress sheet.",
         inputSchema={
@@ -1308,8 +1526,8 @@ TOOLS = [
             },
             "required": ["phase", "task_id", "name"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="complete_task",
         description="Mark a task as completed. Convenience method that sets status to 'completed'.",
         inputSchema={
@@ -1334,8 +1552,8 @@ TOOLS = [
             },
             "required": ["task_id", "phase"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="start_task",
         description="Mark a task as in progress. Convenience method that sets status to 'in_progress'.",
         inputSchema={
@@ -1356,8 +1574,8 @@ TOOLS = [
             },
             "required": ["task_id", "phase"],
         },
-    ),
-    Tool(
+    )),
+    unscoped(Tool(
         name="block_task",
         description="Mark a task as blocked with blockers list.",
         inputSchema={
@@ -1383,8 +1601,8 @@ TOOLS = [
             },
             "required": ["task_id", "blockers", "phase"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="get_task",
         description="Get a single task by ID.",
         inputSchema={
@@ -1409,8 +1627,8 @@ TOOLS = [
             },
             "required": ["task_id", "phase"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="delete_task",
         description="Delete a task from the progress sheet. Also cleans up blocked_by references in other tasks.",
         inputSchema={
@@ -1435,8 +1653,8 @@ TOOLS = [
             },
             "required": ["task_id", "phase"],
         },
-    ),
-    Tool(
+    )),
+    user_scoped(Tool(
         name="update_task",
         description="Update a task with any combination of fields. Supports updating name, description, status, priority, category, blocked_by, blockers, and moving to a new phase.",
         inputSchema={
@@ -1495,9 +1713,9 @@ TOOLS = [
             },
             "required": ["task_id", "phase"],
         },
-    ),
+    )),
     # Summary Operations
-    Tool(
+    unscoped(Tool(
         name="update_summary",
         description="Update the project summary sheet with information like description, current phase, and task counts.",
         inputSchema={
@@ -1530,8 +1748,8 @@ TOOLS = [
                 },
             },
         },
-    ),
-]
+    )),
+])
 
 
 class PrismindServer:
@@ -1540,6 +1758,12 @@ class PrismindServer:
     def __init__(self):
         """Initialize the server."""
         self.server = Server("spirrow-prismind")
+        # Phase 2a: the MCP server behind the principal socket. Same tools,
+        # same dispatch; its call handler builds CallAuth from the principal
+        # Magickit asserts in _meta (principal_call_auth). Only connections
+        # whose kernel-reported peer uid is Magickit's ever reach it
+        # (principal_socket.peer_checked_protocol).
+        self.principal_server = Server("spirrow-prismind")
         self.config = None
         self._initialized = False
         
@@ -1559,6 +1783,12 @@ class PrismindServer:
         self._catalog_tools: Optional[CatalogTools] = None
         self._knowledge_tools: Optional[KnowledgeTools] = None
         self._progress_tools: Optional[ProgressTools] = None
+
+        # The transport this server answers on, set by run() / run_sse(). It
+        # decides the CallAuth every MCP message gets (_call_auth): stdio
+        # vouches for the configured user_name; anything else is the
+        # unauthenticated-legacy network app.
+        self._transport: Optional[str] = None
 
         # Tool bodies are synchronous (disk, HTTP, Google APIs). Run them off
         # the event loop so a long call such as a full sync_catalog cannot
@@ -1598,6 +1828,15 @@ class PrismindServer:
         async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return await self._handle_tool_call(name, arguments)
 
+        @self.principal_server.list_tools()
+        async def principal_list_tools() -> list[Tool]:
+            return TOOLS
+
+        @self.principal_server.call_tool()
+        async def principal_call_tool(name: str, arguments: dict) -> list[TextContent]:
+            auth = principal_call_auth(self.principal_server.request_context.meta)
+            return await self._handle_tool_call(name, arguments, auth)
+
     async def _ensure_initialized(self, timeout: float = 30.0):
         """Ensure the server is initialized.
 
@@ -1629,10 +1868,15 @@ class PrismindServer:
             connect_timeout=3.0,
         )
 
+        # protocol "file" raises here when the store file is missing,
+        # unreadable or malformed, or the platform has no fcntl: startup
+        # stops instead of running on an empty store
+        # (tests/test_memory_backends.py::TestServerStartupFileMode::test_missing_or_malformed_store_stops_startup).
         self._memory_client = MemoryClient(
             base_url=self.config.memory_url,
             connect_timeout=3.0,
             protocol=self.config.memory_type,
+            file_path=self.config.memory_file_path,
         )
 
         # Log service availability (RAG/Memory are optional)
@@ -1643,9 +1887,9 @@ class PrismindServer:
                 "Knowledge/catalog search features will be limited."
             )
         if not self._memory_client.is_available:
-            logger.info(
-                "Memory server is not available (optional). "
-                "Session state will use local file storage."
+            logger.error(
+                "Memory backend is not available; session, identity and "
+                "other memory operations will fail (no local fallback)."
             )
         
         # Google clients require OAuth credentials
@@ -1821,16 +2065,35 @@ class PrismindServer:
             logger.warning(f"Failed to load Google credentials: {e}")
             return None
 
+    def _call_auth(self) -> CallAuth:
+        """The CallAuth for one MCP message, built fresh each time.
+
+        stdio is the local operator interface, so its principal is the
+        configured ``user_name``
+        (``tests/test_call_auth.py::TestStdioConstructor``). Every other
+        server (the SSE app, or one not started through run()/run_sse())
+        is ``unauthenticated-legacy``.
+        """
+        if self._transport == "stdio":
+            return CallAuth.stdio(self.config.user_name if self.config else None)
+        return CallAuth.legacy()
+
     async def _handle_tool_call(
         self,
         name: str,
         arguments: dict,
+        auth: Optional[CallAuth] = None,
     ) -> list[TextContent]:
-        """Handle a tool call."""
+        """Handle a tool call.
+
+        ``auth`` is for tests that inject a caller; the MCP handler leaves it
+        ``None`` and ``_dispatch_tool`` builds the transport's CallAuth for
+        this message.
+        """
         await self._ensure_initialized()
         
         try:
-            result = await self._dispatch_tool(name, arguments)
+            result = await self._dispatch_tool(name, arguments, auth)
             return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False, default=str))]
         except Exception as e:
             logger.exception(f"Tool call failed: {name}")
@@ -1839,12 +2102,22 @@ class PrismindServer:
                 "error": str(e),
             }, ensure_ascii=False))]
 
-    async def _dispatch_tool(self, name: str, args: dict) -> dict:
-        """Dispatch a tool call on a worker thread, off the event loop."""
+    async def _dispatch_tool(
+        self, name: str, args: dict, auth: Optional[CallAuth] = None
+    ) -> dict:
+        """Dispatch a tool call on a worker thread, off the event loop.
+
+        ``auth`` travels with the call as an argument. This is the one place
+        a missing ``auth`` is filled in, and it is filled from the transport
+        (``_call_auth``), never with a fixed policy; the layers below require
+        it.
+        """
         loop = asyncio.get_running_loop()
+        if auth is None:
+            auth = self._call_auth()
         if name not in _CATALOG_TOOLS:
             return await loop.run_in_executor(
-                self._tool_executor, self._run_on_tool_worker, name, args
+                self._tool_executor, self._run_on_tool_worker, name, args, auth
             )
 
         executor = self._tool_executor
@@ -1858,7 +2131,7 @@ class PrismindServer:
                 if executor is self._tool_executor
                 else self._dispatch_tool_sync
             )
-            future = loop.run_in_executor(executor, work, name, args)
+            future = loop.run_in_executor(executor, work, name, args, auth)
         except BaseException:
             self._catalog_lock.release()
             raise
@@ -1888,13 +2161,33 @@ class PrismindServer:
             self._document_store, FilesystemDocumentStore
         )
 
-    def _run_on_tool_worker(self, name: str, args: dict) -> dict:
+    def _run_on_tool_worker(self, name: str, args: dict, auth: CallAuth) -> dict:
         """Run a tool on the tool worker, recording it for /health."""
         with self._tool_worker.running(name):
-            return self._dispatch_tool_sync(name, args)
+            return self._dispatch_tool_sync(name, args, auth)
 
-    def _dispatch_tool_sync(self, name: str, args: dict) -> dict:
-        """Dispatch tool call to appropriate handler."""
+    def _dispatch_tool_sync(self, name: str, args: dict, auth: CallAuth) -> dict:
+        """Dispatch tool call to appropriate handler.
+
+        ``auth`` is this call's caller. Before any branch runs, a tool in
+        ``NETWORK_REFUSED_TOOLS`` is
+        refused when ``auth`` arrived over the network (``NETWORK_MODES``),
+        and a ``user_scoped`` tool gets its
+        user from ``_effective_user`` -- or is refused there -- before any
+        store access.
+        """
+        if auth.mode in NETWORK_MODES and name in NETWORK_REFUSED_TOOLS:
+            code, message = NETWORK_REFUSED_TOOLS[name]
+            return {"success": False, "error": code, "message": message}
+        selection = UserSelection(None)
+        if TOOL_USER_SCOPE.get(name) == USER_SCOPED:
+            try:
+                selection = _effective_user(name, args, auth)
+            except UserAuthError as e:
+                return e.response()
+            except SessionPartitionError as e:
+                return _partition_error_response(e)
+        user = selection.user
 
         # Setup tools - always available (before full initialization)
         if name == "get_setup_status":
@@ -2085,10 +2378,10 @@ class PrismindServer:
             try:
                 result = self._session_tools.start_session(
                     project=args.get("project"),
-                    user=_explicit_user(args),
+                    user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
-                    user_from_caller=True,
+                    user_from_caller=selection.user_from_caller,
                 )
             except (SessionPartitionError, PartitionNotFoundError) as e:
                 return _partition_error_response(e)
@@ -2109,11 +2402,11 @@ class PrismindServer:
                 "last_summary": result.last_summary,
                 "next_action": result.next_action,
             }
+            if result.partition is not None:
+                response["partition"] = result.partition.to_dict()
             if result.thread_state is not None:
                 response["thread_state"] = result.thread_state
-                if result.partition is not None:
-                    response["partition"] = result.partition.to_dict()
-                else:
+                if result.partition is None:
                     response["reason"] = result.unread_reason
                     response["resolved"] = dict(result.resolved or {})
             return response
@@ -2121,12 +2414,13 @@ class PrismindServer:
         elif name == "end_session":
             try:
                 result = self._session_tools.end_session(
-                    require_user=_explicit_user(args),
+                    require_user=selection.require_user,
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
                     notes=args.get("notes"),
                     project=args.get("project"),
+                    user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
@@ -2145,7 +2439,7 @@ class PrismindServer:
         elif name == "save_session":
             try:
                 result = self._session_tools.save_session(
-                    require_user=_explicit_user(args),
+                    require_user=selection.require_user,
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
@@ -2153,6 +2447,7 @@ class PrismindServer:
                     current_phase=args.get("current_phase"),
                     current_task=args.get("current_task"),
                     project=args.get("project"),
+                    user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
@@ -2170,12 +2465,13 @@ class PrismindServer:
         elif name == "update_session_progress":
             try:
                 result = self._session_tools.update_progress(
-                    require_user=_explicit_user(args),
+                    require_user=selection.require_user,
                     current_phase=args.get("current_phase"),
                     current_task=args.get("current_task"),
                     completed_task=args.get("completed_task"),
                     blockers=args.get("blockers"),
                     project=args.get("project"),
+                    user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
                     embodiment=args.get("embodiment"),
@@ -2193,7 +2489,7 @@ class PrismindServer:
         elif name == "list_sessions":
             result = self._session_tools.list_sessions(
                 project=args.get("project"),
-                user=args.get("user"),
+                user=user,
             )
             return {
                 "success": result.success,
@@ -2221,7 +2517,7 @@ class PrismindServer:
             try:
                 result = self._session_tools.delete_session(
                     project=args["project"],
-                    user=args.get("user"),
+                    user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
                 )
@@ -2235,13 +2531,11 @@ class PrismindServer:
             }
 
         elif name == "list_context_authors":
-            # NOTE: this dispatch does not thread the caller-supplied user.
-            # The session write tools always write under the server-resolved
-            # user (T-prismind-forward-caller-user, scope B: only
-            # start_session reads under a caller-supplied user), so filtering
-            # by a Magickit-supplied user would not match what was written.
-            # Deriving the user from an authenticated principal is tracked in
-            # T-prismind-session-user-from-authenticated-principal.
+            # The output is not filtered by user in PR-1a: without a
+            # principal a filter on the caller's claim protects nothing, and
+            # it would change today's output. ``user`` is still checked by
+            # _effective_user (stdio mismatch rule); filtering to the
+            # effective user arrives with Phase 2.
             result = self._session_tools.list_context_authors(
                 project=args["project"],
             )
@@ -2256,6 +2550,8 @@ class PrismindServer:
                         "current_task": a.current_task,
                         "updated_at": a.updated_at.isoformat() if a.updated_at else None,
                         "identity": a.identity.to_dict() if a.identity else None,
+                        "canonical_author": a.canonical_author,
+                        "unresolved_reason": a.unresolved_reason,
                     }
                     for a in result.authors
                 ],
@@ -2270,7 +2566,7 @@ class PrismindServer:
             # dropped it could miss the record it just wrote.
             get_result = self._session_tools.get_identity(
                 identity_name=args["identity_name"],
-                user=args.get("user"),
+                user=user,
             )
             return {
                 "success": get_result.success,
@@ -2308,14 +2604,17 @@ class PrismindServer:
                 allowed_roles=args.get("allowed_roles"),
                 keep_allowed_roles=args.get("keep_allowed_roles", False),
                 persona_description=args.get("persona_description"),
-                user=args.get("user"),
+                user=user,
             )
-            return {
+            out = {
                 "success": result.success,
                 "identity": result.identity.to_dict() if result.identity else None,
                 "created": result.created,
                 "message": result.message,
             }
+            if result.error:
+                out["error"] = result.error
+            return out
 
         # Project Management
         elif name == "setup_project":
@@ -2449,6 +2748,7 @@ class PrismindServer:
                     "content": result.document.content,
                     "source": result.document.source,
                     "metadata": result.document.metadata,
+                    "revision": result.document.revision,
                 }
             
             if result.candidates:
@@ -2477,6 +2777,8 @@ class PrismindServer:
                 "source": result.source,
                 "catalog_registered": result.catalog_registered,
                 "message": result.message,
+                "revision": result.revision,
+                "already_exists": result.already_exists,
             }
         
         elif name == "update_document":
@@ -2495,12 +2797,17 @@ class PrismindServer:
                 append=args.get("append", False),
                 metadata=metadata if metadata else None,
                 project=args.get("project"),
+                expected_revision=args.get("expected_revision"),
+                frontmatter=args.get("frontmatter"),
             )
             return {
                 "success": result.success,
                 "doc_id": result.doc_id,
                 "updated_fields": result.updated_fields,
                 "message": result.message,
+                "revision": result.revision,
+                "conflict": result.conflict,
+                "current_revision": result.current_revision,
             }
 
         elif name == "delete_document":
@@ -2682,6 +2989,7 @@ class PrismindServer:
                 tags=args.get("tags"),
                 include_general=args.get("include_general", True),
                 limit=args.get("limit", 5),
+                exclude_categories=args.get("exclude_categories"),
             )
             return {
                 "success": result.success,
@@ -2717,17 +3025,42 @@ class PrismindServer:
             }
 
         elif name == "delete_knowledge":
+            # Shared knowledge: once _effective_user lets the call through,
+            # any caller may delete any entry by ID. The caller's ``user`` is
+            # never passed on (T-prismind-delete-knowledge-restoration D3).
             result = self._knowledge_tools.delete_knowledge(
                 knowledge_id=args.get("knowledge_id", ""),
                 project=args.get("project"),
-                user=user,
+                category=args.get("category") or None,
             )
             return {
                 "success": result.success,
                 "knowledge_id": result.knowledge_id,
                 "project": result.project,
+                "category": result.category,
                 "rag_deleted": result.rag_deleted,
                 "cache_cleared": result.cache_cleared,
+                "message": result.message,
+            }
+
+        elif name == "get_knowledge":
+            result = self._knowledge_tools.get_knowledge(
+                knowledge_id=args.get("knowledge_id", ""),
+            )
+            entry = result.knowledge
+            return {
+                "success": result.success,
+                "found": result.found,
+                "knowledge": None if entry is None else {
+                    "knowledge_id": entry.knowledge_id,
+                    "content": entry.content,
+                    "category": entry.category,
+                    "project": entry.project or "",
+                    "tags": entry.tags,
+                    "source": entry.source or "",
+                    "created_at": str(entry.created_at or ""),
+                    "type": result.doc_type,
+                },
                 "message": result.message,
             }
 
@@ -2781,7 +3114,7 @@ class PrismindServer:
                 category=args.get("category"),
                 blocked_by=args.get("blocked_by"),
                 project=args.get("project"),
-                user=args.get("user"),
+                user=user,
             )
             return {
                 "success": result.success,
@@ -2801,7 +3134,7 @@ class PrismindServer:
                 "description": args.get("description", ""),
                 "project": args.get("project"),
                 "blocked_by": args.get("blocked_by"),
-                "user": args.get("user"),
+                "user": user,
             }
             # Forward priority/category only when caller supplied them so the
             # function-level defaults ("medium" / "") still apply.
@@ -2875,7 +3208,7 @@ class PrismindServer:
                 task_id=args["task_id"],
                 phase=args.get("phase"),
                 project=args.get("project"),
-                user=args.get("user"),
+                user=user,
             )
             task_dict = None
             if result.task:
@@ -2905,7 +3238,7 @@ class PrismindServer:
                 task_id=args["task_id"],
                 phase=args.get("phase"),
                 project=args.get("project"),
-                user=args.get("user"),
+                user=user,
             )
             return {
                 "success": result.success,
@@ -2931,7 +3264,7 @@ class PrismindServer:
                 blockers=args.get("blockers"),
                 new_phase=args.get("new_phase"),
                 project=args.get("project"),
-                user=args.get("user"),
+                user=user,
             )
             return {
                 "success": result.success,
@@ -2968,6 +3301,7 @@ class PrismindServer:
 
     async def run(self):
         """Run the server over stdio."""
+        self._transport = "stdio"
         async with stdio_server() as (read_stream, write_stream):
             await self.server.run(
                 read_stream,
@@ -2975,21 +3309,50 @@ class PrismindServer:
                 self.server.create_initialization_options(),
             )
 
-    async def run_sse(self, host: str, port: int):
+    async def run_sse(
+        self, host: str, port: int, principal_peer_uid: Optional[int] = None
+    ):
         """Run the server over HTTP/SSE, owning the listening socket itself.
 
         This replaces the previous deployment shape (stdio behind
         ``npx mcp-proxy``), where the process that held the socket and the
         process that answered MCP were different and only one of them was
         supervised. See ``transport.py`` for the failure that motivated it.
+
+        With ``principal_peer_uid`` (Phase 2a) the principal socket is opened
+        first -- uid rule, directory, stale socket, bind, ``listen`` -- and any
+        refusal raises before the TCP app starts or tells systemd READY
+        (``tests/test_principal_auth.py::TestStartupRefusal``). The
+        TCP app keeps its ``unauthenticated-legacy`` mode until 2b.
         """
-        await serve_sse(
-            self.server,
-            host=host,
-            port=port,
-            tool_count=len(TOOLS),
-            tool_worker=self._tool_worker,
-        )
+        self._transport = "sse"
+        listener = None
+        allowed_uid: Optional[int] = None
+        if principal_peer_uid is not None:
+            identity = resolve_production_identity(principal_peer_uid)
+            allowed_uid = identity.allowed_uid
+            listener = open_principal_listener(
+                PRINCIPAL_SOCKET_DIR, PRINCIPAL_SOCKET_PATH, identity
+            )
+            logger.info(
+                "principal socket listening on %s for peer uid %d",
+                PRINCIPAL_SOCKET_PATH,
+                allowed_uid,
+            )
+        try:
+            await serve_sse(
+                self.server,
+                host=host,
+                port=port,
+                tool_count=len(TOOLS),
+                tool_worker=self._tool_worker,
+                principal_server=self.principal_server if listener else None,
+                principal_sock=listener.sock if listener else None,
+                principal_peer_uid=allowed_uid,
+            )
+        finally:
+            if listener is not None:
+                listener.close()
 
 
 def main(argv: Optional[list[str]] = None):
@@ -3003,7 +3366,11 @@ def main(argv: Optional[list[str]] = None):
 
     server = PrismindServer()
     if args.transport == "sse":
-        asyncio.run(server.run_sse(args.host, args.port))
+        asyncio.run(
+            server.run_sse(
+                args.host, args.port, principal_peer_uid=args.principal_peer_uid
+            )
+        )
     else:
         asyncio.run(server.run())
 

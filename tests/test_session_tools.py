@@ -735,7 +735,15 @@ class TestDeleteSession:
 
 
 class TestContextAuthorPartition:
-    """Tests for context-author partitioning of session state."""
+    """Tests for context-author partitioning of session state.
+
+    The session tools resolve a non-empty author to a registered identity
+    (ADR-2026-05-29-11; legacy keys too since thread
+    T-prismind-adr11-resolver-remaining-paths rev3 §1), so ``_setup`` also
+    registers the authors these tests write under.
+    """
+
+    AUTHORS = ("claude.ai", "claude-code")
 
     def _setup(self, project_tools, project):
         project_tools.setup_project(
@@ -746,6 +754,12 @@ class TestContextAuthorPartition:
             create_sheets=False,
             create_folders=False,
         )
+        memory = project_tools.memory
+        from spirrow_prismind.integrations.memory_client import Identity
+        for name in self.AUTHORS:
+            memory.save_identity(Identity(
+                identity_name=name, user="test_user", independence_class="main-chain",
+            ))
 
     def test_authors_have_isolated_contexts(self, session_tools, project_tools):
         """Different authors save independent contexts under the same project."""
@@ -1065,11 +1079,14 @@ class TestUpsertIdentity:
             project="join_proj", summary="design", current_task="T-arch",
             author="Heisenberg",
         )
-        # Save a second author with no identity record
-        session_tools.save_session(
-            project="join_proj", summary="impl", current_task="T-impl",
-            author="claude-code",
-        )
+        # A second author with no identity record. The session tools refuse
+        # an unregistered author (ADR-11, rev3 §1), so this is pre-existing
+        # data written straight to the store.
+        from spirrow_prismind.integrations.memory_client import SessionState
+        session_tools.memory.save_session_state(SessionState(
+            project="join_proj", user="test_user", author="claude-code",
+            current_task="T-impl", last_summary="impl",
+        ))
 
         result = session_tools.list_context_authors(project="join_proj")
         assert result.success is True
@@ -1084,6 +1101,8 @@ class TestUpsertIdentity:
 
         no_ident_entry = by_author["claude-code"]
         assert no_ident_entry.identity is None
+        assert no_ident_entry.canonical_author is None
+        assert no_ident_entry.unresolved_reason == "not_found"
 
     def test_identity_is_cross_project(self, session_tools, project_tools):
         """The same identity surfaces under multiple projects."""
@@ -1166,6 +1185,11 @@ class TestUpsertIdentity:
             allowed_roles=["naysayer"],
         )
         # Someone else has session state in the project; Einstein does not.
+        session_tools.upsert_identity(
+            identity_name="Heisenberg",
+            independence_class="main-chain",
+            allowed_roles=["implementer"],
+        )
         session_tools.save_session(
             project="gi_proj", summary="impl", author="Heisenberg",
         )

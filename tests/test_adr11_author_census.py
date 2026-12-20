@@ -7,12 +7,18 @@ store; ``now`` is fixed so the 30-day column is deterministic.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
+import os
+import stat
 import sys
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from spirrow_prismind.integrations.memory_client import (
@@ -271,25 +277,16 @@ def test_census_reads_through_get_and_list_keys_only():
 
 
 def test_main_exits_2_without_reading_when_server_unreachable(tmp_path, capsys):
-    class _Down:
-        is_available = False
-        closed = False
+    def handler(request):
+        if request.url.path == "/health":
+            raise httpx.ConnectError("refused", request=request)
+        raise AssertionError("must not read")  # pragma: no cover
 
-        def get(self, key):  # pragma: no cover - must not be reached
-            raise AssertionError("must not read")
-
-        def list_keys(self, prefix=None):  # pragma: no cover - must not be reached
-            raise AssertionError("must not read")
-
-        def close(self):
-            _Down.closed = True
-
-    cfg = tmp_path / "config.toml"
-    cfg.write_text("", encoding="utf-8")
-    with patch.object(census_mod, "_open_backend", return_value=_Down()):
-        assert census_mod.main(["--config", str(cfg)]) == 2
-    assert _Down.closed
-    assert "unreachable" in capsys.readouterr().err
+    rc, out, err, backend = _main_over_http(tmp_path, capsys, handler)
+    assert rc == 2
+    assert out == ""
+    assert "/health failed" in err
+    assert backend.closed
 
 
 # --- PR #47 gate round 1 (findings 1-5) -----------------------------------
@@ -428,8 +425,9 @@ class TestUnreadable:
         store = _store()
         store.set(f"{IDENTITY_PREFIX}u:Bohr", "{bad")
         md = census_mod.render_markdown(_run(store))
-        assert md.startswith("**INCOMPLETE")
-        assert "| identity | 0 | 0 | 1 | 0 | 0 |" in md
+        assert md.startswith("source: backend\ncomplete: false\n")
+        assert "**INCOMPLETE" in md
+        assert "| identity | 0 | 0 | 1 | 0 | 0 | 0 |" in md
 
     def test_complete_markdown_has_no_incomplete_banner(self):
         md = census_mod.render_markdown(_run(_store(identities=[("u", "Bohr")])))
@@ -551,68 +549,83 @@ class TestPseudonyms:
         assert {labels["a"], labels["b"], labels["c"]} == {"user#2", "user#4", "user#5"}
 
 
-# Finding 5: the successful CLI path over each real backend constructor.
+# --- PR-A2 (msg-448 / msg-450 / msg-452): backend read fail-closed ------------
+#
+# The CLI path over HTTP: ``RestMemoryBackend`` is replaced by a double with
+# the same constructor keywords whose ``_client`` is an ``httpx.Client`` on a
+# ``MockTransport``, so ``StrictRestStore`` judges real ``httpx`` responses.
+# The backend's own ``is_available`` / ``get`` / ``list_keys`` fail the test:
+# the census must not use them (msg-450 Obj-1-5).
 
-class _FakeBackend(MemoryBackend):
-    """Interface-constrained double for Rest/McpMemoryBackend: same
-    constructor keywords, the ``MemoryBackend`` abstract surface, and a
-    write that fails the test."""
-
-    instances: list["_FakeBackend"] = []
-    storage: dict = {}
+class _HttpBackend:
+    instances: list["_HttpBackend"] = []
+    handler = None
 
     def __init__(self, base_url: str = "", connect_timeout: float = 0.0):
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
-        self.reads: list[str] = []
+        self.timeout = 10.0
+        self._client = httpx.Client(transport=httpx.MockTransport(_HttpBackend.handler))
         self.closed = False
-        _FakeBackend.instances.append(self)
+        _HttpBackend.instances.append(self)
 
     @property
-    def is_available(self) -> bool:
-        return True
+    def is_available(self):  # pragma: no cover - must not be reached
+        raise AssertionError("census must judge /health itself")
 
-    def get(self, key):
-        self.reads.append("get")
-        return self.storage.get(key)
+    def get(self, key):  # pragma: no cover - must not be reached
+        raise AssertionError("census must not use the backend's get")
 
-    def list_keys(self, prefix=None):
-        self.reads.append("list_keys")
-        return [k for k in self.storage if not prefix or k.startswith(prefix)]
+    def list_keys(self, prefix=None):  # pragma: no cover - must not be reached
+        raise AssertionError("census must not use the backend's list_keys")
 
     def set(self, key, value):  # pragma: no cover - must not be reached
         raise AssertionError("census must not write")
 
-    def delete(self, key):  # pragma: no cover - must not be reached
-        raise AssertionError("census must not delete")
-
     def close(self):
         self.closed = True
+        self._client.close()
 
 
-class _RestDouble(_FakeBackend):
-    pass
+def _entry_body(entry):
+    return {"value": entry.value, "created_at": entry.created_at,
+            "updated_at": entry.updated_at}
 
 
-class _McpDouble(_FakeBackend):
-    pass
+def _serve(storage, *, health=200, listing=None, get=None, seen=None):
+    """A memory-server handler over ``storage`` (key -> MemoryEntry).
+
+    ``listing(prefix)`` / ``get(key)`` may return an ``httpx.Response`` or
+    raise to override the normal answer; returning ``None`` keeps it.
+    """
+    def handler(request):
+        path = request.url.path
+        if seen is not None:
+            seen.append(path)
+        if path == "/health":
+            return httpx.Response(health, json={"status": "ok"})
+        if path == "/memory":
+            prefix = request.url.params.get("prefix", "")
+            if listing is not None:
+                r = listing(prefix)
+                if r is not None:
+                    return r
+            return httpx.Response(200, json={
+                "keys": sorted(k for k in storage if k.startswith(prefix))})
+        key = path[len("/memory/"):]
+        if get is not None:
+            r = get(key)
+            if r is not None:
+                return r
+        if key not in storage:
+            return httpx.Response(404)
+        return httpx.Response(200, json=_entry_body(storage[key]))
+    return handler
 
 
-@pytest.mark.parametrize("protocol,used,unused", [
-    ("rest", _RestDouble, _McpDouble),
-    ("mcp", _McpDouble, _RestDouble),
-])
-@pytest.mark.parametrize("fmt", ["markdown", "json"])
-def test_main_success_over_backend(tmp_path, capsys, protocol, used, unused, fmt):
-    import json as _json
-
-    # No timestamp: the bucket is "unknown" whatever the real clock says
-    # (main() uses the live clock; TestRecency covers bucket selection).
-    seed = _store(identities=[("u", "Bohr")],
-                  sessions=[dict(project="p", user="u", author="bohr_main",
-                                 updated_at="")])
-    _FakeBackend.instances = []
-    _FakeBackend.storage = dict(seed._storage)
+def _main_over_http(tmp_path, capsys, handler, *args, protocol="rest"):
+    _HttpBackend.instances = []
+    _HttpBackend.handler = handler
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         f'[services]\nmemory_server_url = "http://memory.test:1234"\n'
@@ -620,37 +633,503 @@ def test_main_success_over_backend(tmp_path, capsys, protocol, used, unused, fmt
         encoding="utf-8",
     )
     mc = "spirrow_prismind.integrations.memory_client"
-    rest = used if protocol == "rest" else unused
-    mcp = used if protocol == "mcp" else unused
-    with patch(f"{mc}.RestMemoryBackend", rest), patch(f"{mc}.McpMemoryBackend", mcp), \
+    with patch(f"{mc}.RestMemoryBackend", _HttpBackend), \
+            patch(f"{mc}.McpMemoryBackend", side_effect=AssertionError("no MCP backend")), \
             patch(f"{mc}.MemoryClient", side_effect=AssertionError("no MemoryClient")):
-        rc = census_mod.main(["--config", str(cfg), "--format", fmt])
-    assert rc == 0
-    [backend] = _FakeBackend.instances
-    assert type(backend) is used
-    assert (backend.base_url, backend.connect_timeout) == ("http://memory.test:1234", 3.0)
-    assert set(backend.reads) == {"get", "list_keys"}
-    assert backend.closed
-    assert not hasattr(census_mod, "MemoryClient")
-    out = capsys.readouterr().out
-    if fmt == "json":
-        c = _json.loads(out)
-        assert c["complete"] is True
-        assert c["sessions"]["legacy"]["classes"]["alias"] == {
-            "recent": 0, "older": 0, "unknown": 1}
-    else:
-        assert "| alias | 0 | 0 | 1 |" in out
-
-
-def test_main_exits_3_on_incomplete_census_after_printing(tmp_path, capsys):
-    _FakeBackend.instances = []
-    _FakeBackend.storage = {f"{IDENTITY_PREFIX}u:Bohr": MemoryEntry(key="k", value="{bad")}
-    cfg = tmp_path / "config.toml"
-    cfg.write_text("", encoding="utf-8")
-    mc = "spirrow_prismind.integrations.memory_client"
-    with patch(f"{mc}.RestMemoryBackend", _RestDouble):
-        assert census_mod.main(["--config", str(cfg)]) == 3
+        rc = census_mod.main(["--config", str(cfg), *args])
     captured = capsys.readouterr()
-    assert captured.out.startswith("**INCOMPLETE")
-    assert "incomplete" in captured.err
-    assert _FakeBackend.instances[0].closed
+    backend = _HttpBackend.instances[0] if _HttpBackend.instances else None
+    return rc, captured.out, captured.err, backend
+
+
+def _seed():
+    # No timestamp: the bucket is "unknown" whatever the real clock says.
+    return dict(_store(identities=[("u", "Bohr")],
+                       sessions=[dict(project="p", user="u", author="bohr_main",
+                                      updated_at="")])._storage)
+
+
+class TestStrictRest:
+    @pytest.mark.parametrize("fmt", ["markdown", "json"])
+    def test_success(self, tmp_path, capsys, fmt):
+        seen: list[str] = []
+        rc, out, _err, backend = _main_over_http(
+            tmp_path, capsys, _serve(_seed(), seen=seen), "--format", fmt)
+        assert rc == 0
+        assert (backend.base_url, backend.connect_timeout) == ("http://memory.test:1234", 3.0)
+        assert backend.closed
+        assert seen[0] == "/health"
+        if fmt == "json":
+            c = json.loads(out)
+            assert (c["source"], c["complete"]) == ("backend", True)
+            assert "snapshot" not in c
+            assert c["sessions"]["legacy"]["classes"]["alias"] == {
+                "recent": 0, "older": 0, "unknown": 1}
+        else:
+            assert out.startswith("source: backend\ncomplete: true\n")
+            assert "| alias | 0 | 0 | 1 |" in out
+
+    @pytest.mark.parametrize("status", [404, 500, 302])
+    def test_health_not_2xx_exits_2(self, tmp_path, capsys, status):
+        seen: list[str] = []
+        rc, out, err, backend = _main_over_http(
+            tmp_path, capsys, _serve(_seed(), health=status, seen=seen))
+        assert (rc, out) == (2, "")
+        assert f"HTTP {status}" in err
+        assert seen == ["/health"]
+        assert backend.closed
+
+    @pytest.mark.parametrize("listing,why", [
+        # msg-401: /health answers, /memory is 404 on every prefix.
+        (lambda p: httpx.Response(404), "HTTP 404"),
+        (lambda p: httpx.Response(500), "HTTP 500"),
+        (lambda p: httpx.Response(200, content=b"<html>"), "not JSON"),
+        (lambda p: httpx.Response(200, json={"items": []}), "no 'keys'"),
+        (lambda p: httpx.Response(200, json=["prismind:identity:x"]), "no 'keys'"),
+        (lambda p: httpx.Response(200, json={"keys": "prismind:identity:x"}), "not a list"),
+    ])
+    def test_listing_failure_exits_2(self, tmp_path, capsys, listing, why):
+        rc, out, err, _ = _main_over_http(tmp_path, capsys, _serve(_seed(), listing=listing))
+        assert (rc, out) == (2, "")
+        assert why in err
+
+    # InvalidURL is not an HTTPError and takes no request= (round 4 Obj-4-1).
+    @pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.ConnectError, httpx.InvalidURL])
+    @pytest.mark.parametrize("where", ["/health", "/memory"])
+    def test_transport_failure_exits_2(self, tmp_path, capsys, exc, where):
+        inner = _serve(_seed())
+
+        def handler(request):
+            if request.url.path == where:
+                if exc is httpx.InvalidURL:
+                    raise exc("boom")
+                raise exc("boom", request=request)
+            return inner(request)
+
+        rc, out, err, backend = _main_over_http(tmp_path, capsys, handler)
+        assert (rc, out) == (2, "")
+        assert exc.__name__ in err
+        assert backend.closed
+
+    @pytest.mark.parametrize("keys,why", [
+        (["prismind:identity:x", "prismind:identity:x"], "duplicate"),
+        (["prismind:identity:x", None], "outside the prefix"),
+        (["prismind:session:p:u:x"], "outside the prefix"),
+    ])
+    def test_bad_listing_exits_2(self, tmp_path, capsys, keys, why):
+        def listing(prefix):
+            if prefix == IDENTITY_PREFIX:
+                return httpx.Response(200, json={"keys": keys})
+            return None
+
+        rc, out, err, _ = _main_over_http(tmp_path, capsys, _serve(_seed(), listing=listing))
+        assert (rc, out) == (2, "")
+        assert why in err
+        with pytest.raises(census_mod.SourceError, match=why):
+            census_mod.check_listing(keys, IDENTITY_PREFIX)
+
+    @pytest.mark.parametrize("fmt", ["markdown", "json"])
+    def test_empty_listing_is_complete(self, tmp_path, capsys, fmt):
+        rc, out, _err, _ = _main_over_http(tmp_path, capsys, _serve({}), "--format", fmt)
+        assert rc == 0
+        if fmt == "json":
+            c = json.loads(out)
+            assert (c["source"], c["complete"]) == ("backend", True)
+            assert c["identities"]["identities"] == 0
+        else:
+            assert out.startswith("source: backend\ncomplete: true\n")
+
+    @pytest.mark.parametrize("answer,reason", [
+        (lambda key: httpx.Response(500), "read_error"),
+        (lambda key: httpx.Response(404), "missing"),
+        (lambda key: httpx.Response(200, content=b"not json"), "read_error"),
+        (lambda key: httpx.Response(200, json=["v"]), "read_error"),
+        ("timeout", "read_error"),
+        ("connect", "read_error"),
+    ])
+    @pytest.mark.parametrize("fmt", ["markdown", "json"])
+    def test_get_failure_is_unreadable(self, tmp_path, capsys, answer, reason, fmt):
+        storage = _seed()
+        [ikey] = [k for k in storage if k.startswith(IDENTITY_PREFIX)]
+        inner = _serve(storage)
+
+        def handler(request):
+            if request.url.path == f"/memory/{ikey}":
+                if answer == "timeout":
+                    raise httpx.ReadTimeout("slow", request=request)
+                if answer == "connect":
+                    raise httpx.ConnectError("gone", request=request)
+                return answer(ikey)
+            return inner(request)
+
+        rc, out, err, _ = _main_over_http(tmp_path, capsys, handler, "--format", fmt)
+        assert rc == 3
+        assert "incomplete" in err
+        if fmt == "json":
+            c = json.loads(out)
+            assert (c["source"], c["complete"]) == ("backend", False)
+            assert c["unreadable"]["identity"][reason] == 1
+            assert sum(c["unreadable"]["identity"].values()) == 1
+        else:
+            assert out.startswith("source: backend\ncomplete: false\n")
+            assert "**INCOMPLETE" in out
+
+    def test_mcp_config_exits_2_without_opening(self, tmp_path, capsys):
+        rc, out, err, backend = _main_over_http(
+            tmp_path, capsys, _serve(_seed()), protocol="mcp")
+        assert (rc, out, backend) == (2, "", None)
+        assert "mcp" in err
+
+    def test_entry_shape_matches_rest_backend_get(self):
+        # The census reads a get body the way RestMemoryBackend.get does,
+        # and reuses that backend's client.
+        from spirrow_prismind.integrations import memory_client as mc
+
+        storage = _seed()
+        with patch.object(mc.httpx, "get", return_value=httpx.Response(200)):
+            rb = mc.RestMemoryBackend(base_url="http://memory.test:1234/")
+        rb._client = httpx.Client(transport=httpx.MockTransport(_serve(storage)))
+        try:
+            strict = census_mod.StrictRestStore(rb)
+            for key in storage:
+                assert strict.get(key) == rb.get(key)
+            assert strict.get("prismind:identity:nobody") is None
+            assert strict.list_keys(IDENTITY_PREFIX) == rb.list_keys(IDENTITY_PREFIX)
+        finally:
+            rb.close()
+
+
+# --- PR-A2: the fallback cache source ------------------------------------------
+
+def _stat(size, mtime=1, ctime=1):
+    return SimpleNamespace(st_size=size, st_mtime_ns=mtime, st_ctime_ns=ctime)
+
+
+def _cache_bytes(storage):
+    return json.dumps({k: _entry_body(e) for k, e in storage.items()},
+                      ensure_ascii=False, indent=2).encode("utf-8")
+
+
+class _Reads:
+    """A ``read_once`` double returning scripted ``(bytes, before, after)``."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = 0
+
+    def __call__(self, path):
+        self.calls += 1
+        return self.results.pop(0)
+
+
+def _stable_read(data):
+    return (data, _stat(len(data)), _stat(len(data)))
+
+
+A = b'{"a": {"value": 1}}'
+B = b'{"b": {"value": 2}, "c": {"value": 3}}'
+UNSTABLE = [
+    pytest.param(lambda d: (d, _stat(len(d)), _stat(len(d) + 1)), id="size"),
+    pytest.param(lambda d: (d, _stat(len(d), mtime=1), _stat(len(d), mtime=2)), id="mtime_ns"),
+    pytest.param(lambda d: (d, _stat(len(d), ctime=1), _stat(len(d), ctime=2)), id="ctime_ns"),
+    pytest.param(lambda d: (d, _stat(len(d) + 5), _stat(len(d) + 5)), id="read_length"),
+]
+
+
+class TestFallbackRead:
+    def test_stable_file_is_read_once(self):
+        reads = _Reads(_stable_read(A))
+        data, snap = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 1
+        assert data == {"a": {"value": 1}}
+        assert snap == {"sha256": hashlib.sha256(A).hexdigest(), "size": len(A)}
+
+    @pytest.mark.parametrize("unstable", UNSTABLE)
+    def test_each_difference_is_detected_and_second_read_is_used(self, unstable):
+        reads = _Reads(unstable(A), _stable_read(B))
+        data, snap = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 2
+        assert data == json.loads(B)
+        assert snap == {"sha256": hashlib.sha256(B).hexdigest(), "size": len(B)}
+
+    @pytest.mark.parametrize("unstable", UNSTABLE)
+    def test_two_unstable_reads_stop_without_a_third(self, unstable):
+        reads = _Reads(unstable(A), unstable(B), _stable_read(A))
+        with pytest.raises(census_mod.SourceError, match="changed during the read"):
+            census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 2
+
+    @pytest.mark.parametrize("bad,why", [
+        (b'{"a": {"val', "not JSON"),
+        (b"\xff\xfe", "not JSON"),
+        (b"[1, 2]", "not a JSON object"),
+    ])
+    def test_undecodable_read_is_retried_once(self, bad, why):
+        reads = _Reads(_stable_read(bad), _stable_read(A))
+        data, _ = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert (reads.calls, data) == (2, {"a": {"value": 1}})
+        reads = _Reads(_stable_read(bad), _stable_read(bad), _stable_read(A))
+        with pytest.raises(census_mod.SourceError, match=why):
+            census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 2
+
+    def test_real_read_once_matches_file(self, tmp_path):
+        f = tmp_path / "cache.json"
+        f.write_bytes(B)
+        data, before, after = census_mod._read_once(str(f))
+        assert data == B
+        assert census_mod._stable(data, before, after)
+
+
+class TestFallbackSource:
+    def _cache(self, tmp_path, storage, extra=None):
+        """Write the cache with the real file-store writer
+        (``FileMemoryBackend.set``; the former fallback cache has the same
+        format), so a change to its format reds these tests; ``extra``
+        malformed entries are then spliced into that file. The backend is
+        built by its normal constructor; only the platform pieces (``fcntl``,
+        owner/mode calls, the directory fsync) are stubbed so the writer also
+        runs where they are missing -- the format is what these tests read."""
+        from spirrow_prismind.integrations import memory_client as mc
+
+        f = tmp_path / ".prismind_memory_cache.json"
+        f.write_text("{}", encoding="utf-8")
+        f.chmod(0o600)  # the file store accepts owner-only files only
+        fake_fcntl = SimpleNamespace(LOCK_EX=2, flock=lambda fd, op: None)
+        with patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                patch.object(mc.os, "fchown", lambda *a: None, create=True), \
+                patch.object(mc.os, "fchmod", lambda *a: None, create=True), \
+                patch.object(mc.FileMemoryBackend, "_fsync_dir",
+                             staticmethod(lambda directory: None)):
+            writer = mc.FileMemoryBackend(str(f))
+            for k, e in storage.items():
+                assert writer.set(k, e.value).success
+        if extra:
+            raw = json.loads(f.read_text(encoding="utf-8"))
+            assert set(raw) == set(storage)
+            f.write_text(json.dumps(raw | extra, ensure_ascii=False), encoding="utf-8")
+        return f
+
+    def _main(self, capsys, f, *args):
+        with patch.object(census_mod, "_open_backend",
+                          side_effect=AssertionError("no backend in fallback mode")):
+            rc = census_mod.main(["--config", "does-not-exist.toml", "--source", "fallback",
+                                  "--fallback-file", str(f), *args])
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    @pytest.mark.parametrize("fmt", ["markdown", "json"])
+    def test_complete_fallback(self, tmp_path, capsys, fmt):
+        f = self._cache(tmp_path, _seed())
+        digest = hashlib.sha256(f.read_bytes()).hexdigest()
+        size = f.stat().st_size
+        rc, out, _err = self._main(capsys, f, "--format", fmt)
+        assert rc == 0
+        assert str(tmp_path) not in out and "cache" not in out
+        if fmt == "json":
+            c = json.loads(out)
+            assert (c["source"], c["complete"]) == ("fallback", True)
+            assert c["complete_scope"] == "within source"
+            assert c["snapshot"] == {"sha256": digest, "size": size}
+            assert c["sessions"]["legacy"]["classes"]["alias"]["unknown"] == 1
+        else:
+            assert out.startswith(
+                f"source: fallback\ncomplete: true\nsnapshot: sha256 {digest}, {size} bytes\n")
+            assert "within source fallback only" in out
+            assert "INCOMPLETE" not in out
+
+    @pytest.mark.parametrize("fmt", ["markdown", "json"])
+    def test_value_less_entry_is_incomplete(self, tmp_path, capsys, fmt):
+        f = self._cache(tmp_path, _seed(),
+                        extra={f"{IDENTITY_PREFIX}u:Einstein": {"created_at": ""}})
+        rc, out, err = self._main(capsys, f, "--format", fmt)
+        assert rc == 3
+        assert "incomplete" in err
+        if fmt == "json":
+            c = json.loads(out)
+            assert (c["source"], c["complete"]) == ("fallback", False)
+            assert c["unreadable"]["identity"]["bad_record"] == 1
+        else:
+            assert out.startswith("source: fallback\ncomplete: false\n")
+            assert "**INCOMPLETE" in out
+
+    def test_entry_not_an_object_is_bad_record(self, tmp_path, capsys):
+        f = self._cache(tmp_path, _seed(),
+                        extra={"prismind:session:p:u:x": ["not", "an", "object"]})
+        rc, out, _err = self._main(capsys, f, "--format", "json")
+        assert rc == 3
+        assert json.loads(out)["unreadable"]["legacy"]["bad_record"] == 1
+
+    @pytest.mark.parametrize("content", [b'{"a": ', b"[]", b""])
+    def test_undecodable_file_exits_2(self, tmp_path, capsys, content, monkeypatch):
+        monkeypatch.setattr(census_mod.time, "sleep", lambda s: None)
+        f = tmp_path / "cache.json"
+        f.write_bytes(content)
+        rc, out, err = self._main(capsys, f)
+        assert (rc, out) == (2, "")
+        assert "no census was produced" in err
+
+    def test_missing_file_exits_2(self, tmp_path, capsys):
+        rc, out, err = self._main(capsys, tmp_path / "absent.json")
+        assert (rc, out) == (2, "")
+        assert "unreadable" in err
+
+    def test_fallback_file_is_required(self, capsys):
+        with pytest.raises(SystemExit) as e:
+            census_mod.main(["--source", "fallback"])
+        assert e.value.code == 2
+
+    def test_read_only_file_is_left_unchanged(self, tmp_path, capsys):
+        f = self._cache(tmp_path, _seed())
+        os.chmod(f, stat.S_IREAD)
+        try:
+            before = (f.read_bytes(), f.stat().st_mtime_ns)
+            rc, _out, _err = self._main(capsys, f)
+            assert rc == 0
+            assert (f.read_bytes(), f.stat().st_mtime_ns) == before
+        finally:
+            os.chmod(f, stat.S_IREAD | stat.S_IWRITE)
+
+
+# --- PR #52 gate round 1 ------------------------------------------------------
+
+DEEP = b"[" * 100_000 + b"]" * 100_000
+# One digit over the interpreter's active int/str conversion limit; the
+# big_int cases are skipped when the limit is disabled (0).
+_INT_LIMIT = sys.get_int_max_str_digits()
+DIGITS = "1" * (_INT_LIMIT + 1)
+_needs_int_limit = pytest.mark.skipif(_INT_LIMIT == 0, reason="int/str conversion limit disabled")
+BIG_INT = b'{"a": {"value": ' + DIGITS.encode() + b"}}"
+DUP_MEMBER = b'{"a": {"value": 1}, "a": {"value": 2}}'
+
+
+class TestDecodeBoundaries:
+    """Obj-1-2 / Obj-1-3: duplicate members, deep nesting and over-long
+    integers fail through each boundary's own failure path."""
+
+    @pytest.mark.parametrize("bad", [
+        pytest.param(DUP_MEMBER, id="duplicate"), pytest.param(DEEP, id="deep"),
+        pytest.param(BIG_INT, id="big_int", marks=_needs_int_limit)])
+    def test_decode_source_raises_a_decode_error(self, bad):
+        with pytest.raises(census_mod.DECODE_ERRORS):
+            census_mod.decode_source(bad)
+
+    @pytest.mark.parametrize("bad", [
+        pytest.param(DUP_MEMBER, id="duplicate"), pytest.param(DEEP, id="deep"),
+        pytest.param(BIG_INT, id="big_int", marks=_needs_int_limit)])
+    def test_fallback_retries_then_stops(self, bad):
+        reads = _Reads(_stable_read(bad), _stable_read(A))
+        data, _ = census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert (reads.calls, data) == (2, {"a": {"value": 1}})
+        reads = _Reads(_stable_read(bad), _stable_read(bad))
+        with pytest.raises(census_mod.SourceError, match="not JSON"):
+            census_mod.read_fallback_snapshot("f", read_once=reads, pause=0)
+        assert reads.calls == 2
+
+    def test_fallback_duplicate_record_exits_2(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(census_mod.time, "sleep", lambda s: None)
+        f = tmp_path / "c.json"
+        f.write_bytes(b'{"prismind:identity:u:Bohr": {"value": {"user": "u", '
+                      b'"identity_name": "Bohr"}}, "prismind:identity:u:Bohr": '
+                      b'{"value": {"user": "u", "identity_name": "Einstein"}}}')
+        rc = census_mod.main(["--source", "fallback", "--fallback-file", str(f)])
+        captured = capsys.readouterr()
+        assert (rc, captured.out) == (2, "")
+        assert "duplicate" not in captured.out
+
+    @pytest.mark.parametrize("body", [
+        b'{"keys": ["prismind:identity:u:Bohr"], "keys": []}', DEEP,
+    ], ids=["duplicate_keys_member", "deep"])
+    def test_rest_listing_exits_2(self, tmp_path, capsys, body):
+        def listing(prefix):
+            if prefix == IDENTITY_PREFIX:
+                return httpx.Response(200, content=body)
+            return None
+
+        rc, out, err, _ = _main_over_http(tmp_path, capsys, _serve(_seed(), listing=listing))
+        assert (rc, out) == (2, "")
+        assert "not JSON" in err
+
+    @pytest.mark.parametrize("body", [
+        pytest.param(b'{"value": {"user": "u"}, "value": {"user": "u", '
+                     b'"identity_name": "Bohr"}}', id="duplicate"),
+        pytest.param(DEEP, id="deep"),
+        pytest.param(b'{"value": ' + DIGITS.encode() + b"}", id="big_int",
+                     marks=_needs_int_limit),
+    ])
+    def test_rest_get_is_read_error(self, tmp_path, capsys, body):
+        storage = _seed()
+        [ikey] = [k for k in storage if k.startswith(IDENTITY_PREFIX)]
+        rc, out, _err, _ = _main_over_http(
+            tmp_path, capsys,
+            _serve(storage, get=lambda k: httpx.Response(200, content=body)
+                   if k == ikey else None),
+            "--format", "json")
+        assert rc == 3
+        c = json.loads(out)
+        assert c["complete"] is False
+        assert c["unreadable"]["identity"]["read_error"] == 1
+
+    @pytest.mark.parametrize("value", [
+        pytest.param("[" * 100_000, id="deep"),
+        pytest.param(DIGITS, id="big_int", marks=_needs_int_limit),
+        # Round 2 Obj-2-1: a record stored as a JSON string is held to the
+        # same duplicate-member rule as one stored as an object.
+        pytest.param('{"user": "u", "identity_name": "Bohr", "identity_name": "Einstein"}',
+                     id="duplicate"),
+    ])
+    def test_stored_string_value_is_not_json(self, value):
+        store = _store()
+        store.set(f"{IDENTITY_PREFIX}u:x", value)
+        assert _run(store)["unreadable"]["identity"]["not_json"] == 1
+
+
+@pytest.mark.parametrize("suffix", ["#2", "?2", "%23", "/2", "%2F2"])
+def test_reserved_characters_read_their_own_record(tmp_path, capsys, suffix):
+    # Obj-1-1: a key differing from another only by a reserved character
+    # must not be sent as that other key's request.
+    base = f"{IDENTITY_PREFIX}u:Bohr"
+    storage = {
+        base: MemoryEntry(key=base, value={"user": "u", "identity_name": "Bohr"}),
+        base + suffix: MemoryEntry(key=base + suffix,
+                                   value={"user": "u", "identity_name": "Einstein"}),
+    }
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(request.url.raw_path.decode("ascii"))
+        return _serve(storage)(request)
+
+    rc, out, _err, _ = _main_over_http(tmp_path, capsys, handler, "--format", "json")
+    assert rc == 0
+    c = json.loads(out)
+    assert (c["complete"], c["identities"]["identities"]) == (True, 2)
+    gets = [p for p in seen if p.startswith("/memory/")]
+    assert len(gets) == len(set(gets)) == 2
+    assert all("#" not in p and "?" not in p for p in gets)
+
+
+@pytest.mark.parametrize("bad_key", [
+    pytest.param(IDENTITY_PREFIX + "u:\ud800", id="unpaired_surrogate"),   # round 2 Obj-2-3
+    pytest.param(IDENTITY_PREFIX + "a" * 70_000, id="oversized"),          # round 3 Obj-3-2
+])
+def test_unrequestable_listed_key_is_read_error(tmp_path, capsys, bad_key):
+    # A listed key the request cannot be built for (the URL encoder cannot
+    # represent it, or httpx refuses the URL) is read_error; the readable
+    # sibling record is still counted.
+    storage = _seed()
+
+    def listing(prefix):
+        if prefix == IDENTITY_PREFIX:
+            keys = sorted(k for k in storage if k.startswith(prefix))
+            body = json.dumps({"keys": keys + [bad_key]})
+            return httpx.Response(200, content=body.encode("ascii"))
+        return None
+
+    rc, out, _err, _ = _main_over_http(
+        tmp_path, capsys, _serve(storage, listing=listing), "--format", "json")
+    assert rc == 3
+    c = json.loads(out)
+    assert c["complete"] is False
+    assert c["unreadable"]["identity"]["read_error"] == 1
+    assert c["identities"]["identities"] == 1

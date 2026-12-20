@@ -10,10 +10,25 @@ token_path = "token.json"
 projects_folder_id = ""
 
 [services]
-# Memory Server URL
-memory_server_url = "http://localhost:8080"
-# Memory Server protocol: "rest" (HTTP REST API) or "mcp" (MCP over SSE)
+# Where memory (sessions, identities, current project, ...) is stored.
+#   "file" - one local JSON file at memory_file_path. POSIX only (needs
+#            fcntl); refused at start-up elsewhere. The file must exist as
+#            an owner-only (chmod 600) regular file, not a symlink: it is
+#            never created
+#            automatically. For a new environment, write `{}` to it first.
+#            Stop every process using it before moving or replacing it.
+#   "rest" - a REST memory server at memory_server_url
+#   "mcp"  - an MCP/SSE memory server at memory_server_url
+# There is no fallback between them. With "rest" or "mcp", a server that
+# cannot be reached makes memory operations fail; nothing is written to a
+# local file. With "rest", a 404 is an error for every operation, reading a
+# key included (no "key absent" answer of the REST API has been confirmed).
+# The default is "rest".
 memory_server_type = "rest"
+# Memory Server URL (rest / mcp)
+memory_server_url = "http://localhost:8080"
+# Absolute path of the store file (file)
+# memory_file_path = "/absolute/path/to/memory.json"
 # RAG Server URL (ChromaDB compatible)
 rag_server_url = "http://localhost:8000"
 # RAG collection name

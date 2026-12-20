@@ -4,13 +4,16 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from ..integrations import MemoryClient, RAGClient
+from ..integrations.rag_client import _normalize_excludes
 from ..integrations.lexora_rerank import LexoraReranker
+from ..integrations.rag_client import KNOWLEDGE_ID_PREFIX
 from ..models import (
     AddKnowledgeResult,
     DeleteKnowledgeResult,
+    GetKnowledgeResult,
     KnowledgeEntry,
     SearchKnowledgeResult,
     UpdateKnowledgeResult,
@@ -18,6 +21,49 @@ from ..models import (
 from .project_tools import ProjectTools
 
 logger = logging.getLogger(__name__)
+
+
+KNOWLEDGE_ELIGIBLE = "eligible"
+KNOWLEDGE_NOT_KNOWLEDGE = "not_knowledge"
+KNOWLEDGE_MALFORMED = "malformed"
+
+
+def knowledge_eligibility(doc_id: str, metadata: object) -> str:
+    """Whether a RAG row may be read or deleted as a knowledge entry.
+
+    The collection also holds project_config and catalog rows. A row is
+    eligible only on positive evidence: ``type`` is ``"knowledge"``, or the
+    row is untyped (no metadata, no ``type``, or ``""``) and its id is a
+    knowledge id (``knowledge:...``) -- the legacy rows written before rows
+    carried a type. Any other string type, or an untyped row under another
+    id, is ``not_knowledge``. Metadata that is not a mapping, or a ``type``
+    that is neither a string nor null, is ``malformed``.
+    Pinned by tests/test_knowledge_get_and_delete_guard.py::TestEligibility.
+    """
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        return KNOWLEDGE_MALFORMED
+    doc_type = metadata.get("type")
+    if doc_type is not None and not isinstance(doc_type, str):
+        return KNOWLEDGE_MALFORMED
+    if doc_type == "knowledge":
+        return KNOWLEDGE_ELIGIBLE
+    if doc_type in (None, "") and isinstance(doc_id, str) and doc_id.startswith(
+        KNOWLEDGE_ID_PREFIX
+    ):
+        return KNOWLEDGE_ELIGIBLE
+    return KNOWLEDGE_NOT_KNOWLEDGE
+
+
+def _parse_tags(value) -> list[str]:
+    """Read stored tags: a list, a JSON list string, or a comma-separated string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [t.strip() for t in value.split(",") if t.strip()]
+    return value if isinstance(value, list) else []
 
 
 class KnowledgeTools:
@@ -31,6 +77,10 @@ class KnowledgeTools:
         "落とし穴",
         "設計パターン",
         "その他",
+        # Voxel mesh inspection precedents (spirrow-voxelworld VoxelAtlas).
+        # The record of truth is that repo's ledger; these entries are only
+        # its search index.
+        "voxel-mesh-inspection",
         # Lifecycle management categories (used by Magickit)
         "milestone",
         "velocity",
@@ -345,6 +395,7 @@ class KnowledgeTools:
         include_general: bool = True,
         limit: int = 5,
         user: Optional[str] = None,
+        exclude_categories: Optional[Iterable[str]] = None,
     ) -> SearchKnowledgeResult:
         """Search for knowledge entries.
 
@@ -356,11 +407,19 @@ class KnowledgeTools:
             include_general: Include general (non-project) knowledge
             limit: Maximum results
             user: User ID
+            exclude_categories: Categories to leave out. ``None``, ``[]``
+                and ``[""]`` exclude nothing. Entries with a missing or empty
+                category are never excluded. Applied to the RAG search and
+                to both cache paths (pinned by
+                ``tests/test_knowledge_exclude_categories.py``:
+                ``TestKnowledgeToolsRagPath`` and
+                ``TestKnowledgeToolsCachePaths``).
 
         Returns:
             SearchKnowledgeResult
         """
         user = user or self.user_name
+        excludes = _normalize_excludes(exclude_categories)
 
         # Get current project if not specified
         search_project = project
@@ -376,6 +435,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
+                excludes=excludes,
             )
 
         rerank = self.reranker if (self.reranker and self.reranker.enabled) else None
@@ -392,6 +452,7 @@ class KnowledgeTools:
             project=search_project,  # Always pass project for proper filtering
             tags=tags,
             n_results=n_results,
+            exclude_categories=excludes,
         )
 
         if not result.success:
@@ -403,6 +464,7 @@ class KnowledgeTools:
                 tags=tags,
                 include_general=include_general,
                 limit=limit,
+                excludes=excludes,
             )
         
         # Convert to KnowledgeEntry
@@ -413,21 +475,12 @@ class KnowledgeTools:
             # Parse created_at
             created_at_str = meta.get("created_at", "")
 
-            # Parse tags (handle both list and JSON string)
-            doc_tags = meta.get("tags", [])
-            if isinstance(doc_tags, str):
-                try:
-                    doc_tags = json.loads(doc_tags)
-                except json.JSONDecodeError:
-                    # Try comma-separated
-                    doc_tags = [t.strip() for t in doc_tags.split(",") if t.strip()]
-
             knowledge.append(KnowledgeEntry(
                 knowledge_id=doc.doc_id,
                 content=doc.content,
                 category=meta.get("category", ""),
                 project=meta.get("project"),
-                tags=doc_tags if isinstance(doc_tags, list) else [],
+                tags=_parse_tags(meta.get("tags", [])),
                 source=meta.get("source"),
                 created_at=created_at_str,
                 relevance_score=doc.score,
@@ -477,6 +530,9 @@ class KnowledgeTools:
                         # Apply category filter
                         if category and meta.get("category") != category:
                             continue
+                        # Apply exclude_categories
+                        if meta.get("category") in excludes:
+                            continue
                         # Apply tags filter
                         if tags:
                             entry_tags = meta.get("tags", [])
@@ -517,6 +573,7 @@ class KnowledgeTools:
         tags: Optional[list[str]],
         include_general: bool,
         limit: int,
+        excludes: tuple[str, ...] = (),
     ) -> SearchKnowledgeResult:
         """Search knowledge from local cache only.
 
@@ -529,6 +586,8 @@ class KnowledgeTools:
             tags: Tags filter
             include_general: Include general knowledge
             limit: Maximum results
+            excludes: Categories to leave out, already normalized by
+                ``_normalize_excludes`` in ``search_knowledge``
 
         Returns:
             SearchKnowledgeResult
@@ -570,6 +629,10 @@ class KnowledgeTools:
 
             # Apply category filter
             if category and meta.get("category") != category:
+                continue
+
+            # Apply exclude_categories
+            if meta.get("category") in excludes:
                 continue
 
             # Apply tags filter
@@ -685,11 +748,85 @@ class KnowledgeTools:
         """
         return self.CATEGORIES.copy()
 
+    def get_knowledge(
+        self,
+        knowledge_id: str,
+        user: Optional[str] = None,
+    ) -> GetKnowledgeResult:
+        """Read one knowledge entry by id.
+
+        "Not found" and "could not read" are different answers here
+        (``found=False`` vs ``success=False``), so a caller that must check
+        an entry before acting on it can refuse when it cannot tell.
+
+        Args:
+            knowledge_id: Knowledge entry ID
+            user: User ID (unused; kept for the common tool signature)
+
+        Returns:
+            GetKnowledgeResult
+        """
+        if not self.rag.is_available:
+            return GetKnowledgeResult(
+                success=False,
+                message="RAGサーバーに接続できません。",
+            )
+
+        lookup = self.rag.lookup_document(knowledge_id)
+        if not lookup.success:
+            return GetKnowledgeResult(
+                success=False,
+                message=f"知見を読めませんでした: {lookup.message}",
+            )
+        doc = lookup.document
+        if doc is None:
+            return GetKnowledgeResult(
+                success=True,
+                found=False,
+                message=f"知見が見つかりません: {knowledge_id}",
+            )
+
+        meta = doc.metadata or {}
+        # Only a row knowledge_eligibility accepts is returned: any other
+        # row is "not found" and a malformed one is a failure, and neither
+        # carries the row's content. Pinned by
+        # tests/test_knowledge_get_and_delete_guard.py::TestGetKnowledge::
+        # test_other_record_types_are_not_found and
+        # test_malformed_type_is_a_failure_without_content.
+        eligibility = knowledge_eligibility(doc.doc_id, doc.metadata)
+        if eligibility == KNOWLEDGE_MALFORMED:
+            return GetKnowledgeResult(
+                success=False,
+                message=f"知見を読めませんでした: 記録の type が不正です: {knowledge_id}",
+            )
+        if eligibility != KNOWLEDGE_ELIGIBLE:
+            return GetKnowledgeResult(
+                success=True,
+                found=False,
+                message=f"知見が見つかりません: {knowledge_id}",
+            )
+        return GetKnowledgeResult(
+            success=True,
+            found=True,
+            knowledge=KnowledgeEntry(
+                knowledge_id=doc.doc_id,
+                content=doc.content,
+                category=meta.get("category", ""),
+                project=meta.get("project"),
+                tags=_parse_tags(meta.get("tags", [])),
+                source=meta.get("source") or "",
+                created_at=meta.get("created_at", ""),
+            ),
+            doc_type=meta.get("type") or "",
+            message="知見を読みました。",
+        )
+
     def delete_knowledge(
         self,
         knowledge_id: str,
         project: Optional[str] = None,
         user: Optional[str] = None,
+        category: Optional[str] = None,
     ) -> DeleteKnowledgeResult:
         """Delete a knowledge entry.
 
@@ -697,11 +834,27 @@ class KnowledgeTools:
             knowledge_id: Knowledge entry ID
             project: Project name for verification (optional safety check)
             user: User ID
+            category: Category for verification (optional safety check).
+                When given, the row must also be a knowledge entry
+                (:func:`knowledge_eligibility`, the rule get_knowledge
+                uses) and its category must equal ``category``; an empty
+                string is refused, not read as "no check". Callers that pass
+                a user-supplied id use it so the id alone cannot reach a
+                catalog row or another kind of record. Pinned by
+                tests/test_knowledge_get_and_delete_guard.py::
+                TestDeleteCategoryCheck.
 
         Returns:
             DeleteKnowledgeResult
         """
         user = user or self.user_name
+
+        if category is not None and (not isinstance(category, str) or not category):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message="category を指定するときは空でない文字列にしてください。",
+            )
 
         # Check if RAG is available
         if not self.rag.is_available:
@@ -720,8 +873,47 @@ class KnowledgeTools:
                 message=f"知見が見つかりません: {knowledge_id}",
             )
 
-        # Get document's project from metadata
-        doc_project = doc.metadata.get("project", "") if doc.metadata else ""
+        # Metadata that is present but not a mapping cannot be checked by
+        # either guard, so the delete is refused before any field is read,
+        # with or without a category. Absent metadata (None) keeps its old
+        # handling. Pinned by
+        # tests/test_knowledge_get_and_delete_guard.py::TestDeleteCategoryCheck::
+        # test_malformed_metadata_is_refused_without_an_exception and
+        # tests/test_knowledge_get_and_delete_guard.py::TestDeleteCategoryCheck::
+        # test_project_only_delete_refuses_malformed_metadata.
+        if doc.metadata is not None and not isinstance(doc.metadata, dict):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message=f"記録のメタデータを読めないため削除できません: {knowledge_id}",
+            )
+
+        # With a category guard, only a knowledge entry may be deleted.
+        if category is not None and (
+            knowledge_eligibility(knowledge_id, doc.metadata) != KNOWLEDGE_ELIGIBLE
+        ):
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                message=f"知見ではない記録は削除できません: {knowledge_id}",
+            )
+
+        # Get document's project and category from metadata
+        meta = doc.metadata or {}
+        doc_project = meta.get("project", "")
+        doc_category = meta.get("category", "")
+
+        # Verify category if specified (safety check). Unlike the project
+        # check below, an entry without a category does not pass: category
+        # is non-empty here, so a missing category ("") never equals it.
+        if category is not None and doc_category != category:
+            return DeleteKnowledgeResult(
+                success=False,
+                knowledge_id=knowledge_id,
+                project=doc_project,
+                category=doc_category,
+                message=f"カテゴリが一致しません。知見のカテゴリ: {doc_category or '(なし)'}, 指定されたカテゴリ: {category}",
+            )
 
         # Verify project if specified (safety check)
         if project is not None and doc_project and doc_project != project:
@@ -729,6 +921,7 @@ class KnowledgeTools:
                 success=False,
                 knowledge_id=knowledge_id,
                 project=doc_project,
+                category=doc_category,
                 message=f"プロジェクトが一致しません。知見のプロジェクト: {doc_project}, 指定されたプロジェクト: {project}",
             )
 
@@ -750,6 +943,7 @@ class KnowledgeTools:
                 success=False,
                 knowledge_id=knowledge_id,
                 project=doc_project,
+                category=doc_category,
                 rag_deleted=False,
                 cache_cleared=cache_cleared,
                 message=f"知見の削除に失敗しました: {rag_result.message}",
@@ -759,6 +953,7 @@ class KnowledgeTools:
             success=True,
             knowledge_id=knowledge_id,
             project=doc_project,
+            category=doc_category,
             rag_deleted=True,
             cache_cleared=cache_cleared,
             message="知見を削除しました。",
