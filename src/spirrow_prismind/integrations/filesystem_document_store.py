@@ -55,7 +55,6 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -1063,6 +1062,8 @@ class FilesystemDocumentStore(DocumentStore):
         on the page (:func:`wiki_update.merge_sources`).
 
         Raises :class:`wiki_update.WikiUpdateInputError` (decision 2,
+        before any read), :class:`ValueError` for a ``now`` that is not a
+        timezone-aware ``datetime`` (:func:`wiki_update.ingested_date`,
         before any read), :class:`wiki_update.SealRenderInvariantError`
         (nothing written), and the errors :meth:`write` raises.
         """
@@ -1075,6 +1076,9 @@ class FilesystemDocumentStore(DocumentStore):
             expect_no_prior_producer_write=expect_no_prior_producer_write,
         )
         self._require_yaml_round_trip(idempotency_key, sources_upsert)
+        # The clock is read (and an injected ``now`` checked and converted
+        # to UTC) before any file is read, so a bad ``now`` changes nothing.
+        ingested = wu.ingested_date(now)
 
         source = self._resolve_path(doc_id)
         repo = self._repo_of_path(source)
@@ -1146,12 +1150,11 @@ class FilesystemDocumentStore(DocumentStore):
             new_fm = dict(current_fm)
             self._materialize(new_fm, current_raw, current_revision)
             if sources_upsert is not wu.MISSING:
-                stamp = now if now is not None else datetime.now(timezone.utc)
                 try:
                     new_fm["sources"] = wu.merge_sources(
                         current_fm.get("sources"),
                         sources_upsert,
-                        ingested=stamp.strftime(wu.INGESTED_DATE_FORMAT),
+                        ingested=ingested,
                         content_sent=content is not wu.MISSING,
                     )
                 except wu.WikiUpdateInputError as e:

@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import secrets
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .doc_links import FINGERPRINT_RE, duplicate_source_keys
@@ -37,6 +38,7 @@ __all__ = [
     "INTERNAL_FIELDS",
     "INGESTED_FIELD",
     "INGESTED_DATE_FORMAT",
+    "ingested_date",
     "CURRENT",
     "UNKNOWN",
     "MISSING",
@@ -335,6 +337,25 @@ def request_fingerprint(
         )
     )
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def ingested_date(now: Any = None) -> str:
+    """The UTC date (``YYYY-MM-DD``) written as a ``sources`` item's ``ingested``.
+
+    ``now`` is an injectable clock. ``None`` reads the current UTC time. A
+    timezone-aware ``datetime`` is converted to UTC before the date is
+    taken, so ``2026-12-04 00:30+09:00`` gives ``2026-12-03``. A naive
+    ``datetime`` (no timezone, so no UTC date can be derived) and any
+    non-``datetime`` value raise :class:`ValueError`. Pinned by
+    ``tests/test_wiki_update.py::TestIngestedDate``.
+    """
+    if now is None:
+        return datetime.now(timezone.utc).strftime(INGESTED_DATE_FORMAT)
+    if not isinstance(now, datetime):
+        raise ValueError("now must be a timezone-aware datetime")
+    if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+        raise ValueError("now must be timezone-aware; a naive datetime has no UTC date")
+    return now.astimezone(timezone.utc).strftime(INGESTED_DATE_FORMAT)
 
 
 def merge_sources(

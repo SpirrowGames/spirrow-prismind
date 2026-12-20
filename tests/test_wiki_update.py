@@ -15,7 +15,7 @@ import ast
 import asyncio
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -905,6 +905,46 @@ class TestPerItemIngested:
         assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-03"
 
 
+class TestIngestedDate:
+    """The injected clock is converted to UTC; naive or non-datetime is refused."""
+
+    def test_aware_offset_crossing_midnight_gives_the_utc_date(self):
+        jst = timezone(timedelta(hours=9))
+        assert wu.ingested_date(datetime(2026, 12, 4, 0, 30, tzinfo=jst)) == "2026-12-03"
+
+    def test_negative_offset_crossing_midnight_gives_the_utc_date(self):
+        pst = timezone(timedelta(hours=-8))
+        assert wu.ingested_date(datetime(2026, 12, 3, 20, 0, tzinfo=pst)) == "2026-12-04"
+
+    def test_none_reads_the_current_utc_date(self):
+        before = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        got = wu.ingested_date(None)
+        after = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        assert got in (before, after)
+
+    @pytest.mark.parametrize(
+        "value", [datetime(2026, 12, 4, 0, 30), "2026-12-04", 0]
+    )
+    def test_naive_or_non_datetime_is_refused(self, value):
+        with pytest.raises(ValueError):
+            wu.ingested_date(value)
+
+    def test_store_persists_the_utc_date_for_an_offset_now(self, store):
+        doc_id, path, rev = _page(store)
+        jst = timezone(timedelta(hours=9))
+        _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A],
+               now=datetime(2026, 12, 4, 0, 30, tzinfo=jst))
+        assert _by_key(_fm(path))["a"]["ingested"] == "2026-12-03"
+
+    def test_store_refuses_a_naive_now_and_changes_nothing(self, store):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        with pytest.raises(ValueError):
+            _apply(store, doc_id, rev, "k1", sources_upsert=[_SRC_A],
+                   now=datetime(2026, 12, 4, 0, 30))
+        assert path.read_bytes() == before
+
+
 # ----------------------------------------------------------------------
 # internal fields on normal saves (msg-867, msg-871 R7)
 # ----------------------------------------------------------------------
@@ -923,8 +963,23 @@ class TestNormalSaveKeepsInternalFields:
         fm = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
         assert fm["title"] == "New"
         assert fm["sources"] == fm_before["sources"]
-        assert "ingested" not in fm_before and "ingested" not in fm
         assert fm[wu.IDEMPOTENCY_FIELD]["k1"]["applied_revision"] == r1.revision
+
+    def test_legacy_top_level_ingested_survives_a_normal_save(self, store):
+        """msg-1036 B1: the top-level ``ingested`` stays protected on normal saves.
+
+        PR-A3 stopped writing it, so the page is seeded with a legacy value
+        written straight into the file, then saved through ``store.write``
+        with frontmatter that omits every internal field.
+        """
+        doc_id, path, _ = self._producer_page(store)
+        fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
+        fm["ingested"] = "2020-01-01T00:00:00Z"
+        path.write_bytes(fds.render_frontmatter(fm, body).encode("utf-8"))
+        store.write(doc_id, None, frontmatter={"type": "wiki", "title": "New"})
+        after = parse_frontmatter(fds.decode_text(path.read_bytes()))[0]
+        assert after["title"] == "New"
+        assert after["ingested"] == "2020-01-01T00:00:00Z"
 
     @pytest.mark.parametrize(
         "name,value",
