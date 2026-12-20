@@ -1063,7 +1063,9 @@ class FilesystemDocumentStore(DocumentStore):
 
         Raises :class:`wiki_update.WikiUpdateInputError` (decision 2,
         before any read), :class:`ValueError` for a ``now`` that is not a
-        timezone-aware ``datetime`` (:func:`wiki_update.utc_clock`,
+        timezone-aware ``datetime`` or whose UTC conversion falls outside
+        the range of ``datetime`` (:func:`wiki_update.utc_clock`,
+        ``tests/test_wiki_update.py::TestIngestedDate::test_utc_conversion_out_of_range_is_refused``,
         before any read), :class:`wiki_update.SealRenderInvariantError`
         (nothing written), and the errors :meth:`write` raises.
         """
