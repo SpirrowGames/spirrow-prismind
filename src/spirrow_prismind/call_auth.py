@@ -220,3 +220,20 @@ class UserAuthError(Exception):
 
     def response(self) -> dict[str, Any]:
         return {"success": False, "error": self.code, "message": self.message}
+
+
+def is_producer(auth: Optional["CallAuth"]) -> bool:
+    """Decision 1 of ``update_wiki_page``: is this call the Magickit producer?
+
+    Always ``False`` for now, so the operation is refused with
+    ``unauthorized`` before any input check or store access. Prismind cannot
+    yet tell a call the authenticated Magickit service makes as the producer
+    from one it relays for a normal request: ``CallAuth`` carries no such
+    distinction, and a missing ``principal`` is not evidence of the producer
+    (thread T-prismind-idempotent-atomic-update msg-869 §0, msg-871 R8). A
+    call that cannot be classified is refused. PR-B replaces this once the
+    session-user thread supplies that distinction; until then
+    ``update_wiki_page`` is in no transport's tool list either. Pinned by
+    tests/test_wiki_update.py::TestUnauthorized::test_refused_without_store_access.
+    """
+    return False

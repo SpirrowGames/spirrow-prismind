@@ -1293,6 +1293,33 @@ class KnowledgeEntry:
 
 MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。条件付きの更新と移動を同時に指定したとき、また `expected_revision` に `content` も `frontmatter` も伴わないときは、`update_document` が何も書かずに断ります。`update_document` の移動（`doc_type` の変更）を store が拒否したとき（移動先と移動元のロックキーが同じ、仮の id が変わる、移動先が埋まっている、マウントをまたぐ、移動の途中で文書が変わった・戻せなかった）は `success=False` を返し、`message` に store のエラーをそのまま含めます。両方のパスを示すエラーでは、復旧に要る移動元と移動先の両方のパスが `message` に残ります。割り込み（`KeyboardInterrupt` など）は変換せずにそのまま投げ直します。本文や frontmatter の書き込みが済んだあとで失敗したとき（移動の拒否、未登録の `doc_type`、目録更新の例外）は、書き込みを取り消しません。`success=False` に書き込み後の `revision` と `updated_fields` を付け、`message` で書き込みが反映済みであることを伝えます。
 
+## update_wiki_page（冪等キー付きの原子的な条件付き更新、PR-A：非公開）
+
+設計：thread T-prismind-idempotent-atomic-update。依頼は msg-867（P3 の文面）、設計は msg-869 を msg-871・msg-873・msg-875・msg-877 で改訂したもので、Einstein の go は msg-878 です。PR-A は内部の実装だけで、どの transport の `list_tools` にも出さず、名前を指定した `call_tool` でも実行されません（`tests/test_wiki_update.py::TestNotPublished`）。公開（PR-B）の前提は 2 つです：producer を呼び手が操作できない情報で区別できること（session-user スレッド）と、下の「適用時 revision を返せない場合」を P3 が受け入れること。
+
+判定の順序（固定）：1 認可 → 2 入力検証 → 3 同じ `doc_id` と `idempotency_key` の記録の照合（指紋が同じなら `already_applied`、違えば `idempotency_conflict`）→ 4 `expect_no_prior_producer_write` が `true` のときだけ、記録が 1 件以上あれば `prior_producer_write_exists` → 5 `expected_revision` が合わなければ `revision_mismatch` → 6 適用して `applied`。`prior_producer_write_exists` と `revision_mismatch` は、3 で「このキーはまだ適用されていない」と確かめたあとにしか返りません。再送も毎回 1 の認可と 2 の入力検証から始まります。失敗した書き込み（`SealRenderInvariantError` を含む）は冪等記録を残さないので、3 はその失敗を適用済みとして扱いません。PR-A の認可（`call_auth.is_producer`）は誰も producer と認めないので、すべての呼び出しが `unauthorized` で終わり、入力検証も store の呼び出しも起きません。
+
+- 指紋：`idempotency_key` を除く引数全体を正規化した JSON（`sort_keys`、区切り文字固定、UTF-8）の sha256。送られなかったキーは指紋に含めません。`expected_revision` も含みます。
+- `content` を送らなければ本文と `ingested` は変わりません。`content: null` は入力エラーです。`ingested` は `content` を適用したときに Prismind が UTC の時刻で付けます。
+- `sources_upsert` は `key` が同じ要素を置き換え、無ければ末尾に足します。要素は `sources` の索引と同じ規則で検証します。
+- filesystem store だけが実装します。Google store は `ConditionalWriteUnsupported` で断ります。
+
+revision の定義は変えません（ファイル全体のバイト列の sha256）。冪等記録は frontmatter の `prismind_idempotency` に `{<key>: {fp, applied_revision}}` の形で置き、判定と本文・`sources`・`ingested`・記録を、既存の lock の中の 1 回の読み取りと 1 回の `os.replace` で確定します。初版では記録を消しません。
+
+最新の適用の記録（`applied_revision: current`、文書ごとに多くても 1 件）だけが `seal_pad`（書き込みごとの乱数。秘密ではありません）と `seal` を持ちます。`seal` の行の字句形式は `^[ ]+seal: "sha256:<64 桁の小文字 hex>"$` に固定で、`seal` はファイルの文字列のうちその行の hex を `seal_pad` の hex に置き換えたものの sha256 です。
+
+- 管理下の保存（通常の更新、frontmatter の書き込み、archive、`update_wiki_page`）は、lock の中で最初に読んだバイト列で `current` を検証し、封印が一致すればそのバイト列の revision、一致しなければ `unknown` に具体化して、`seal` と `seal_pad` を消します。具体化はその保存と同じ `os.replace` に入ります。
+- `current` を持つ文書への無条件の書き込みは、最初に読んだバイト列と `os.replace` 直前の読み直しで観測したバイト列が違えば `ConcurrentExternalEdit` で失敗し、何も書きません。読み直した時点で元のバイト列に戻っている変更（A→B→A）と、読み直しのあとの変更は対象外です（保証 3 と同じ限定）。読み直しのあとの変更が上書きされた場合、具体化した値は最初に読んだバイト列のもので、置き換えられた直前の版とは対応しません。
+- 封印の行が 1 行でないとき（0 行は renderer の出力形式の違反、2 行以上は乱数の偶然の重複）は、引き直さずに `SealRenderInvariantError` で失敗し、一時ファイルも作らず何も書きません。
+
+適用時 revision を返せない場合：そのキーが `current` の状態で、再送時または次の管理下の保存時に、管理外編集による封印の不一致を検出した場合です。後者では `unknown` が保存され、その後の再送でも同じ応答になります。応答は `already_applied` に `applied_revision: null` と `applied_revision_status: "unknown_after_unmanaged_edit"` を付けたものです。封印が一致する状態で管理下の保存が行われ、適用時 revision が具体値として保存された場合、その後の管理外編集によってその値が失われることはありません。管理外の編集で冪等記録そのもの（`seal` と `seal_pad` の行の書き方を含む）が変えられた・消された・計算し直された場合は保証しません。
+
+Prismind だけが書く frontmatter のキーは `sources`・`ingested`・`prismind_idempotency` です。通常の保存経路（`create`、`write`、archive）では：
+
+- キーを送らなければ、今の値をそのまま残します。
+- キーを送り、今の値と型まで含めて同じなら受け付け、保存するのは lock の中で読んだ今の値です（`True` と `1`、`1` と `1.0` は別物です。キーが無いことと `null` も区別します）。
+- それ以外（今の値が無い場合、新規作成の場合を含む）は `InternalFieldProtected` で断り、何も書きません。frontmatter の無い文書で、本文の先頭の frontmatter 形のブロックからこれらのキーを入れることも断ります。
+
 ---
 
 ## 今後のTODO
