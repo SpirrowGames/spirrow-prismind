@@ -20,6 +20,7 @@ from ..models import (
     DocReference,
     EndSessionResult,
     GetIdentityResult,
+    ListIdentitiesResult,
     IdentityInfo,
     ListSessionsResult,
     SaveSessionResult,
@@ -1134,6 +1135,35 @@ class SessionTools:
                 project=project,
                 message=f"コンテキストauthor一覧の取得に失敗しました: {e}",
             )
+
+    def list_identities(self) -> ListIdentitiesResult:
+        """The identity names saved under the configured ``user_name``.
+
+        Takes no owner: the caller cannot choose whose names are listed
+        (T-prismind-list-identities-for-conclair-sync v0.2, Obj-1-1). Any
+        failure, including a record without a usable name, gives
+        ``success=False`` and no names, never a partial list
+        (``MemoryClient.list_identities_strict``). The message names the
+        failure only, never a record's content.
+        Pinned by ``tests/test_list_identities.py::TestSessionToolsListIdentities``.
+        """
+        if not self.user_name:
+            return ListIdentitiesResult(
+                success=False, message="user_name が設定されていません。",
+            )
+        try:
+            names = self.memory.list_identities_strict(self.user_name)
+        except Exception as e:
+            logger.error(f"Failed to list identities: {type(e).__name__}: {e}")
+            return ListIdentitiesResult(
+                success=False,
+                message=f"identity一覧の取得に失敗しました: {type(e).__name__}: {e}",
+            )
+        return ListIdentitiesResult(
+            success=True,
+            identity_names=names,
+            message=f"{len(names)} 件のidentityがあります。",
+        )
 
     def get_identity(
         self,

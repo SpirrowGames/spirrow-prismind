@@ -279,6 +279,20 @@ class UpsertIdentityResult:
 
 
 @dataclass
+class ListIdentitiesResult:
+    """Result of list_identities: the names under the configured owner.
+
+    ``success=False`` means the listing could not be completed, and then
+    ``identity_names`` is empty; it is never a partial list. ``success=True``
+    with no names is a real "none registered".
+    """
+
+    success: bool
+    identity_names: list[str] = field(default_factory=list)
+    message: str = ""
+
+
+@dataclass
 class GetIdentityResult:
     """Result of get_identity (single identity lookup by name).
 

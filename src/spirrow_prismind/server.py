@@ -562,6 +562,26 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "required": ["identity_name"],
         },
     )),
+    # unscoped: the owner is always the configured user_name and the tool
+    # never reads ``user``. A call that carries a ``user`` key at all (any
+    # value, "" and null included) is refused in dispatch before the store is
+    # read (tests/test_list_identities.py::TestListIdentitiesDispatch::test_user_key_is_refused_before_any_read).
+    unscoped(Tool(
+        name="list_identities",
+        description=(
+            "List the names of the identity records saved under the configured "
+            "user_name (read-only, cross-project). Returns "
+            "{success: true, identities: [{identity_name}, ...]}: names only, sorted, "
+            "each once -- use get_identity for a record's fields. Takes no "
+            "arguments; passing `user` is refused. success=false (no identities "
+            "key) means the list could not be read completely; it is never a "
+            "partial list. success=true with an empty list means none is registered."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {},
+        },
+    )),
     user_scoped(Tool(
         name="upsert_identity",
         description=(
@@ -2298,7 +2318,7 @@ class PrismindServer:
         google_required_tools = [
             "start_session", "end_session", "save_session", "update_session_progress",
             "list_sessions", "delete_session", "list_context_authors",
-            "upsert_identity", "get_identity", "update_summary",
+            "upsert_identity", "get_identity", "list_identities", "update_summary",
             "setup_project", "switch_project", "list_projects",
             "update_project", "delete_project", "sync_projects_from_drive",
             "get_document", "create_document", "update_document",
@@ -2523,6 +2543,29 @@ class PrismindServer:
                     get_result.identity.to_dict() if get_result.identity else None
                 ),
                 "message": get_result.message,
+            }
+
+        elif name == "list_identities":
+            # Key presence, not the value: {"user": ""} and {"user": null}
+            # are refused too, before the store is read. Pinned by
+            # tests/test_list_identities.py::TestListIdentitiesDispatch::test_user_key_is_refused_before_any_read.
+            if "user" in args:
+                return {
+                    "success": False,
+                    "error": "user_not_accepted",
+                    "message": (
+                        "list_identities takes no user; it lists the "
+                        "configured user_name only"
+                    ),
+                }
+            list_result = self._session_tools.list_identities()
+            if not list_result.success:
+                return {"success": False, "message": list_result.message}
+            return {
+                "success": True,
+                "identities": [
+                    {"identity_name": n} for n in list_result.identity_names
+                ],
             }
 
         elif name == "upsert_identity":
