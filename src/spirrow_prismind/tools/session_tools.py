@@ -1143,9 +1143,10 @@ class SessionTools:
 
         Takes no owner: the caller cannot choose whose names are listed
         (T-prismind-list-identities-for-conclair-sync v0.2, Obj-1-1). Any
-        failure, including a record without a usable name, gives
+        detected failure, including a record without a usable name, gives
         ``success=False`` and no names, never a partial list
-        (``MemoryClient.list_identities_strict``). The message names the
+        (``MemoryClient.list_identities_strict``, which also states what
+        cannot be detected: a truncated backend listing, concurrent writes). The message names the
         failure only, never a record's content.
         Pinned by ``tests/test_list_identities.py::TestSessionToolsListIdentities``.
         """
