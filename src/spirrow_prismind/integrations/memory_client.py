@@ -1596,7 +1596,10 @@ class MemoryClient:
           docstring);
         - a listed key that then reads as absent, or a record whose
           ``identity_name`` is not a non-blank string, raises
-          :class:`IdentityListingError`.
+          :class:`IdentityListingError`;
+        - a listed key outside ``prismind:identity:<user>:`` (checked before
+          any read), or a record whose ``user`` field is present and is not
+          ``user``, raises :class:`IdentityListingError`.
 
         Returns the names sorted, each once. What it guarantees is only that
         a failure it can detect is not returned as a result: a backend that
@@ -1609,7 +1612,17 @@ class MemoryClient:
         if not user:
             raise ValueError("list_identities_strict needs a non-empty user")
         names: set[str] = set()
-        keys = self.list_keys(f"prismind:identity:{user}:")
+        prefix = f"prismind:identity:{user}:"
+        keys = self.list_keys(prefix)
+        # A key outside the requested prefix is an inconsistent listing:
+        # refused before anything is read (another owner's record must not
+        # reach the registry).
+        for index, key in enumerate(keys):
+            if not isinstance(key, str) or not key.startswith(prefix):
+                raise IdentityListingError(
+                    f"identity key {index + 1} of {len(keys)} is outside the "
+                    "requested owner"
+                )
         for index, key in enumerate(keys):
             entry = self.get(key)
             if entry is None:
@@ -1628,6 +1641,10 @@ class MemoryClient:
             if not isinstance(value, dict):
                 raise IdentityListingError(
                     f"identity record {index + 1} of {len(keys)} is not an object"
+                )
+            if "user" in value and value["user"] != user:
+                raise IdentityListingError(
+                    f"identity record {index + 1} of {len(keys)} names another owner"
                 )
             name = value.get("identity_name")
             if not isinstance(name, str) or not name.strip():

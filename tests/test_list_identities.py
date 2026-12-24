@@ -114,6 +114,31 @@ class TestListIdentitiesStrict:
         with pytest.raises(IdentityListingError):
             memory.list_identities_strict(OWNER)
 
+    def test_key_outside_owner_prefix_fails_before_any_read(self):
+        memory = MockMemoryClient()
+        _save(memory, "Bohr")
+        _save(memory, "Other", user="someone-else")
+        memory.list_keys = lambda prefix=None: [
+            f"prismind:identity:{OWNER}:Bohr",
+            "prismind:identity:someone-else:Other",
+        ]
+        reads = []
+        real_get = memory.get
+        memory.get = lambda key: reads.append(key) or real_get(key)
+        with pytest.raises(IdentityListingError):
+            memory.list_identities_strict(OWNER)
+        assert reads == []
+
+    def test_record_naming_another_owner_fails(self):
+        memory = MockMemoryClient()
+        _save(memory, "Bohr")
+        memory.set(
+            f"prismind:identity:{OWNER}:Other",
+            {"identity_name": "Other", "user": "someone-else"},
+        )
+        with pytest.raises(IdentityListingError):
+            memory.list_identities_strict(OWNER)
+
     def test_listed_key_that_reads_absent_fails(self):
         memory = MockMemoryClient()
         _save(memory, "Bohr")
@@ -345,3 +370,25 @@ class TestListIdentitiesDispatch:
         result = _call(_server(memory), {})
         assert result["success"] is False
         assert "identities" not in result
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            MemoryBackendError("failed reading SENTINEL-secret persona"),
+            IdentityListingError("SENTINEL-secret persona"),
+            RuntimeError("SENTINEL-secret persona"),
+        ],
+    )
+    def test_backend_exception_text_is_not_disclosed(self, error, caplog):
+        memory = MockMemoryClient()
+
+        def boom(prefix=None):
+            raise error
+
+        memory.list_keys = boom
+        with caplog.at_level("DEBUG"):
+            result = _call(_server(memory), {})
+        assert result["success"] is False
+        assert "identities" not in result
+        assert "SENTINEL" not in json.dumps(result, ensure_ascii=False)
+        assert "SENTINEL" not in caplog.text

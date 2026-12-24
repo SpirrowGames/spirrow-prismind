@@ -574,8 +574,12 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
             "{success: true, identities: [{identity_name}, ...]}: names only, sorted, "
             "each once -- use get_identity for a record's fields. Takes no "
             "arguments; passing `user` is refused. success=false (no identities "
-            "key) means the list could not be read completely; it is never a "
-            "partial list. success=true with an empty list means none is registered."
+            "key) means a failure was detected (listing, a record read, an "
+            "invalid record or a key of another owner); no partial list is "
+            "returned for a detected failure. Completeness depends on the "
+            "memory backend's listing: a successful but truncated listing, or "
+            "a write during the listing, is not detected. success=true with an "
+            "empty list means the backend lists none."
         ),
         inputSchema={
             "type": "object",

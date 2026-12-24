@@ -282,9 +282,12 @@ class UpsertIdentityResult:
 class ListIdentitiesResult:
     """Result of list_identities: the names under the configured owner.
 
-    ``success=False`` means the listing could not be completed, and then
-    ``identity_names`` is empty; it is never a partial list. ``success=True``
-    with no names is a real "none registered".
+    ``success=False`` means a failure was detected, and then
+    ``identity_names`` is empty; a detected failure never yields a partial
+    list. Completeness depends on the backend's listing: a successful but
+    truncated listing, or a write during the listing, is not detected
+    (``MemoryClient.list_identities_strict``). ``success=True`` with no
+    names means the backend lists none.
     """
 
     success: bool

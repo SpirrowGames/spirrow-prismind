@@ -31,6 +31,8 @@ from ..models import (
     UpsertIdentityResult,
 )
 from ..integrations.memory_client import (
+    IdentityListingError,
+    MemoryBackendError,
     _identity_to_response_dict,
     validate_embodiment,
     validate_session_partition,
@@ -1154,10 +1156,15 @@ class SessionTools:
         try:
             names = self.memory.list_identities_strict(self.user_name)
         except Exception as e:
-            logger.error(f"Failed to list identities: {type(e).__name__}: {e}")
+            # Neither the log nor the reply carries the exception text: a
+            # backend error may quote record content. Only a fixed category
+            # goes out. Pinned by
+            # tests/test_list_identities.py::TestListIdentitiesDispatch::test_backend_exception_text_is_not_disclosed.
+            category = _identity_listing_failure_category(e)
+            logger.error(f"Failed to list identities: {category}")
             return ListIdentitiesResult(
                 success=False,
-                message=f"identity一覧の取得に失敗しました: {type(e).__name__}: {e}",
+                message=f"identity一覧の取得に失敗しました: {category}",
             )
         return ListIdentitiesResult(
             success=True,
@@ -1457,3 +1464,12 @@ class SessionTools:
                 else f"identity '{identity_name}' を更新しました。"
             ),
         )
+
+
+def _identity_listing_failure_category(error: Exception) -> str:
+    """A fixed category for a listing failure; never the exception's text."""
+    if isinstance(error, IdentityListingError):
+        return "invalid_record"
+    if isinstance(error, MemoryBackendError):
+        return "backend_error"
+    return "unexpected_error"
