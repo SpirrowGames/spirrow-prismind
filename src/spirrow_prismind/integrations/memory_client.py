@@ -319,6 +319,16 @@ class MemoryStoreError(MemoryBackendError):
     """The file store is missing, unreadable, or not the expected structure."""
 
 
+class IdentityListingError(MemoryBackendError):
+    """The identity listing found a record it cannot report as a name.
+
+    Raised by :meth:`MemoryClient.list_identities_strict` for a listed key
+    that reads as absent, or a record that is not an object or whose
+    ``identity_name`` is missing, ``null``, not a string or blank. The
+    message never carries the record's content or its key.
+    """
+
+
 class MemoryWriteIndeterminateError(MemoryBackendError):
     """A file-store write replaced the file but could not sync its directory.
 
@@ -1568,6 +1578,82 @@ class MemoryClient:
                     continue
             out.append(Identity.from_dict(value))
         return out
+
+    def list_identities_strict(self, user: str) -> list[str]:
+        """The identity names saved under ``user``, or an exception -- never part of them.
+
+        Used by the ``list_identities`` MCP tool, whose reader (Magickit's
+        registry sender, spirrow-magickit/T-chatroom-ops-pass-identity) sends
+        the list as the whole registry, so a list missing a name would remove
+        that name downstream. Unlike :meth:`list_identities` (kept as it is
+        for ``partition_resolver``), nothing is skipped:
+
+        - an empty ``user`` raises ``ValueError`` (the empty prefix would
+          list every user's identities);
+        - a backend that is unavailable, or a listing or read that fails,
+          raises :class:`MemoryBackendError` (``list_keys`` / ``get`` go to
+          the one backend; there is no fallback store, see the class
+          docstring);
+        - a listed key that then reads as absent, or a record whose
+          ``identity_name`` is not a non-blank string, raises
+          :class:`IdentityListingError`;
+        - a listed key outside ``prismind:identity:<user>:`` (checked before
+          any read), or a record whose ``user`` field is present and is not
+          ``user``, raises :class:`IdentityListingError`.
+
+        Returns the names sorted, each once. What it guarantees is only that
+        a failure it can detect is not returned as a result: a backend that
+        answers a successful listing with only some of the keys, or a write
+        between the listing and the reads, is not detected. The REST listing
+        is one ``GET /memory?prefix=`` with no paging on this side.
+
+        Pinned by ``tests/test_list_identities.py::TestListIdentitiesStrict``.
+        """
+        if not user:
+            raise ValueError("list_identities_strict needs a non-empty user")
+        names: set[str] = set()
+        prefix = f"prismind:identity:{user}:"
+        keys = self.list_keys(prefix)
+        # A key outside the requested prefix is an inconsistent listing:
+        # refused before anything is read (another owner's record must not
+        # reach the registry).
+        for index, key in enumerate(keys):
+            if not isinstance(key, str) or not key.startswith(prefix):
+                raise IdentityListingError(
+                    f"identity key {index + 1} of {len(keys)} is outside the "
+                    "requested owner"
+                )
+        for index, key in enumerate(keys):
+            entry = self.get(key)
+            if entry is None:
+                raise IdentityListingError(
+                    f"identity record {index + 1} of {len(keys)} was listed "
+                    "but reads as absent"
+                )
+            value = entry.value
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    raise IdentityListingError(
+                        f"identity record {index + 1} of {len(keys)} is not JSON"
+                    ) from None
+            if not isinstance(value, dict):
+                raise IdentityListingError(
+                    f"identity record {index + 1} of {len(keys)} is not an object"
+                )
+            if "user" in value and value["user"] != user:
+                raise IdentityListingError(
+                    f"identity record {index + 1} of {len(keys)} names another owner"
+                )
+            name = value.get("identity_name")
+            if not isinstance(name, str) or not name.strip():
+                raise IdentityListingError(
+                    f"identity record {index + 1} of {len(keys)} has no usable "
+                    "identity_name"
+                )
+            names.add(name)
+        return sorted(names)
 
     def list_context_authors(
         self,

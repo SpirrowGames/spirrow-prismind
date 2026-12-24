@@ -279,6 +279,23 @@ class UpsertIdentityResult:
 
 
 @dataclass
+class ListIdentitiesResult:
+    """Result of list_identities: the names under the configured owner.
+
+    ``success=False`` means a failure was detected, and then
+    ``identity_names`` is empty; a detected failure never yields a partial
+    list. Completeness depends on the backend's listing: a successful but
+    truncated listing, or a write during the listing, is not detected
+    (``MemoryClient.list_identities_strict``). ``success=True`` with no
+    names means the backend lists none.
+    """
+
+    success: bool
+    identity_names: list[str] = field(default_factory=list)
+    message: str = ""
+
+
+@dataclass
 class GetIdentityResult:
     """Result of get_identity (single identity lookup by name).
 
