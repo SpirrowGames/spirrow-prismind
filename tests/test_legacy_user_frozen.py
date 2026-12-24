@@ -17,6 +17,12 @@ Exception since PR-1b (r10 B32): ``upsert_identity`` is refused on the
 network, so ``test_upsert_identity_refused_on_network`` does not hold on the
 base.
 
+Exception since F1 (#49, T-prismind-forward-caller-user), merged after
+PR-1a: per the follow-up's "base with #49" rule (its msg-524, Obj-4-1) the
+four session tools follow F1 on the legacy app, so
+``TestStartSessionF1SelectsUser`` and ``TestSessionWritesF1RefuseMismatch``
+hold on the base with #49, not on ``d3688d5``.
+
 Exception since T-prismind-delete-knowledge-restoration (ruling A msg-829,
 mapped onto the modes by msg-898 / msg-901): at the base every MCP
 ``delete_knowledge`` failed, and on the network it now deletes by ID only,
@@ -103,10 +109,16 @@ def call(srv: PrismindServer, name: str, args: dict) -> dict:
     return json.loads(out[0].text)
 
 
-class TestStartSessionIgnoresUser:
-    """A12: a read, so which marker comes back shows the partition used."""
+class TestStartSessionF1SelectsUser:
+    """A12: a read, so which marker comes back shows the partition used.
 
-    def test_returns_default_partition_marker_and_changes_no_session(self, server, store):
+    Changed by F1 (#49, T-prismind-forward-caller-user), per the follow-up's
+    "base with #49" rule (msg-524): on ``d3688d5`` this returned
+    ``DEFAULT-MARKER``; the legacy app now reads Bob's partition, the window
+    rulings msg-338 / msg-396 accept, and still changes no session record.
+    """
+
+    def test_returns_bobs_partition_marker_and_changes_no_session(self, server, store):
         before = _session_snapshot(store)
 
         out = call(server, "start_session", {
@@ -114,7 +126,7 @@ class TestStartSessionIgnoresUser:
         })
 
         assert out["success"] is True
-        assert out["last_summary"] == "DEFAULT-MARKER"
+        assert out["last_summary"] == "BOB-MARKER"
         assert _session_snapshot(store) == before
 
 
@@ -123,20 +135,33 @@ class TestStartSessionIgnoresUser:
     ("save_session", {"summary": "W"}),
     ("update_session_progress", {"current_task": "W"}),
 ])
-class TestSessionWritesIgnoreUser:
-    """r5 B17: the base ignores ``user``, so the write lands in the default partition."""
+class TestSessionWritesF1RefuseMismatch:
+    """r5 B17 / Obj-4-1, "base with #49" case (msg-524): F1's write refusal is
+    kept. On ``d3688d5`` a write with ``user=Bob`` landed in the default
+    partition; with F1 it is refused and nothing is written, and a ``user``
+    equal to the default still lands in the default partition, never Bob's."""
 
-    def test_write_lands_in_default_partition_never_bob(self, server, store, tool, args):
+    def test_mismatched_user_refused_and_nothing_written(self, server, store, tool, args):
         before = _session_snapshot(store)
 
         out = call(server, tool, {
             **args, "project": PROJECT, "author": AUTHOR, "user": BOB,
         })
 
+        assert out["success"] is False
+        assert "does not match" in out["error"]
+        assert _session_snapshot(store) == before
+
+    def test_matching_user_lands_in_default_partition_never_bob(self, server, store, tool, args):
+        before = _session_snapshot(store)
+
+        out = call(server, tool, {
+            **args, "project": PROJECT, "author": AUTHOR, "user": DEFAULT_USER,
+        })
+
         assert out["success"] is True
         after = _session_snapshot(store)
         assert after[_key(BOB)] == before[_key(BOB)]
-        assert after[_key(DEFAULT_USER)] != before[_key(DEFAULT_USER)]
         changed = {k for k in after if after[k] != before.get(k)}
         assert changed == {_key(DEFAULT_USER)}
 

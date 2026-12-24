@@ -155,6 +155,11 @@ def _usable(value: object) -> bool:
 # Legacy behaviour, frozen per tool from d3688d5 (design r4 B13, r8 A14 table).
 LEGACY_CONSUMES_USER = "consumes_user"  # base passes the caller's ``user`` on
 LEGACY_IGNORES_USER = "ignores_user"  # base never reads ``user``: the default applies
+# F1 (T-prismind-forward-caller-user, PR #49), merged on top of this table.
+# The follow-up's "base with #49" rule (its msg-524, Obj-4-1) copies F1's
+# selection and refusal rules unchanged into the legacy column:
+LEGACY_SELECTS_USER = "selects_user"  # start_session: the caller's ``user`` selects the partition read
+LEGACY_REQUIRES_USER = "requires_user"  # session writes: ``user`` is checked, never selects
 
 #: Every ``user_scoped`` tool has exactly one entry
 #: (tests/test_call_auth.py::TestClassificationCoverage::test_legacy_table_covers_every_user_scoped_tool).
@@ -172,10 +177,12 @@ LEGACY_USER: dict[str, str] = {
     "get_task": LEGACY_CONSUMES_USER,
     "delete_task": LEGACY_CONSUMES_USER,
     "update_task": LEGACY_CONSUMES_USER,
-    "start_session": LEGACY_IGNORES_USER,
-    "end_session": LEGACY_IGNORES_USER,
-    "save_session": LEGACY_IGNORES_USER,
-    "update_session_progress": LEGACY_IGNORES_USER,
+    # d3688d5 ignored ``user`` on these four; F1 (#49) changed them, and the
+    # follow-up's "base with #49" rule (msg-524) keeps F1's rules here.
+    "start_session": LEGACY_SELECTS_USER,
+    "end_session": LEGACY_REQUIRES_USER,
+    "save_session": LEGACY_REQUIRES_USER,
+    "update_session_progress": LEGACY_REQUIRES_USER,
     "list_context_authors": LEGACY_IGNORES_USER,
     # Deliberate exception to the d3688d5 freeze: delete_knowledge failed on
     # every MCP call there (its dispatch branch named an undefined ``user``),

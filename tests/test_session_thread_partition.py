@@ -508,15 +508,26 @@ class TestT11PartitionMatchesKey:
 
 
 # --------------------------------------------------------------------------
-# T12 — dispatch drops ``user``: the echo shows the resolved user (F1 stays)
+# T12 — a sent ``user`` is never silently swapped (F1 landed:
+# T-prismind-forward-caller-user, scope B, msg-338 / msg-362). The write tools
+# refuse a user that differs from the resolved one; start_session reads under
+# the sent user and does not fall back to the default user's identities.
+# Full coverage: tests/test_session_forward_user.py (U1-U8).
 # --------------------------------------------------------------------------
 
 
 class TestT12EchoShowsResolvedUser:
-    def test_sent_user_is_dropped_and_echo_shows_resolved_user(self, server, store):
+    def test_sent_user_is_never_silently_replaced(self, server, store):
         saved = call(server, "save_session", {
             "project": PROJECT, "author": AUTHOR, "thread": "T-12",
             "user": "someone-else", "summary": "s",
+        })
+        assert saved["success"] is False
+        assert "partition" not in saved
+
+        saved = call(server, "save_session", {
+            "project": PROJECT, "author": AUTHOR, "thread": "T-12",
+            "user": DEFAULT_USER, "summary": "s",
         })
         assert saved["partition"]["user"] == DEFAULT_USER
 
@@ -524,10 +535,10 @@ class TestT12EchoShowsResolvedUser:
             "project": PROJECT, "author": AUTHOR, "thread": "T-12",
             "user": "someone-else",
         })
-        assert started["thread_state"] == "found"
-        assert started["partition"]["user"] == DEFAULT_USER
+        assert started["success"] is False
+        assert started["error_kind"] == "partition_not_found"
         assert all(f":{DEFAULT_USER}:" in k for k in store.session_keys("set"))
-        assert not any("someone-else" in k for _, k in store.calls)
+        assert not any("someone-else" in k for k in store.session_keys("get"))
 
 
 # --------------------------------------------------------------------------
