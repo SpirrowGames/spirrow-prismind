@@ -9,7 +9,7 @@ mismatching ``user`` on the three session writes. The ruling msg-1123
 ``tests/test_session_magickit_user_shape.py``).
 
 What stays here is the principal rule (stdio, principal socket), and the
-schema check that the session writes declare no ``user``. The store and
+schema check that the four session tools declare no ``user``. The store and
 fixtures are the ones of ``tests/test_session_thread_partition.py``.
 """
 
@@ -62,8 +62,8 @@ def _tool_schema(name: str) -> dict:
     raise AssertionError(name)
 
 
-@pytest.mark.parametrize("name", WRITE_TOOLS)
-def test_write_tools_do_not_declare_user(name):
+@pytest.mark.parametrize("name", ALL_FOUR)
+def test_session_tools_do_not_declare_user(name):
     assert "user" not in _tool_schema(name)["properties"]
 
 
@@ -137,3 +137,32 @@ class TestPrincipalPathsSessionUser:
         out = _call_as(server, name, _write_args(name), CallAuth.uds(PRINCIPAL))
         assert out["success"] is True
         assert _session_keys_users(store) == {PRINCIPAL}
+
+
+# --------------------------------------------------------------------------
+# start_session returns its own timestamp under an interleaved call
+# --------------------------------------------------------------------------
+
+
+def test_start_session_returns_its_own_started_at_when_interleaved(tools, monkeypatch):
+    """A second start_session on the same instance, run while the first is
+    inside ``memory.set_current_project``, must not swap its timestamp into
+    the first call's returned context (PR #78 gate round 1)."""
+    from datetime import datetime
+
+    inner = {}
+    real = tools.memory.set_current_project
+
+    def interleave(user, project):
+        real(user, project)
+        if not inner:
+            inner["first"] = tools._session_start
+            inner["ctx"] = tools.start_session(project=PROJECT)
+            # Stand-in for the second call's timestamp, distinct from the
+            # first even at a coarse clock resolution.
+            tools._session_start = datetime(2000, 1, 1)
+
+    monkeypatch.setattr(tools.memory, "set_current_project", interleave)
+    ctx = tools.start_session(project=PROJECT)
+    assert ctx.started_at == inner["first"]
+    assert ctx.started_at != datetime(2000, 1, 1)

@@ -286,8 +286,13 @@ class SessionTools:
             project, user, author, part.thread
         )
         
-        # Track session
-        self._session_start = datetime.now()
+        # Track session. Keep the timestamp local so a concurrent
+        # start_session on the same instance cannot swap it into this
+        # call's returned context (pinned by
+        # tests/test_session_forward_user.py::
+        # test_start_session_returns_its_own_started_at_when_interleaved).
+        started_at = datetime.now()
+        self._session_start = started_at
         self._current_project = project
         self._current_user = user
         
@@ -324,7 +329,7 @@ class SessionTools:
             project_name=config.name,
             user=user,
             author=author,
-            started_at=self._session_start,
+            started_at=started_at,
             current_phase=current_phase,
             current_task=current_task,
             last_completed=last_completed,

@@ -5,8 +5,10 @@ e-mail address, not the caller), and passes ``author``. With F1 (PR #49) the
 legacy network app refused those session writes ("does not match the user
 this write acts for") and ``start_session(author=Bohr)`` read an empty
 partition (``partition_not_found``). The ruling withdrew F1: on the legacy
-app the four session tools ignore ``user`` and act for the configured
-default user, as before F1.
+app the four session tools ignore the supplied ``user`` and act for the
+server-resolved user, as before F1 (a write resolves ``self._current_user``
+first, then the configured ``user_name``). In these fixtures no other
+session is current, so the expected partition is the configured default.
 
 Every call goes through ``PrismindServer._handle_tool_call`` with the
 legacy ``CallAuth`` (the default), so the dispatcher line is exercised. The
