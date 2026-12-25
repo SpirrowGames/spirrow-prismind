@@ -223,7 +223,7 @@ class TestUpsertIdentityDispatch:
     write, absent / null are accepted.
 
     These tests run on stdio; the network transport is covered by
-    ``tests/test_identity_network_refusal.py``.
+    ``tests/test_identity_network_dispatch.py``.
     """
 
     def test_dispatch_forwards_fields_and_returns_identity(self):

@@ -1421,7 +1421,7 @@ class SessionTools:
         # "not supplied" branch (keep, or refused below). Then B31, ADR-25
         # D-6: role ``human`` is granted only to the identity whose ADR-11
         # key is ``human``. Both run before any store access. Pinned by
-        # tests/test_identity_network_refusal.py::TestStdioAllowedRolesInput
+        # tests/test_identity_network_dispatch.py::TestStdioAllowedRolesInput
         # and ::TestHumanRoleGrant.
         if allowed_roles is not None:
             if not isinstance(allowed_roles, list) or not all(

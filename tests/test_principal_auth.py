@@ -34,7 +34,7 @@ from spirrow_prismind.call_auth import MODE_PRINCIPAL, CallAuth
 from spirrow_prismind.principal_socket import PRINCIPAL_META_KEY
 from spirrow_prismind.server import principal_call_auth
 from spirrow_prismind.transport import parse_args
-from tests.test_identity_network_refusal import (
+from tests.test_identity_network_dispatch import (
     BOB,
     DEFAULT_USER,
     IDENTITY_PREFIX,
@@ -116,6 +116,28 @@ class TestDispatchOnPrincipalSocket:
                         CallAuth.uds(ALICE))
         assert out["success"] is True
         assert store.get_identity(ALICE, NAME).allowed_roles == ["implementer", "proposer"]
+
+    def test_upsert_identity_other_user_is_user_mismatch(self, store):
+        # Alice's principal naming Bob writes nothing, in either partition.
+        before = store.identity_snapshot()
+        out = _dispatch(_server(store), "upsert_identity",
+                        {"identity_name": NAME, "independence_class": "main-chain",
+                         "allowed_roles": ["implementer", "proposer"], "user": BOB},
+                        CallAuth.uds(ALICE))
+        assert out["success"] is False
+        assert out["error"] == "user_mismatch"
+        assert store.identity_snapshot() == before
+
+    @pytest.mark.parametrize("args", [{}, {"user": BOB}], ids=["no-user", "user-arg"])
+    def test_upsert_identity_without_principal_is_refused(self, store, args):
+        before = store.identity_snapshot()
+        out = _dispatch(_server(store), "upsert_identity",
+                        {"identity_name": NAME, "independence_class": "main-chain",
+                         "allowed_roles": ["implementer", "proposer"], **args},
+                        CallAuth.uds(None))
+        assert out["success"] is False
+        assert out["error"] == "principal_required"
+        assert store.identity_snapshot() == before
 
     def test_tcp_app_still_legacy(self, store):
         # 2a changes nothing on TCP: the caller's user is still passed on.
