@@ -34,9 +34,9 @@ r15 (msg-843) and r16 (msg-845), reviewed by Einstein through round 18
 - **The allowed uid is validated before the listener starts** (r12): unset,
   ``0``, Prismind's own uid or ``sgadmin``'s uid refuse to start.
 
-Asserting a principal grants no right to administer identities (ADR-10,
-ADR-25, ADR-27 as cited in the thread): ``upsert_identity`` stays refused on
-this transport (``call_auth.NETWORK_REFUSED_TOOLS``).
+PR-1b refused ``upsert_identity`` on this transport; that refusal was
+removed with the one on the TCP app (T-prismind-idempotent-atomic-update
+PR-C, ruling msg-1099).
 """
 
 from __future__ import annotations

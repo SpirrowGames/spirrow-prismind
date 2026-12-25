@@ -8,8 +8,8 @@ through r16 (msg-845):
 - with a principal, the uniform resolver applies (r4 B13): an argument
   ``user`` that disagrees is refused with ``user_mismatch``;
 - with none, every ``user_scoped`` call is refused with ``principal_required``;
-- ``upsert_identity`` stays refused on this transport, Magickit's uid
-  included (r4 A10, r5 A11);
+- ``upsert_identity`` is no longer refused on this transport (PR-1b's
+  refusal removed by T-prismind-idempotent-atomic-update PR-C, msg-1099);
 - the TCP app keeps ``unauthenticated-legacy`` until 2b.
 
 ``TestOverRealSocket`` runs a full MCP session over the real principal
@@ -39,7 +39,6 @@ from tests.test_identity_network_refusal import (
     DEFAULT_USER,
     IDENTITY_PREFIX,
     NAME,
-    NETWORK_CODE,
     _raw,
     _server,
 )
@@ -110,15 +109,13 @@ class TestDispatchOnPrincipalSocket:
         assert out["success"] is False
         assert out["error"] == "principal_required"
 
-    def test_upsert_identity_refused_with_principal(self, store):
-        before = store.identity_snapshot()
+    def test_upsert_identity_writes_under_principal(self, store):
         out = _dispatch(_server(store), "upsert_identity",
                         {"identity_name": NAME, "independence_class": "main-chain",
                          "allowed_roles": ["implementer", "proposer"]},
                         CallAuth.uds(ALICE))
-        assert out["success"] is False
-        assert out["error"] == NETWORK_CODE
-        assert store.identity_snapshot() == before
+        assert out["success"] is True
+        assert store.get_identity(ALICE, NAME).allowed_roles == ["implementer", "proposer"]
 
     def test_tcp_app_still_legacy(self, store):
         # 2a changes nothing on TCP: the caller's user is still passed on.

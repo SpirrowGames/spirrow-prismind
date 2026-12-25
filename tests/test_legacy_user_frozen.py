@@ -13,9 +13,9 @@ and check the ``user`` it receives. This module imports nothing PR-1a added, so 
 the base revision too; the expected values were checked there (see the PR
 body).
 
-Exception since PR-1b (r10 B32): ``upsert_identity`` is refused on the
-network, so ``test_upsert_identity_refused_on_network`` does not hold on the
-base.
+PR-1b (r10 B32) refused ``upsert_identity`` on the network; PR-C of
+T-prismind-idempotent-atomic-update (ruling msg-1099) removed that refusal,
+so ``test_upsert_identity_writes_bobs`` holds on the base again.
 
 Exception since F1 (#49, T-prismind-forward-caller-user), merged after
 PR-1a: per the follow-up's "base with #49" rule (its msg-524, Obj-4-1) the
@@ -167,10 +167,7 @@ class TestSessionWritesF1RefuseMismatch:
 
 
 class TestConsumingToolsUseCallerUser:
-    """The tools that pass the caller's ``user`` on keep doing so (the window ruling B accepts).
-
-    ``upsert_identity`` is the exception since PR-1b: the network refuses it.
-    """
+    """The tools that pass the caller's ``user`` on keep doing so (the window ruling B accepts)."""
 
     def test_list_sessions_lists_bob(self, server):
         out = call(server, "list_sessions", {"project": PROJECT, "user": BOB})
@@ -194,19 +191,16 @@ class TestConsumingToolsUseCallerUser:
         assert out["found"] is True
         assert out["identity"]["user"] == BOB
 
-    def test_upsert_identity_refused_on_network(self, server, store):
-        """Changed by PR-1b (r10 B32, msg-600): the one case in this module
-        that no longer matches the base. On ``d3688d5`` this call wrote
-        ``Fermi`` under Bob; the network transport now refuses every
-        ``upsert_identity`` and writes nothing, under any user."""
-        before = store.identity_snapshot()
+    def test_upsert_identity_writes_bobs(self, server, store):
+        """As on ``d3688d5``: this call writes ``Fermi`` under Bob. PR-1b
+        refused it on the network; PR-C (ruling msg-1099) restored it."""
         out = call(server, "upsert_identity", {
             "identity_name": "Fermi", "independence_class": "main-chain",
             "allowed_roles": ["proposer"], "user": BOB,
         })
-        assert out["success"] is False
-        assert out["error"] == "identity_write_not_available_on_network"
-        assert store.identity_snapshot() == before
+        assert out["success"] is True
+        assert store.get_identity(BOB, "Fermi").allowed_roles == ["proposer"]
+        assert store.get_identity(DEFAULT_USER, "Fermi") is None
 
     @pytest.mark.parametrize("tool, args", [
         ("update_task_status", {"task_id": "T1", "status": "done"}),

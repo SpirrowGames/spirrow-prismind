@@ -222,10 +222,8 @@ class TestUpsertIdentityDispatch:
     (T-adr12-g1-identity-embodiment-removal): non-null is refused before any
     write, absent / null are accepted.
 
-    These tests run on stdio: since PR-1b (T-prismind-session-user-from-
-    authenticated-principal r10 B32) the network transport refuses
-    ``upsert_identity`` before this branch, which
-    ``tests/test_identity_network_refusal.py`` covers.
+    These tests run on stdio; the network transport is covered by
+    ``tests/test_identity_network_refusal.py``.
     """
 
     def test_dispatch_forwards_fields_and_returns_identity(self):

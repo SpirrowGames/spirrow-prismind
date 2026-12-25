@@ -20,12 +20,15 @@ cross-user window:
     refused with ``principal_required``;
   - the network app (``unauthenticated-legacy``): :data:`LEGACY_USER`, frozen
     per tool from the base revision ``d3688d5`` (``origin/develop``), so the
-    user each network call acts for is the base's. The network behaviours
-    that do change are the PR-1b exception below and the restored
-    ``delete_knowledge`` (see :data:`LEGACY_USER`).
+    user each network call acts for is the base's. The network behaviour
+    that does change is the restored ``delete_knowledge`` (see
+    :data:`LEGACY_USER`).
 
-PR-1b (design r10 msg-600, r11 msg-602) adds :data:`NETWORK_REFUSED_TOOLS`:
-the network app refuses ``upsert_identity`` outright, before the resolver.
+PR-1b (design r10 msg-600, r11 msg-602) refused ``upsert_identity`` on the
+network transports. That refusal is removed (PR-C of
+T-prismind-idempotent-atomic-update, ruling msg-1099, Takahito 2026-12-25:
+agent identities are registered through Magickit, and ``author`` stays
+self-declared), so ``upsert_identity`` is dispatched on every transport.
 """
 
 from __future__ import annotations
@@ -81,11 +84,6 @@ MODE_LEGACY = "unauthenticated-legacy"
 #: Phase 2a: a call on the principal socket, whose peer uid the kernel
 #: reported as Magickit's (``principal_socket.peer_checked_protocol``).
 MODE_PRINCIPAL = "uds-principal"
-
-#: Modes that arrive over the network rather than the local operator's stdio.
-#: ``NETWORK_REFUSED_TOOLS`` applies to every one of them (r4 A10: identity
-#: writes are refused on the principal socket too, Magickit's uid included).
-NETWORK_MODES = frozenset({MODE_LEGACY, MODE_PRINCIPAL})
 
 #: Modes whose principal, when present, the uniform resolver applies to.
 AUTHENTICATED_MODES = frozenset({MODE_STDIO, MODE_PRINCIPAL})
@@ -168,9 +166,6 @@ LEGACY_USER: dict[str, str] = {
     "list_sessions": LEGACY_CONSUMES_USER,
     "delete_session": LEGACY_CONSUMES_USER,
     "get_identity": LEGACY_CONSUMES_USER,
-    # Unreached on the network since PR-1b: NETWORK_REFUSED_TOOLS refuses
-    # upsert_identity before the resolver. Kept so the table stays the
-    # frozen base record and the coverage test stays one rule.
     "upsert_identity": LEGACY_CONSUMES_USER,
     "update_task_status": LEGACY_CONSUMES_USER,
     "add_task": LEGACY_CONSUMES_USER,
@@ -197,25 +192,6 @@ LEGACY_USER: dict[str, str] = {
     # tests/test_delete_knowledge_restoration.py::test_legacy_freeze_exceptions_are_only_delete_knowledge.
     "delete_knowledge": LEGACY_IGNORES_USER,
 }
-
-#: Tools refused on the network transports (``NETWORK_MODES``: the legacy TCP
-#: app and, from Phase 2a, the principal socket) only,
-#: before any user is resolved: tool name -> (error code, message). PR-1b
-#: (design r10 B32 msg-600, contract r11 msg-602): the network app does not
-#: write identities at all -- no creation, no update, whatever the
-#: arguments. stdio is not affected. A call that reaches dispatch gets the
-#: code below; one that the MCP schema refuses first is refused there, and
-#: in both cases nothing is stored. Pinned by
-#: tests/test_identity_network_refusal.py::TestNetworkDispatchRefusal::test_refused_and_store_unchanged.
-NETWORK_REFUSED_TOOLS: dict[str, tuple[str, str]] = {
-    "upsert_identity": (
-        "identity_write_not_available_on_network",
-        "upsert_identity is not available on the network transport; "
-        "registering or updating an identity through it is refused and "
-        "nothing is written",
-    ),
-}
-
 
 class UserAuthError(Exception):
     """A call refused for who it acts for, before any store access."""
