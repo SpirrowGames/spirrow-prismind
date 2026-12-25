@@ -205,18 +205,29 @@ class UserAuthError(Exception):
         return {"success": False, "error": self.code, "message": self.message}
 
 
-def is_producer(auth: Optional["CallAuth"]) -> bool:
-    """Decision 1 of ``update_wiki_page``: is this call the Magickit producer?
+#: The one producer name ``update_wiki_page`` accepts (thread
+#: T-prismind-idempotent-atomic-update msg-1103, go msg-1104 / msg-1125).
+#: It is shared with P3 (spirrow-magickit/T-llm-wiki-ingest-and-query).
+PRODUCER_ID = "magickit-wiki-ingest"
 
-    Always ``False`` for now, so the operation is refused with
-    ``unauthorized`` before any input check or store access. Prismind cannot
-    yet tell a call the authenticated Magickit service makes as the producer
-    from one it relays for a normal request: ``CallAuth`` carries no such
-    distinction, and a missing ``principal`` is not evidence of the producer
-    (thread T-prismind-idempotent-atomic-update msg-869 §0, msg-871 R8). A
-    call that cannot be classified is refused. PR-B replaces this once the
-    session-user thread supplies that distinction; until then
-    ``update_wiki_page`` is in no transport's tool list either. Pinned by
-    tests/test_wiki_update.py::TestUnauthorized::test_refused_without_store_access.
+
+def is_producer(producer: Any) -> bool:
+    """Decision 1 of ``update_wiki_page``: did the call declare the producer?
+
+    ``True`` only when ``producer`` is exactly :data:`PRODUCER_ID`: the same
+    type and the same characters. Another name, another case, surrounding
+    or only whitespace, an empty string, a missing key (``MISSING`` or
+    ``None``) and a non-string are all ``False``, and the tool then answers
+    ``unauthorized`` before any input check or store access (pinned by
+    tests/test_wiki_update.py::TestUnauthorized::test_only_the_exact_id_is_a_producer
+    and ::test_refused_without_store_access).
+
+    This is a self-declaration, like ``author``: it does not prove who the
+    caller is. Its purpose is to let through only calls that name
+    themselves the Magickit producer and to refuse use under any other
+    name. R8 (msg-871, "distinguish by something the caller cannot
+    control") was withdrawn by the ruling msg-1099 (Takahito 2026-12-25,
+    no protection against impersonation); the limit to the Magickit
+    producer is msg-867's.
     """
-    return False
+    return type(producer) is str and producer == PRODUCER_ID

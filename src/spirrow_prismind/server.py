@@ -49,6 +49,7 @@ from .call_auth import (
     MODE_LEGACY,
     MODE_STDIO,
     USER_SCOPED,
+    PRODUCER_ID,
     CallAuth,
     UserAuthError,
     build_inventory,
@@ -976,6 +977,58 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                 },
             },
             "required": ["doc_id"],
+        },
+    )),
+    # update_wiki_page (thread T-prismind-idempotent-atomic-update, PR-B
+    # msg-1103). No property is typed and none is required, so the
+    # low-level server's schema validation lets every call through to the
+    # handler: decision 1 (``unauthorized``) is answered before any input
+    # check, a missing ``producer`` or a wrongly typed argument included,
+    # and ``content: null`` reaches decision 2 (pinned by
+    # tests/test_wiki_update.py::TestPublished).
+    unscoped(Tool(
+        name="update_wiki_page",
+        description=(
+            "Magickit producer only: write a wiki page's body and sources "
+            "in one atomic conditional update with an idempotency key. "
+            "Answers status applied / already_applied / idempotency_conflict "
+            "/ prior_producer_write_exists / prior_sources_exist / "
+            "revision_mismatch / unauthorized / invalid_input / unsupported. "
+            "producer is self-declared and must be exactly "
+            f"\"{PRODUCER_ID}\"; it does not prove who the caller is."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "producer": {
+                    "description": (
+                        f"Must be exactly \"{PRODUCER_ID}\". Anything else "
+                        "(or nothing) gets status unauthorized."
+                    ),
+                },
+                "doc_id": {"description": "Document ID (non-empty string)"},
+                "expected_revision": {
+                    "description": "The revision from get_document (non-empty string)",
+                },
+                "idempotency_key": {
+                    "description": "Idempotency key, scoped to doc_id (non-empty string)",
+                },
+                "content": {
+                    "description": (
+                        "New body (string). Omit the key to keep the body; "
+                        "null is an input error, never 'delete the body'."
+                    ),
+                },
+                "sources_upsert": {
+                    "description": (
+                        "Sources to add or change (list of mappings with "
+                        "key and kind). Do not send ingested."
+                    ),
+                },
+                "expect_no_prior_producer_write": {
+                    "description": "Optional boolean; send true on the first write only",
+                },
+            },
         },
     )),
     unscoped(Tool(
@@ -2366,7 +2419,7 @@ class PrismindServer:
             "setup_project", "switch_project", "list_projects",
             "update_project", "delete_project", "sync_projects_from_drive",
             "get_document", "create_document", "update_document",
-            "delete_document", "list_documents",
+            "update_wiki_page", "delete_document", "list_documents",
             "list_document_types", "register_document_type", "delete_document_type",
             "find_similar_document_type",
             "search_catalog", "sync_catalog", "check_document_links",
@@ -2820,6 +2873,9 @@ class PrismindServer:
                 "already_exists": result.already_exists,
             }
         
+        elif name == "update_wiki_page":
+            return self._document_tools.update_wiki_page(args, auth=auth)
+
         elif name == "update_document":
             # Build metadata dict for extended fields
             metadata = {}

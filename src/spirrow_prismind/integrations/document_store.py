@@ -25,6 +25,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .wiki_update import MISSING
+
 __all__ = [
     "DocumentStore",
     "DocumentStoreError",
@@ -303,6 +305,7 @@ class DocumentStore(ABC):
         content: Any,
         sources_upsert: Any,
         expect_no_prior_producer_write: Any,
+        producer: Any = MISSING,
     ) -> WikiUpdateResult:
         """Decisions 2-6 of ``update_wiki_page`` in one atomic write.
 
