@@ -94,7 +94,9 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 # runs in the same second would otherwise share one path, and a failing
 # run's cleanup would delete the other run's good archive. The temporary
 # name starts with a dot and ends in .tmp, so the retention find below
-# never matches it; the EXIT trap removes it on every way out.
+# never matches it; the EXIT trap removes it on every way out
+# (tests/test_backup_script.py::test_failed_run_keeps_an_earlier_archive,
+# ::test_runs_in_one_second_publish_distinct_archives).
 # mktemp creates it 0600; umask 077 keeps tar from widening that.
 TMP=$(mktemp "$BACKUP_DIR/.prismind-state-${TS}-XXXXXX.tmp")
 trap 'rm -f -- "$TMP"' EXIT
@@ -126,8 +128,11 @@ for item in "${ITEMS[@]}"; do
     [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || fail "$item empty in archive (size $size)"
 done
 
-# ln, not mv: it refuses an existing destination instead of replacing it.
-ln -- "$TMP" "$OUT" || fail "could not publish $OUT"
+# ln -T, not mv: it refuses an existing destination instead of replacing
+# it, and -T stops a directory (or a link to one) at $OUT from receiving
+# the link inside it (tests/test_backup_script.py::
+# test_publish_refuses_a_directory_at_the_destination).
+ln -T -- "$TMP" "$OUT" || fail "could not publish $OUT"
 rm -f -- "$TMP"
 
 find "$BACKUP_DIR" -maxdepth 1 -name 'prismind-state-*.tar.gz' -mtime +"$RETENTION_DAYS" -delete

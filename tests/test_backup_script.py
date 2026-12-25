@@ -9,7 +9,9 @@ directory and check that:
 - a broken, empty or non-regular item fails the run before tar is called;
 - the post-write archive check rejects a link, a duplicate, a missing item
   and a zero-byte member;
-- a failed run never removes another run's archive.
+- a failed run never removes another run's archive, and runs within one
+  second publish separate archives (pinned with a fixed-time `date`);
+- publication refuses a directory already at the final name.
 """
 
 from __future__ import annotations
@@ -36,6 +38,11 @@ ITEMS = [
 
 BASH = shutil.which("bash")
 TAR = shutil.which("tar")
+DATE = shutil.which("date")
+MKTEMP = shutil.which("mktemp")
+
+# The timestamp the date wrapper pins, as the script formats it for names.
+FIXED_TS = "20261225T000000Z"
 
 
 def _is_gnu_tar(tar: str | None) -> bool:
@@ -52,7 +59,7 @@ def _is_gnu_tar(tar: str | None) -> bool:
 
 pytestmark = [
     pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX bash, GNU tar and symlinks"),
-    pytest.mark.skipif(BASH is None, reason="bash not available"),
+    pytest.mark.skipif(BASH is None or DATE is None or MKTEMP is None, reason="bash, date or mktemp not available"),
     pytest.mark.skipif(not _is_gnu_tar(TAR), reason="GNU tar not available"),
 ]
 
@@ -85,17 +92,26 @@ def _leftovers(backups: Path) -> list[str]:
     return sorted(p.name for p in backups.iterdir()) if backups.exists() else []
 
 
+def _wrap(tmp_path: Path, name: str, body: str) -> dict:
+    """Put an executable `name` first on PATH; return the env to use it.
+    All wrappers of one test share one bin directory."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    wrapper = bindir / name
+    wrapper.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+    wrapper.chmod(0o755)
+    return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
 def _tar_wrapper(tmp_path: Path) -> dict:
-    """A `tar` first on PATH that, on create only, writes a malformed
-    archive chosen by BACKUP_TEST_MODE; listing goes to the real GNU tar.
+    """A `tar` that, on create only, writes a malformed archive chosen by
+    BACKUP_TEST_MODE; listing goes to the real GNU tar.
 
     Create is called as: -czhf <out> -C <repo> <items...>
     """
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    wrapper = bindir / "tar"
-    wrapper.write_text(
-        "#!/bin/bash\n"
+    return _wrap(
+        tmp_path,
+        "tar",
         f'REAL="{TAR}"\n'
         'if [[ "$1" != -czhf ]]; then exec "$REAL" "$@"; fi\n'
         'out=$2; repo=$4; shift 4; items=("$@")\n'
@@ -104,17 +120,41 @@ def _tar_wrapper(tmp_path: Path) -> dict:
         '  duplicate) exec "$REAL" -czhf "$out" -C "$repo" "${items[@]}" "${items[0]}" ;;\n'
         '  missing)   exec "$REAL" -czhf "$out" -C "$repo" "${items[@]:1}" ;;\n'
         '  zero)\n'
-        '    stage=$(mktemp -d)\n'
-        '    for i in "${items[@]}"; do cp -L -- "$repo/$i" "$stage/$i"; done\n'
+        # Stage inside the pytest tmp dir, and stop before any write if
+        # that fails: an empty $stage would turn "$stage/x" into "/x".
+        f'    stage=$(mktemp -d "{tmp_path}/stage.XXXXXX") || exit 1\n'
+        '    [[ -n "$stage" && -d "$stage" ]] || exit 1\n'
+        '    for i in "${items[@]}"; do cp -L -- "$repo/$i" "$stage/$i" || exit 1; done\n'
         '    : > "$stage/token.json"\n'
         '    "$REAL" -czf "$out" -C "$stage" "${items[@]}"; rc=$?\n'
         '    rm -rf -- "$stage"; exit $rc ;;\n'
         '  *) echo "unknown BACKUP_TEST_MODE" >&2; exit 2 ;;\n'
         'esac\n',
-        encoding="utf-8",
     )
-    wrapper.chmod(0o755)
-    return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def _fixed_date(tmp_path: Path) -> dict:
+    """A `date` that answers the archive-name format with FIXED_TS, so
+    every run in the test lands in the same second; any other call goes
+    to the real date."""
+    return _wrap(
+        tmp_path,
+        "date",
+        'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo ' + FIXED_TS + '; exit 0; fi\n'
+        f'exec "{DATE}" "$@"\n',
+    )
+
+
+def _fixed_mktemp(tmp_path: Path) -> dict:
+    """A `mktemp` that fills the template's XXXXXX with FIXED (refusing an
+    existing file, as mktemp does), so the published name is known."""
+    return _wrap(
+        tmp_path,
+        "mktemp",
+        'path=${1/XXXXXX/FIXED}\n'
+        '(set -C; umask 077; : > "$path") || exit 1\n'
+        'echo "$path"\n',
+    )
 
 
 def test_symlinked_items_are_archived_as_file_contents(tmp_path):
@@ -195,12 +235,14 @@ def test_failed_run_keeps_an_earlier_archive(tmp_path):
     """A failing run cleans up only its own temporary file, even when an
     archive from the same second already exists."""
     _shared, slot, backups = _slot(tmp_path)
-    first = _run(slot, backups)
+    env = _fixed_date(tmp_path)
+    first = _run(slot, backups, env)
     assert first.returncode == 0, first.stderr
     [good] = _archives(backups)
+    assert good.name.startswith(f"prismind-state-{FIXED_TS}-")
     good_bytes = good.read_bytes()
 
-    env = _tar_wrapper(tmp_path)
+    env.update(_tar_wrapper(tmp_path))
     env["BACKUP_TEST_MODE"] = "links"
     second = _run(slot, backups, env)
 
@@ -209,10 +251,39 @@ def test_failed_run_keeps_an_earlier_archive(tmp_path):
     assert good.read_bytes() == good_bytes
 
 
-def test_repeated_runs_publish_distinct_archives(tmp_path):
+def test_runs_in_one_second_publish_distinct_archives(tmp_path):
     _shared, slot, backups = _slot(tmp_path)
+    env = _fixed_date(tmp_path)
 
-    results = [_run(slot, backups) for _ in range(3)]
+    results = [_run(slot, backups, env) for _ in range(3)]
 
     assert all(r.returncode == 0 for r in results), [r.stderr for r in results]
-    assert len(_archives(backups)) == 3
+    archives = _archives(backups)
+    assert len(archives) == 3
+    assert all(a.name.startswith(f"prismind-state-{FIXED_TS}-") for a in archives)
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink_to_directory"])
+def test_publish_refuses_a_directory_at_the_destination(tmp_path, kind):
+    """ln -T: a directory (or a link to one) already at the final name
+    fails the run instead of receiving the archive inside it."""
+    _shared, slot, backups = _slot(tmp_path)
+    backups.mkdir(mode=0o700)
+    dest = backups / f"prismind-state-{FIXED_TS}-FIXED.tar.gz"
+    if kind == "directory":
+        dest.mkdir()
+        inside = dest
+    else:
+        inside = tmp_path / "elsewhere"
+        inside.mkdir()
+        os.symlink(inside, dest)
+    env = _fixed_date(tmp_path)
+    env.update(_fixed_mktemp(tmp_path))
+
+    result = _run(slot, backups, env)
+
+    assert result.returncode != 0
+    assert "backup FAILED: could not publish" in result.stderr
+    assert "backup ok" not in result.stdout
+    assert list(inside.iterdir()) == []
+    assert _leftovers(backups) == [dest.name]
