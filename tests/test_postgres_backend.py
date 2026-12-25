@@ -329,3 +329,46 @@ class TestCopyToPostgres:
         bad = {**SAMPLE, "nul": {"value": "a\u0000b"}}
         assert self._run(tmp_path, pg_settings, bad) == 1
         assert empty_table.list_keys() == []
+
+
+class TestSetupDiagnostics:
+    def _tools(self, tmp_path, s: PgSettings, monkeypatch):
+        from spirrow_prismind.tools import setup_tools as st
+
+        cfg = _config(tmp_path, s)
+        cfg.write_text(
+            cfg.read_text(encoding="utf-8").replace('"file"', '"postgres"'), encoding="utf-8"
+        )
+        tools = st.SetupTools(str(cfg))
+        monkeypatch.setattr(
+            tools, "_check_rag_service",
+            lambda *a, **k: st.ServiceStatus(name="RAG", available=True))
+        monkeypatch.setattr(
+            tools, "_get_rag_connection_info",
+            lambda *a, **k: st.ServiceConnectionInfo(name="RAG", url=""))
+        return tools
+
+    def _memory(self, tools):
+        return [s for s in tools.check_services_status(detailed=True).services
+                if "Memory" in s.name]
+
+    def test_unreachable_db_is_reported_unavailable(self, tmp_path, monkeypatch):
+        s = PgSettings(port=_free_port(), password_file=str(_pw_file(tmp_path)))
+        tools = self._tools(tmp_path, s, monkeypatch)
+        memory = self._memory(tools)
+        assert len(memory) == 1 and not memory[0].available
+        assert memory[0].protocol == "postgres"
+        assert "s3cret" not in memory[0].message + memory[0].url
+        info = tools.get_connection_info().memory_server
+        assert (info.protocol, info.status) == ("postgres", "disconnected")
+
+    def test_bad_password_file_is_reported_unavailable(self, tmp_path, monkeypatch):
+        s = PgSettings(password_file=str(tmp_path / "absent"))
+        memory = self._memory(self._tools(tmp_path, s, monkeypatch))
+        assert len(memory) == 1 and not memory[0].available
+
+    @needs_pg
+    def test_reachable_db_is_reported_available(self, tmp_path, pg_settings, monkeypatch):
+        memory = self._memory(self._tools(tmp_path, pg_settings, monkeypatch))
+        assert len(memory) == 1 and memory[0].available
+        assert "キー" in memory[0].message

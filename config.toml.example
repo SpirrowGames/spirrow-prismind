@@ -19,6 +19,12 @@ projects_folder_id = ""
 #            Stop every process using it before moving or replacing it.
 #   "rest" - a REST memory server at memory_server_url
 #   "mcp"  - an MCP/SSE memory server at memory_server_url
+#   "postgres" - the memory_kv table (scripts/pg/001_init.sql) reached with
+#            the memory_pg_* settings below. The password is NOT written
+#            here: memory_pg_password_file names an owner-only (0600)
+#            regular file, owned by the service user, holding one line
+#            that ends in a newline. Unreachable = operations fail; there
+#            is no local fallback.
 # There is no fallback between them. With "rest" or "mcp", a server that
 # cannot be reached makes memory operations fail; nothing is written to a
 # local file. With "rest", a 404 is an error for every operation, reading a
@@ -29,6 +35,11 @@ memory_server_type = "rest"
 memory_server_url = "http://localhost:8080"
 # Absolute path of the store file (file)
 # memory_file_path = "/absolute/path/to/memory.json"
+# memory_pg_host = "127.0.0.1"
+# memory_pg_port = 5432
+# memory_pg_db = "prismind"
+# memory_pg_user = "prismind_app"
+# memory_pg_password_file = "/absolute/path/to/.prismind_pg_password"
 # RAG Server URL (ChromaDB compatible)
 rag_server_url = "http://localhost:8000"
 # RAG collection name
