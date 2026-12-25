@@ -632,8 +632,11 @@ class DocumentTools:
         ``tests/test_wiki_update.py::TestUnauthorized`` and, through the MCP
         transport, ``tests/test_wiki_update.py::TestPublished``). ``auth``
         is not read: the producer is self-declared (msg-1099, msg-1103).
-        Decisions 2-6 are the store's
-        (:meth:`DocumentStore.apply_wiki_update`); ``producer`` is passed on
+        Decision 2 is split: this adapter refuses an argument the contract
+        does not name (``invalid_input``, before any store access; pinned by
+        ``tests/test_wiki_update.py::TestPublished::test_unknown_argument_is_input_error``),
+        and the store checks the named arguments. Decisions 3-6 are the
+        store's (:meth:`DocumentStore.apply_wiki_update`); ``producer`` is passed on
         with the other arguments, so it is part of the fingerprint. An
         argument that was not sent is passed on as not sent, so ``content``
         absent and ``content: null`` stay different.
