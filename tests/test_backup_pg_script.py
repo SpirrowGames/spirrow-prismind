@@ -24,7 +24,9 @@ pytestmark = pytest.mark.skipif(
 FAKE_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$@" > "$FAKE_LOG/args"
 cat > "$FAKE_LOG/stdin"
-stat -c %a /proc/self/fd/1 > "$FAKE_LOG/outmode" 2>/dev/null || true
+# Mode of the file our stdout was opened on, while the dump is being written.
+m="$(stat -L -c %a "/proc/$$/fd/1")"
+printf '%s\n' "$m" > "$FAKE_LOG/outmode"
 if [ "${FAKE_FAIL:-0}" = 1 ]; then printf 'partial'; exit 3; fi
 printf 'PGDMP-fake'
 """
@@ -66,6 +68,30 @@ def test_success_writes_one_0600_dump_and_keeps_password_out_of_args(tmp_path):
     assert "hunter2-secret" not in r.stdout + r.stderr
     assert (log / "stdin").read_text() == "hunter2-secret\n"
     assert "-Fc" in (log / "args").read_text()
+    # The temporary file was already 0600 while pg_dump was writing to it.
+    assert (log / "outmode").read_text().strip() == "600"
+
+
+def test_existing_directory_at_the_final_name_is_not_entered(tmp_path):
+    out, pw, log, env = _setup(tmp_path)
+    bindir = tmp_path / "bin"
+    (bindir / "date").write_text("#!/usr/bin/env bash\necho 20260101-000000\n")
+    (bindir / "date").chmod(0o755)
+    (out / "prismind-20260101-000000.dump").mkdir()
+    r = _run(out, pw, env)
+    assert r.returncode == 1
+    assert list((out / "prismind-20260101-000000.dump").iterdir()) == []
+    assert [p.name for p in out.iterdir()] == ["prismind-20260101-000000.dump"]
+
+
+def test_symlinked_password_file_is_refused(tmp_path):
+    out, pw, log, env = _setup(tmp_path)
+    link = tmp_path / "pwlink"
+    link.symlink_to(pw)
+    r = _run(out, link, env)
+    assert r.returncode == 1
+    assert not (log / "args").exists()
+    assert list(out.iterdir()) == []
 
 
 def test_failed_dump_leaves_nothing(tmp_path):

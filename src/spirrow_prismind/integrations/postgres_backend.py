@@ -32,67 +32,128 @@ from .memory_client import (
 
 logger = logging.getLogger(__name__)
 
-TABLE = "memory_kv"
+TABLE = "public.memory_kv"
 
 
 class PgPasswordFileError(MemoryBackendError):
     """The password file is missing or fails a check; the DB is not opened."""
 
 
+PG_DEFAULTS: dict[str, Any] = {
+    "memory_pg_host": "127.0.0.1",
+    "memory_pg_port": 5432,
+    "memory_pg_db": "prismind",
+    "memory_pg_user": "prismind_app",
+    "memory_pg_password_file": "",
+}
+"""The one owner of the postgres setting defaults (config, diagnostics)."""
+
+
 @dataclass(frozen=True)
 class PgSettings:
     """Connection settings. None of these fields is secret."""
 
-    host: str = "127.0.0.1"
-    port: int = 5432
-    dbname: str = "prismind"
-    user: str = "prismind_app"
-    password_file: str = ""
+    host: str = PG_DEFAULTS["memory_pg_host"]
+    port: int = PG_DEFAULTS["memory_pg_port"]
+    dbname: str = PG_DEFAULTS["memory_pg_db"]
+    user: str = PG_DEFAULTS["memory_pg_user"]
+    password_file: str = PG_DEFAULTS["memory_pg_password_file"]
+
+
+class PgSettingsError(MemoryBackendError):
+    """A ``memory_pg_*`` setting is present but not usable."""
+
+
+def pg_settings_from_services(services: dict) -> PgSettings:
+    """Parse the ``memory_pg_*`` keys of a ``[services]`` table.
+
+    The one parser shared by the server (``Config.memory_pg_settings``) and
+    the setup diagnostics. An absent key (or ``None``) takes the default
+    from :data:`PG_DEFAULTS`; an explicitly empty or wrongly typed value
+    raises :class:`PgSettingsError` instead of falling back
+    (``tests/test_postgres_backend.py::TestSettingsParser``).
+    """
+
+    def get(name: str) -> Any:
+        v = services.get(name)
+        return PG_DEFAULTS[name] if v is None else v
+
+    def text(name: str) -> str:
+        v = get(name)
+        if not isinstance(v, str) or not v.strip():
+            raise PgSettingsError(f"{name} must be a non-empty string")
+        return v
+
+    port = get("memory_pg_port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise PgSettingsError("memory_pg_port must be an integer from 1 to 65535")
+    pw = get("memory_pg_password_file")
+    if not isinstance(pw, str):
+        raise PgSettingsError("memory_pg_password_file must be a string")
+    return PgSettings(
+        host=text("memory_pg_host"),
+        port=port,
+        dbname=text("memory_pg_db"),
+        user=text("memory_pg_user"),
+        password_file=pw,
+    )
 
 
 def read_password_file(path: str) -> str:
-    """Read the password from ``path`` after checking the file.
+    """Read the password from ``path`` after checking the opened file.
 
-    The file must be an absolute path to a regular file (not a symlink),
-    owned by the current user (POSIX), with no permission bits outside
-    0600, holding one line that ends in a newline. Anything else raises
-    :class:`PgPasswordFileError`; the message never carries the content.
+    The file is opened with ``O_NOFOLLOW`` and ``O_NONBLOCK`` where the
+    platform has them, and the checks run on the opened descriptor
+    (``fstat``), so the object checked is the object read: an absolute
+    path to a regular file (not a symlink, not a FIFO), owned by the
+    current user (POSIX), with no permission bits outside 0600, holding one
+    line that ends in a newline. Anything else raises
+    :class:`PgPasswordFileError`; the message never carries the content
+    (``tests/test_postgres_backend.py::TestPasswordFile``).
     """
     if not path or not Path(path).is_absolute():
         raise PgPasswordFileError(
             f"memory_pg_password_file must be an absolute path, got {path!r}"
         )
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        # No O_NOFOLLOW (Windows): best effort only; production is POSIX.
+        try:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                raise PgPasswordFileError(
+                    f"password file must be a regular file, not a symlink: {path}"
+                )
+        except OSError:
+            pass
     try:
-        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         raise PgPasswordFileError(f"password file does not exist: {path}") from None
     except OSError as e:
         raise PgPasswordFileError(
-            f"password file unreadable: {path} ({type(e).__name__})"
+            f"password file cannot be opened (a symlink is refused): {path} "
+            f"({type(e).__name__})"
         ) from None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise PgPasswordFileError(
-            f"password file must be a regular file, not a symlink: {path}"
-        )
-    if os.name == "posix":
-        if st.st_uid != os.geteuid():
-            raise PgPasswordFileError(
-                f"password file must be owned by the service user: {path}"
-            )
-        if stat.S_IMODE(st.st_mode) & ~0o600:
-            raise PgPasswordFileError(
-                "password file must be owner-only (mode 0600 or stricter), "
-                f"got {oct(stat.S_IMODE(st.st_mode))}: {path}"
-            )
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as f:
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise PgPasswordFileError(f"password file must be a regular file: {path}")
+        if os.name == "posix":
+            if st.st_uid != os.geteuid():
+                raise PgPasswordFileError(
+                    f"password file must be owned by the service user: {path}"
+                )
+            if stat.S_IMODE(st.st_mode) & ~0o600:
+                raise PgPasswordFileError(
+                    "password file must be owner-only (mode 0600 or stricter), "
+                    f"got {oct(stat.S_IMODE(st.st_mode))}: {path}"
+                )
+        try:
             raw = f.read()
-    except OSError as e:
-        raise PgPasswordFileError(
-            f"password file unreadable: {path} ({type(e).__name__})"
-        ) from None
+        except OSError as e:
+            raise PgPasswordFileError(
+                f"password file unreadable: {path} ({type(e).__name__})"
+            ) from None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -118,7 +179,8 @@ class PostgresMemoryBackend(MemoryBackend):
 
     One connection, used under a ``threading.Lock``; every statement runs
     in autocommit. A connection that breaks is dropped, and the next call
-    opens a new one; the failed call itself raises and is not retried.
+    opens a new one; the failed call itself raises and is not retried
+    (``tests/test_postgres_backend.py::TestExecuteFailures::test_failure_during_execute_is_not_retried_and_next_call_reconnects``).
     All values are passed as query parameters.
     """
 
@@ -191,8 +253,10 @@ class PostgresMemoryBackend(MemoryBackend):
 
     @property
     def is_available(self) -> bool:
+        """Whether the memory table can be read now, not just the database
+        reached (``tests/test_postgres_backend.py::TestExecuteFailures::test_table_error_makes_backend_unavailable``)."""
         try:
-            self._execute("SELECT 1", fetch="one")
+            self._execute(f"SELECT 1 FROM {TABLE} LIMIT 0")
             return True
         except MemoryBackendError:
             return False
@@ -243,6 +307,10 @@ class PostgresMemoryBackend(MemoryBackend):
         return MemoryOperationResult(
             success=True, key=key, message="Key deleted (postgres)"
         )
+
+    def count_keys(self) -> int:
+        """Number of keys, as one scalar (used by the setup diagnostics)."""
+        return int(self._execute(f"SELECT count(*) FROM {TABLE}", fetch="one")[0])
 
     def list_keys(self, prefix: Optional[str] = None) -> list[str]:
         if prefix is None:

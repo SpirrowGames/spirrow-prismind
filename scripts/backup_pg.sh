@@ -19,7 +19,9 @@
 #   successful dump is renamed to prismind-YYYYmmdd-HHMMSS.dump.
 # - pg_dump -Fc is already compressed; nothing is gzipped on top.
 # - Nothing is ever deleted by age: retention is a separate decision.
-# - The password file holds one line ending in a newline.
+# - The password file holds one line ending in a newline; it is opened
+#   without following symlinks and checked on the opened descriptor.
+# - Needs GNU coreutils (stat -c, mv -T) and python3 on the host.
 set -euo pipefail
 umask 077
 
@@ -35,27 +37,61 @@ DBUSER="${5:-prismind_app}"
 
 fail() { echo "backup_pg: $*" >&2; exit 1; }
 
+case "$PWFILE" in /*) ;; *) fail "password file must be an absolute path" ;; esac
 [ -d "$DIR" ] && [ ! -L "$DIR" ] || fail "backup dir must be a directory, not a symlink: $DIR"
-[ "$(stat -c %u "$DIR")" = "$(id -u)" ] || fail "backup dir must be owned by $(id -un): $DIR"
-[ "$(stat -c %a "$DIR")" = "700" ] || fail "backup dir must have mode 0700: $DIR"
-[ -f "$PWFILE" ] && [ ! -L "$PWFILE" ] || fail "password file must be a regular file, not a symlink"
-[ "$(stat -c %u "$PWFILE")" = "$(id -u)" ] || fail "password file must be owned by $(id -un)"
-case "$(stat -c %a "$PWFILE")" in 600|400) ;; *) fail "password file must have mode 0600" ;; esac
+# Pin the directory: after cd every path below is relative to the inode we
+# entered, and that inode (".") is what gets checked. A 0700 directory we
+# own cannot have its entries swapped by anyone else (root aside).
+cd -P -- "$DIR" || fail "cannot enter backup dir: $DIR"
+[ "$(stat -c %u .)" = "$(id -u)" ] || fail "backup dir must be owned by $(id -un): $DIR"
+[ "$(stat -c %a .)" = "700" ] || fail "backup dir must have mode 0700: $DIR"
 
-TMP="$(mktemp "$DIR/.prismind-dump.XXXXXX")"
+# The password is read by a helper that opens the file with O_NOFOLLOW and
+# O_NONBLOCK and checks the opened descriptor (fstat): regular file, owned
+# by us, no bits outside 0600, one line ending in a newline. It writes the
+# line to the pipe only; the password is never an argument.
+read_password() {
+  python3 -c '
+import os, stat, sys
+p = sys.argv[1]
+try:
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError as e:
+    sys.exit("password file cannot be opened (a symlink is refused): %s" % type(e).__name__)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit("password file must be a regular file")
+if st.st_uid != os.geteuid():
+    sys.exit("password file must be owned by the service user")
+if stat.S_IMODE(st.st_mode) & ~0o600:
+    sys.exit("password file must have mode 0600")
+data = os.read(fd, 65536)
+os.close(fd)
+if not data.endswith(b"\n") or b"\n" in data[:-1] or b"\r" in data or len(data) < 2:
+    sys.exit("password file must be one non-empty line ending in a newline")
+sys.stdout.buffer.write(data)
+' "$1"
+}
+
+# Refuse a bad password file before anything is created or started; the
+# pipe below checks the opened file again.
+read_password "$PWFILE" > /dev/null || fail "password file refused"
+
+TMP="$(mktemp ./.prismind-dump.XXXXXX)"
 DONE=0
 cleanup() { if [ "$DONE" != 1 ]; then rm -f -- "$TMP"; fi; }
 trap cleanup EXIT
 
 # shellcheck disable=SC2016  # expanded inside the container, on purpose
-docker exec -i "$CONTAINER" sh -c \
+read_password "$PWFILE" | docker exec -i "$CONTAINER" sh -c \
   'IFS= read -r PGPASSWORD && export PGPASSWORD && exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" -Fc' \
-  sh "$DBUSER" "$DB" < "$PWFILE" > "$TMP" \
-  || fail "pg_dump failed; no backup written"
+  sh "$DBUSER" "$DB" > "$TMP" \
+  || fail "pg_dump failed (or the password file was refused); no backup written"
 [ -s "$TMP" ] || fail "pg_dump produced an empty file; no backup written"
 
-FINAL="$DIR/prismind-$(date +%Y%m%d-%H%M%S).dump"
-mv -n -- "$TMP" "$FINAL"
-[ -e "$TMP" ] && fail "refusing to overwrite an existing backup: $FINAL"
+FINAL="prismind-$(date +%Y%m%d-%H%M%S).dump"
+# -T: never move into an existing directory of that name; -n: never overwrite.
+mv -nT -- "$TMP" "$FINAL"
+[ -e "$TMP" ] && fail "refusing to overwrite an existing backup: $DIR/$FINAL"
 DONE=1
-echo "backup_pg: wrote $FINAL ($(stat -c %s "$FINAL") bytes)"
+echo "backup_pg: wrote $DIR/$FINAL ($(stat -c %s "$FINAL") bytes)"

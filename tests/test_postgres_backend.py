@@ -94,7 +94,7 @@ class TestConfig:
         cfg = Config._from_dict({"services": {
             "memory_server_type": "postgres",
             "memory_pg_host": "db.local",
-            "memory_pg_port": "6543",
+            "memory_pg_port": 6543,
             "memory_pg_db": "pm",
             "memory_pg_user": "app",
             "memory_pg_password_file": "/srv/pw",
@@ -205,12 +205,32 @@ class TestAgainstPostgres:
         b._conn.close()
         assert b.get(p + "k").value == 1
 
-    def test_app_role_cannot_run_ddl(self, backend):
+    @pytest.mark.parametrize("ddl", [
+        "CREATE TABLE public.should_not_exist (x int)",
+        "DROP TABLE public.memory_kv",
+        "ALTER TABLE public.memory_kv ADD COLUMN x int",
+        "CREATE TEMP TABLE t (x int)",
+    ])
+    def test_app_role_cannot_run_ddl(self, backend, ddl):
+        import psycopg
+
         b, _ = backend
-        with pytest.raises(MemoryBackendError):
-            b._execute("CREATE TABLE public.should_not_exist (x int)")
-        with pytest.raises(MemoryBackendError):
-            b._execute("DROP TABLE public.memory_kv")
+        conn = b.connect()
+        try:
+            # force_rollback: even if the DDL unexpectedly succeeds, nothing
+            # it did is ever committed.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                with conn.transaction(force_rollback=True):
+                    conn.execute(ddl)
+        finally:
+            conn.close()
+        assert b.is_available
+
+    def test_count_keys(self, backend):
+        b, p = backend
+        before = b.count_keys()
+        b.set(p + "c", 1)
+        assert b.count_keys() == before + 1
 
 
 # ---- scripts/memory_copy_to_pg.py ---------------------------------------
@@ -372,3 +392,170 @@ class TestSetupDiagnostics:
         memory = self._memory(self._tools(tmp_path, pg_settings, monkeypatch))
         assert len(memory) == 1 and memory[0].available
         assert "キー" in memory[0].message
+
+
+from spirrow_prismind.integrations.postgres_backend import (  # noqa: E402
+    PgSettingsError,
+    pg_settings_from_services,
+)
+
+
+class TestSettingsParser:
+    @pytest.mark.parametrize("bad", [
+        {"memory_pg_host": ""},
+        {"memory_pg_host": "  "},
+        {"memory_pg_db": ""},
+        {"memory_pg_user": ""},
+        {"memory_pg_port": ""},
+        {"memory_pg_port": "5432"},
+        {"memory_pg_port": True},
+        {"memory_pg_port": 0},
+        {"memory_pg_port": 70000},
+        {"memory_pg_password_file": 3},
+    ])
+    def test_explicit_empty_or_wrong_type_is_refused_everywhere(self, tmp_path, bad, monkeypatch):
+        with pytest.raises(PgSettingsError):
+            pg_settings_from_services(bad)
+        cfg = Config._from_dict({"services": {"memory_server_type": "postgres", **bad}})
+        with pytest.raises(PgSettingsError):
+            cfg.memory_pg_settings
+        # The diagnostics use the same parser and do not substitute a default.
+        s = PgSettings(password_file=str(_pw_file(tmp_path)))
+        tools = TestSetupDiagnostics()._tools(tmp_path, s, monkeypatch)
+        data = {"services": {"memory_server_type": "postgres", **bad}}
+        status = tools._check_memory_postgres(data, True, "now")
+        assert not status.available and "接続設定が不正" in status.message
+
+    def test_absent_keys_take_the_defaults(self):
+        assert pg_settings_from_services({}) == PgSettings()
+
+
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        self.conn.executed.append(sql)
+        if self.conn.fail_with is not None:
+            raise self.conn.fail_with
+
+    def fetchone(self):
+        return (1,)
+
+    def fetchall(self):
+        return []
+
+    rowcount = 0
+
+
+class _FakeConn:
+    def __init__(self, fail_with=None):
+        self.fail_with = fail_with
+        self.executed = []
+        self.closed = False
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+    def close(self):
+        self.closed = True
+
+
+class TestExecuteFailures:
+    def _backend(self, tmp_path, monkeypatch, conns):
+        b = PostgresMemoryBackend(PgSettings(password_file=str(_pw_file(tmp_path))))
+        opened = []
+
+        def connect():
+            c = conns.pop(0)
+            opened.append(c)
+            return c
+
+        monkeypatch.setattr(b, "connect", connect)
+        return b, opened
+
+    def test_failure_during_execute_is_not_retried_and_next_call_reconnects(
+        self, tmp_path, monkeypatch
+    ):
+        import psycopg
+
+        broken = _FakeConn(fail_with=psycopg.OperationalError("server closed"))
+        healthy = _FakeConn()
+        b, opened = self._backend(tmp_path, monkeypatch, [broken, healthy])
+        with pytest.raises(MemoryBackendError):
+            b.set("k", 1)
+        assert len(broken.executed) == 1  # exactly one attempt, no replay
+        assert broken.closed and b._conn is None
+        assert b.delete("k").success
+        assert opened == [broken, healthy] and len(healthy.executed) == 1
+
+    def test_table_error_makes_backend_unavailable(self, tmp_path, monkeypatch):
+        import psycopg
+
+        conn = _FakeConn(fail_with=psycopg.errors.UndefinedTable("no memory_kv"))
+        b, _ = self._backend(tmp_path, monkeypatch, [conn])
+        assert b.is_available is False
+        assert "memory_kv" in conn.executed[0]
+
+
+class _CommitFails(_FakeConn):
+    def cursor(self):
+        conn = self
+
+        class C(_FakeCursor):
+            def execute(self, sql, params=()):
+                conn.executed.append(sql)
+                if sql == "COMMIT":
+                    import psycopg
+
+                    raise psycopg.OperationalError("connection lost")
+
+            def fetchone(self):
+                return (0,)
+
+            def fetchall(self):
+                return [(k, v["value"]) for k, v in SAMPLE.items()]
+
+        return C(self)
+
+
+class TestCopyCommitOutcome:
+    def test_commit_failure_is_indeterminate(self, tmp_path, monkeypatch, capsys):
+        conn = _CommitFails()
+        monkeypatch.setattr(PostgresMemoryBackend, "connect", lambda self: conn)
+        s = PgSettings(password_file=str(_pw_file(tmp_path)))
+        rc = copy_script.main(
+            ["--from-file", str(_store(tmp_path, SAMPLE)), "--config", str(_config(tmp_path, s))]
+        )
+        assert rc == 3
+        out = capsys.readouterr().out
+        assert "result=indeterminate" in out and "nothing written" not in out
+        assert "ROLLBACK" not in conn.executed
+
+    def test_body_failure_rolls_back_and_says_nothing_written(self, tmp_path, monkeypatch, capsys):
+        conn = _FakeConn()
+
+        class Boom(_FakeCursor):
+            def execute(self, sql, params=()):
+                conn.executed.append(sql)
+                if sql.startswith("INSERT"):
+                    raise RuntimeError("x")
+
+            def fetchone(self):
+                return (0,)
+
+        conn.cursor = lambda: Boom(conn)
+        monkeypatch.setattr(PostgresMemoryBackend, "connect", lambda self: conn)
+        s = PgSettings(password_file=str(_pw_file(tmp_path)))
+        rc = copy_script.main(
+            ["--from-file", str(_store(tmp_path, SAMPLE)), "--config", str(_config(tmp_path, s))]
+        )
+        assert rc == 1
+        assert conn.executed[-1] == "ROLLBACK" and "COMMIT" not in conn.executed
+        assert "nothing written" in capsys.readouterr().out

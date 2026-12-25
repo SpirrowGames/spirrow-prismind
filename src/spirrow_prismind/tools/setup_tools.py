@@ -14,6 +14,8 @@ import tomli_w
 
 import httpx
 
+from ..integrations.postgres_backend import PG_DEFAULTS
+
 from ..models import (
     CheckServicesResult,
     ConfigureResult,
@@ -84,27 +86,27 @@ SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "allowed_values": ["rest", "mcp", "file", "postgres"],
     },
     "services.memory_pg_host": {
-        "required": False, "sensitive": False, "default": "127.0.0.1",
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_host"],
         "description_ja": "PostgreSQL のホスト（memory_server_type = postgres）",
         "benefit_ja": "", "validator": None,
     },
     "services.memory_pg_port": {
-        "required": False, "sensitive": False, "default": 5432,
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_port"],
         "description_ja": "PostgreSQL のポート（memory_server_type = postgres）",
         "benefit_ja": "", "validator": None,
     },
     "services.memory_pg_db": {
-        "required": False, "sensitive": False, "default": "prismind",
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_db"],
         "description_ja": "PostgreSQL の DB 名（memory_server_type = postgres）",
         "benefit_ja": "", "validator": None,
     },
     "services.memory_pg_user": {
-        "required": False, "sensitive": False, "default": "prismind_app",
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_user"],
         "description_ja": "PostgreSQL の role（memory_server_type = postgres）",
         "benefit_ja": "", "validator": None,
     },
     "services.memory_pg_password_file": {
-        "required": False, "sensitive": False, "default": "",
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_password_file"],
         "description_ja": "PostgreSQL のパスワードを置いたファイル（絶対パス、0600、改行で終わる 1 行）。パスワードそのものは config に書かない",
         "benefit_ja": "", "validator": None,
     },
@@ -566,24 +568,19 @@ class SetupTools:
         or the password. Pinned by
         ``tests/test_postgres_backend.py::TestSetupDiagnostics``."""
         from ..integrations.memory_client import MemoryBackendError
-        from ..integrations.postgres_backend import PgSettings, PostgresMemoryBackend
+        from ..integrations.postgres_backend import (
+            PostgresMemoryBackend,
+            pg_settings_from_services,
+        )
 
-        def get(name: str):
-            v = self._get_nested_value(config_data, f"services.{name}")
-            return SETTINGS_REGISTRY[f"services.{name}"]["default"] if v in (None, "") else v
-
+        services = config_data.get("services", {}) if isinstance(config_data, dict) else {}
         try:
-            settings = PgSettings(
-                host=str(get("memory_pg_host")),
-                port=int(get("memory_pg_port")),
-                dbname=str(get("memory_pg_db")),
-                user=str(get("memory_pg_user")),
-                password_file=str(get("memory_pg_password_file")),
-            )
-        except (TypeError, ValueError) as e:
+            # The same parser the server uses (Config.memory_pg_settings).
+            settings = pg_settings_from_services(services)
+        except MemoryBackendError as e:
             return ServiceStatus(
                 name="Memory Store (postgres)", available=False, url="",
-                message=f"接続設定が不正です: {type(e).__name__}",
+                message=f"接続設定が不正です: {e}",
                 protocol="postgres" if detailed else "", last_checked=now,
             )
         url = f"postgresql://{settings.user}@{settings.host}:{settings.port}/{settings.dbname}"
@@ -591,7 +588,7 @@ class SetupTools:
         try:
             backend = PostgresMemoryBackend(settings)
             try:
-                count = len(backend.list_keys())
+                count = backend.count_keys()
                 available = True
                 message = f"DB に接続できました（{count} キー）。"
             finally:

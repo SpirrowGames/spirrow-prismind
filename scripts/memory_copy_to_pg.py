@@ -26,8 +26,10 @@ The output never contains a key or a value: only counts (identity,
 session, thread session, total), the sha256 of the source file's bytes,
 and the outcome.
 
-Exit status: 0 copied and verified, 1 failed (nothing written),
-2 the target table is not empty (nothing written).
+Exit status: 0 copied and verified, 1 failed before COMMIT was sent
+(nothing written), 2 the target table is not empty (nothing written),
+3 COMMIT was sent but its outcome is unknown (inspect the target before
+running again; the empty-table check makes a blind re-run exit 2).
 
     python scripts/memory_copy_to_pg.py --from-file /abs/store.json --config /abs/config.toml
 """
@@ -80,31 +82,55 @@ def read_back(cur) -> dict[str, Any]:
     return {k: v for k, v in cur.fetchall()}
 
 
+class Indeterminate(Exception):
+    """COMMIT was sent and its outcome is not known."""
+
+
 def copy(conn, data: dict[str, dict[str, Any]]) -> None:
-    """Copy ``data`` in one transaction; raise NotEmpty / Mismatch on refusal."""
-    with conn.transaction():
-        with conn.cursor() as cur:
-            cur.execute(f"LOCK TABLE {TABLE} IN EXCLUSIVE MODE")
-            cur.execute(f"SELECT count(*) FROM {TABLE}")
-            if cur.fetchone()[0] != 0:
-                raise NotEmpty()
-            for key, entry in data.items():
-                cur.execute(
-                    f"INSERT INTO {TABLE} (key, value, created_at, updated_at) "
-                    "VALUES (%s, %s::jsonb, COALESCE(%s::timestamptz, now()), "
-                    "COALESCE(%s::timestamptz, now()))",
-                    (
-                        key,
-                        json.dumps(entry["value"], ensure_ascii=False),
-                        entry.get("created_at") or None,
-                        entry.get("updated_at") or None,
-                    ),
-                )
-            got = read_back(cur)
-            if set(got) != set(data) or any(
-                _canon(got[k]) != _canon(data[k]["value"]) for k in data
-            ):
-                raise Mismatch()
+    """Copy ``data`` in one explicit transaction on an autocommit connection.
+
+    Raises NotEmpty / Mismatch (rolled back), any other exception from the
+    body (rolled back: COMMIT was never sent), or Indeterminate when COMMIT
+    itself failed and the outcome is unknown
+    (``tests/test_postgres_backend.py::TestCopyCommitOutcome::test_commit_failure_is_indeterminate``).
+    """
+    cur = conn.cursor()
+    cur.execute("BEGIN")
+    try:
+        cur.execute(f"LOCK TABLE {TABLE} IN EXCLUSIVE MODE")
+        cur.execute(f"SELECT count(*) FROM {TABLE}")
+        if cur.fetchone()[0] != 0:
+            raise NotEmpty()
+        for key, entry in data.items():
+            cur.execute(
+                f"INSERT INTO {TABLE} (key, value, created_at, updated_at) "
+                "VALUES (%s, %s::jsonb, COALESCE(%s::timestamptz, now()), "
+                "COALESCE(%s::timestamptz, now()))",
+                (
+                    key,
+                    json.dumps(entry["value"], ensure_ascii=False),
+                    entry.get("created_at") or None,
+                    entry.get("updated_at") or None,
+                ),
+            )
+        got = read_back(cur)
+        if set(got) != set(data) or any(
+            _canon(got[k]) != _canon(data[k]["value"]) for k in data
+        ):
+            raise Mismatch()
+    except BaseException:
+        # COMMIT has not been sent, so nothing can be committed: if this
+        # ROLLBACK fails too, the server discards the transaction when the
+        # connection ends.
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    try:
+        cur.execute("COMMIT")
+    except Exception as e:  # noqa: BLE001
+        raise Indeterminate(type(e).__name__) from None
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -144,8 +170,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Mismatch:
         print("result=failed reason=readback-mismatch (rolled back, nothing written)")
         return 1
+    except Indeterminate as e:
+        print(
+            f"result=indeterminate reason=commit-failed ({e}): the rows may or may "
+            "not have been committed. Inspect the target before running again."
+        )
+        return 3
     except Exception as e:  # noqa: BLE001 - report the class, never the data
-        print(f"result=failed reason={type(e).__name__} (rolled back, nothing written)")
+        # Raised before COMMIT was sent, so the transaction was not committed.
+        print(f"result=failed reason={type(e).__name__} (not committed, nothing written)")
         return 1
     finally:
         conn.close()
