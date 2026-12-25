@@ -126,7 +126,10 @@ def read_password_file(path: str) -> str:
         except OSError:
             pass
     try:
-        fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+        )
     except FileNotFoundError:
         raise PgPasswordFileError(f"password file does not exist: {path}") from None
     except OSError as e:
@@ -134,8 +137,8 @@ def read_password_file(path: str) -> str:
             f"password file cannot be opened (a symlink is refused): {path} "
             f"({type(e).__name__})"
         ) from None
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PgPasswordFileError(f"password file must be a regular file: {path}")
         if os.name == "posix":
@@ -148,12 +151,19 @@ def read_password_file(path: str) -> str:
                     "password file must be owner-only (mode 0600 or stricter), "
                     f"got {oct(stat.S_IMODE(st.st_mode))}: {path}"
                 )
-        try:
-            raw = f.read()
-        except OSError as e:
-            raise PgPasswordFileError(
-                f"password file unreadable: {path} ({type(e).__name__})"
-            ) from None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except OSError as e:
+        raise PgPasswordFileError(
+            f"password file unreadable: {path} ({type(e).__name__})"
+        ) from None
+    finally:
+        os.close(fd)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
