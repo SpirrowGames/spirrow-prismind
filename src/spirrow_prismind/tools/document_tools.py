@@ -36,6 +36,14 @@ from .project_tools import ProjectTools
 logger = logging.getLogger(__name__)
 
 
+#: Every argument of ``update_wiki_page`` (msg-867, plus ``producer`` from
+#: msg-1103). Anything else is an input error.
+_WIKI_UPDATE_ARGS = (
+    "doc_id", "expected_revision", "idempotency_key", "content",
+    "sources_upsert", "expect_no_prior_producer_write", "producer",
+)
+
+
 class DocumentTools:
     """Tools for document operations."""
 
@@ -632,12 +640,21 @@ class DocumentTools:
         """
         if not is_producer(arguments.get("producer")):
             return {"success": False, "status": "unauthorized"}
+        # Decision 2 starts here. An argument the contract does not name is
+        # refused rather than dropped: dropped, it would be left out of the
+        # fingerprint, so a resend that changed only it would read as
+        # ``already_applied`` (PR #76 gate round 1, finding 2; pinned by
+        # tests/test_wiki_update.py::TestPublished::test_unknown_argument_is_input_error).
+        unknown = sorted(str(k) for k in arguments if k not in _WIKI_UPDATE_ARGS)
+        if unknown:
+            return {
+                "success": False,
+                "status": "invalid_input",
+                "message": f"unknown arguments: {', '.join(unknown)}",
+            }
         args = {
             name: arguments[name] if name in arguments else wu.MISSING
-            for name in (
-                "doc_id", "expected_revision", "idempotency_key", "content",
-                "sources_upsert", "expect_no_prior_producer_write", "producer",
-            )
+            for name in _WIKI_UPDATE_ARGS
         }
         doc_id = args.pop("doc_id")
         try:

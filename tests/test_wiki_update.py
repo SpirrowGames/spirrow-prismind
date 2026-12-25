@@ -1226,17 +1226,36 @@ def _wiki_server(store):
     return srv
 
 
-def _mcp_call(srv, arguments, app="server"):
+def _mcp_call(srv, arguments, app="server", principal=None):
+    """One ``tools/call`` through an app's low-level MCP request handler
+    (schema validation and response serialisation included). On the
+    principal app the request context carries ``_meta`` with ``principal``
+    (``None``: no ``_meta``), as Magickit's socket client sends it."""
     import json
 
     from mcp import types
+    from mcp.shared.context import RequestContext
+    from mcp.server.lowlevel.server import request_ctx
+
+    from spirrow_prismind.server import PRINCIPAL_META_KEY
 
     handler = getattr(srv, app).request_handlers[types.CallToolRequest]
     req = types.CallToolRequest(
         method="tools/call",
         params=types.CallToolRequestParams(name="update_wiki_page", arguments=arguments),
     )
-    res = asyncio.run(handler(req)).root
+    token = None
+    if app == "principal_server":
+        meta = (types.RequestParams.Meta(**{PRINCIPAL_META_KEY: principal})
+                if principal is not None else None)
+        token = request_ctx.set(
+            RequestContext(request_id=1, meta=meta, session=None, lifespan_context=None)
+        )
+    try:
+        res = asyncio.run(handler(req)).root
+    finally:
+        if token is not None:
+            request_ctx.reset(token)
     assert res.isError is False, res.content[0].text
     return json.loads(res.content[0].text)
 
@@ -1320,33 +1339,72 @@ class TestPublished:
         assert out["status"] == "invalid_input"
         assert path.read_bytes() == before
 
-    @pytest.mark.parametrize("app", ["server", "principal_server"])
-    def test_producer_reaches_the_store(self, store, app):
+    @pytest.mark.parametrize(
+        "app,principal",
+        [("server", None), ("principal_server", "magickit"),
+         ("principal_server", None)],
+        ids=["legacy", "principal", "principal-no-meta"],
+    )
+    def test_producer_reaches_the_store(self, store, app, principal):
         doc_id, path, rev = _page(store)
         srv = _wiki_server(store)
         args = {"producer": PRODUCER_ID, "doc_id": doc_id, "expected_revision": rev,
                 "idempotency_key": "k1", "content": "new body\n",
                 "sources_upsert": [THREAD_SRC]}
-        if app == "principal_server":
-            # The principal app reads its CallAuth from the request context;
-            # the producer check does not read it, so drive dispatch directly
-            # with a principal CallAuth.
-            out = srv._dispatch_tool_sync(
-                "update_wiki_page", args,
-                CallAuth(principal="magickit", mode="uds-principal"),
-            )
-        else:
-            out = _mcp_call(srv, args)
+        out = _mcp_call(srv, args, app=app, principal=principal)
         assert out["status"] == "applied"
         assert out["success"] is True
         assert "sources" not in out
         fm, body = parse_frontmatter(fds.decode_text(path.read_bytes()))
         assert body.endswith("new body\n")
         assert [s["key"] for s in fm["sources"]] == ["s1"]
-        again = _mcp_call(srv, args) if app == "server" else srv._dispatch_tool_sync(
-            "update_wiki_page", args, CallAuth(principal="magickit", mode="uds-principal"))
-        assert again["status"] == "already_applied"
-        assert again["applied_revision"] == out["revision"]
+        after = path.read_bytes()
+        again = _mcp_call(srv, args, app=app, principal=principal)
+        assert again == {"success": True, "status": "already_applied",
+                         "applied_revision": out["revision"]}
+        assert path.read_bytes() == after
+        refused = _mcp_call(srv, {**args, "producer": "ordinary-editor"},
+                            app=app, principal=principal)
+        assert refused == {"success": False, "status": "unauthorized"}
+        assert path.read_bytes() == after
+
+    @pytest.mark.parametrize("app", ["server", "principal_server"])
+    def test_refused_on_both_apps(self, store, app):
+        doc_id, path, rev = _page(store)
+        before = path.read_bytes()
+        out = _mcp_call(_wiki_server(store), {
+            "doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1",
+            "content": None}, app=app, principal="magickit")
+        assert out == {"success": False, "status": "unauthorized"}
+        assert path.read_bytes() == before
+
+    def test_unknown_argument_is_input_error(self, store):
+        """PR #76 gate round 1, finding 2: an argument outside the contract
+        is refused after decision 1, so it cannot slip past the fingerprint."""
+        doc_id, path, rev = _page(store)
+        srv = _wiki_server(store)
+        base = {"producer": PRODUCER_ID, "doc_id": doc_id, "expected_revision": rev,
+                "idempotency_key": "k1", "content": "a\n"}
+        before = path.read_bytes()
+        out = _mcp_call(srv, {**base, "extra": "a"})
+        assert out["success"] is False
+        assert out["status"] == "invalid_input"
+        assert "extra" in out["message"]
+        assert path.read_bytes() == before
+        first = _mcp_call(srv, base)
+        assert first["status"] == "applied"
+        after = path.read_bytes()
+        # a resend that differs only in an unknown key is not already_applied
+        again = _mcp_call(srv, {**base, "extra": "b"})
+        assert again["status"] == "invalid_input"
+        assert path.read_bytes() == after
+        # unauthorized comes first, unknown key or not
+        assert _mcp_call(srv, {**base, "producer": "x", "extra": "a"}) == {
+            "success": False, "status": "unauthorized"}
+        assert _mcp_call(srv, {k: v for k, v in base.items() if k != "producer"}
+                         | {"expect_no_prior_producer_wirte": True}) == {
+            "success": False, "status": "unauthorized"}
+        assert path.read_bytes() == after
 
     def test_producer_is_in_the_fingerprint(self):
         base = {"doc_id": "d:x", "expected_revision": "r", "content": "a"}
@@ -1433,7 +1491,7 @@ class _ProducerTools:
         return self._tools.update_wiki_page({"producer": PRODUCER_ID, **arguments}, **kw)
 
 
-def _producer_tools(monkeypatch, store):
+def _producer_tools(store):
     from unittest.mock import MagicMock
 
     from spirrow_prismind.tools import document_tools
@@ -1467,12 +1525,12 @@ class TestAuthorizedAdapter:
              {"success": False, "status": "revision_mismatch", "current_revision": "C"}),
         ],
     )
-    def test_result_mapping(self, monkeypatch, result, expected):
+    def test_result_mapping(self, result, expected):
         from unittest.mock import MagicMock
 
         store = MagicMock(spec=DocumentStore)
         store.apply_wiki_update.return_value = result
-        out = _producer_tools(monkeypatch, store).update_wiki_page(
+        out = _producer_tools(store).update_wiki_page(
             {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
         )
         assert out == expected
@@ -1486,23 +1544,23 @@ class TestAuthorizedAdapter:
             (wu.SealRenderInvariantError("0 lines"), "internal_error"),
         ],
     )
-    def test_errors_are_distinct_from_success(self, monkeypatch, error, status):
+    def test_errors_are_distinct_from_success(self, error, status):
         from unittest.mock import MagicMock
 
         store = MagicMock(spec=DocumentStore)
         store.apply_wiki_update.side_effect = error
-        out = _producer_tools(monkeypatch, store).update_wiki_page(
+        out = _producer_tools(store).update_wiki_page(
             {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
         )
         assert out["success"] is False
         assert out["status"] == status
 
-    def test_forwarding_keeps_omitted_apart_from_null(self, monkeypatch):
+    def test_forwarding_keeps_omitted_apart_from_null(self):
         from unittest.mock import MagicMock
 
         store = MagicMock(spec=DocumentStore)
         store.apply_wiki_update.return_value = WikiUpdateResult("applied", revision="R")
-        tools = _producer_tools(monkeypatch, store)
+        tools = _producer_tools(store)
         tools.update_wiki_page(
             {"doc_id": "d:x", "expected_revision": "r", "idempotency_key": "k"}
         )
@@ -1524,9 +1582,9 @@ class TestAuthorizedAdapter:
             "producer": PRODUCER_ID,
         }
 
-    def test_end_to_end_on_the_filesystem_store(self, monkeypatch, store):
+    def test_end_to_end_on_the_filesystem_store(self, store):
         doc_id, path, rev = _page(store)
-        tools = _producer_tools(monkeypatch, store)
+        tools = _producer_tools(store)
         base = {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1"}
         assert tools.update_wiki_page({**base, "content": None})["status"] == "invalid_input"
         assert tools.update_wiki_page({**base, "content": "\ud800"})["status"] == "invalid_input"
@@ -1544,11 +1602,11 @@ class TestAuthorizedAdapter:
         conflict = tools.update_wiki_page({**base, "content": "b\n"})
         assert conflict == {"success": False, "status": "idempotency_conflict"}
 
-    def test_prior_sources_exist_end_to_end(self, monkeypatch, store):
+    def test_prior_sources_exist_end_to_end(self, store):
         doc_id, path, _ = _page(store)
         rev = _set_sources_unmanaged(store, doc_id, [THREAD_SRC])
         before = path.read_bytes()
-        out = _producer_tools(monkeypatch, store).update_wiki_page(
+        out = _producer_tools(store).update_wiki_page(
             {"doc_id": doc_id, "expected_revision": rev, "idempotency_key": "k1",
              "content": "b\n", "expect_no_prior_producer_write": True}
         )
