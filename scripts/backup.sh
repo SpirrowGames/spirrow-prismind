@@ -16,14 +16,30 @@
 #                                browser -- so losing it takes the
 #                                service down until someone is available.
 #   .prismind_projects.json      project registry.
-#   .prismind_memory_cache.json  cache. Rebuildable, included because it
-#                                is small and skipping it would make the
-#                                restore incomplete in a confusing way.
+#   .prismind_memory_cache.json  the canonical store of identities and
+#                                session records when memory runs in file
+#                                mode. Not a cache any more, despite the
+#                                name, and not rebuildable from anything.
 #
-# The deploy runner runs this before it touches anything. A deploy does
-# not write any of these files -- they are all gitignored, so pinning
-# leaves them alone -- but "the deploy did not break it" is a weaker
-# statement than "we have a copy", and until now there was no copy.
+# All five are required. A missing item, a symlink whose target is gone,
+# an item that is not a regular file, or an empty one fails the backup
+# (exit 1) instead of producing a partial archive -- a backup that is
+# reported as ok but cannot restore the refresh token is the failure this
+# script exists to prevent.
+#
+# On a production slot each of these is a symlink into ../shared/, so the
+# archive is made with tar -h: it stores what the links point at, not the
+# links. After writing it, the script reads the archive's listing back and
+# fails (deleting the archive) unless every item is in it exactly once, as
+# a regular file of non-zero size. Nothing is extracted to disk for this,
+# so no extra copy of the credentials is made.
+#
+# The deploy runner runs this before it touches anything. A deploy itself
+# does not write any of these files -- they are gitignored, so pinning
+# leaves them alone, and on a production slot they are symlinks into
+# ../shared/ -- but the running service does write to the memory store,
+# and "the deploy did not break it" is a weaker statement than "we have a
+# copy".
 #
 # Usage:
 #   ./scripts/backup.sh
@@ -49,17 +65,19 @@ ITEMS=(
     .prismind_memory_cache.json
 )
 
-present=()
-for item in "${ITEMS[@]}"; do
-    [[ -e "$REPO_DIR/$item" ]] && present+=("$item")
-done
+fail() {
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup FAILED: $*" >&2
+    exit 1
+}
 
-if [[ ${#present[@]} -eq 0 ]]; then
-    # A checkout that has never been configured has nothing to lose, and
-    # a deploy must not be blocked by that.
-    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup skipped: no local state in $REPO_DIR"
-    exit 0
-fi
+for item in "${ITEMS[@]}"; do
+    path="$REPO_DIR/$item"
+    # -e follows symlinks, so a dangling link reads as missing.
+    [[ -e "$path" ]] || fail "$item missing"
+    # -h below would recurse into a directory; refuse anything not a file.
+    [[ -f "$path" ]] || fail "$item not a regular file"
+    [[ -s "$path" ]] || fail "$item empty"
+done
 
 # 700 before anything lands in it: two of these files are credentials,
 # and a world-readable directory would be a worse problem than the one
@@ -71,9 +89,31 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$BACKUP_DIR/prismind-state-${TS}.tar.gz"
 
 # umask before tar, so the archive is never briefly group-readable.
-(umask 077 && tar -czf "$OUT" -C "$REPO_DIR" "${present[@]}")
+# -h: store the files the symlinks point at, not the links.
+verify_fail() {
+    rm -f -- "$OUT"
+    fail "$*"
+}
+if ! (umask 077 && tar -czhf "$OUT" -C "$REPO_DIR" "${ITEMS[@]}"); then
+    verify_fail "tar could not write $OUT"
+fi
 chmod 600 "$OUT"
+
+# Verify what was written, not what was asked for. The listing format is
+# pinned (C locale, numeric owner) so the fields are: mode owner/group
+# size date time name (a symlink adds "-> target" after the name).
+if ! listing=$(LC_ALL=C tar -tvzf "$OUT" --numeric-owner); then
+    verify_fail "could not list $OUT"
+fi
+for item in "${ITEMS[@]}"; do
+    lines=$(printf '%s\n' "$listing" | awk -v n="$item" '$6 == n')
+    count=$(printf '%s' "$lines" | grep -c '' || true)
+    [[ "$count" -eq 1 ]] || verify_fail "$item appears $count times in archive"
+    read -r mode _ size _ <<<"$lines"
+    [[ "${mode:0:1}" == "-" ]] || verify_fail "$item not a regular file in archive (mode $mode)"
+    [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || verify_fail "$item empty in archive (size $size)"
+done
 
 find "$BACKUP_DIR" -maxdepth 1 -name 'prismind-state-*.tar.gz' -mtime +"$RETENTION_DAYS" -delete
 
-echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup ok: $OUT ($(stat -c%s "$OUT") bytes, ${#present[@]} items)"
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup ok: $OUT ($(stat -c%s "$OUT") bytes, ${#ITEMS[@]} items)"
