@@ -54,6 +54,9 @@ dependencies = [
     "uvicorn>=0.30.0",
     "tomli>=2.0.0",
     "tomli-w>=1.0.0",
+    # memory_server_type = "postgres" (PostgresMemoryBackend). A required
+    # dependency, not an extra, so a deploy cannot leave it out.
+    "psycopg[binary]>=3.1,<4",
 ]
 
 [project.optional-dependencies]

@@ -1952,6 +1952,11 @@ class PrismindServer:
             connect_timeout=3.0,
             protocol=self.config.memory_type,
             file_path=self.config.memory_file_path,
+            pg_settings=(
+                self.config.memory_pg_settings
+                if self.config.memory_type == "postgres"
+                else None
+            ),
         )
 
         # Log service availability (RAG/Memory are optional)

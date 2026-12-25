@@ -1247,8 +1247,9 @@ class MemoryClient:
         base_url: str = "http://localhost:8080",
         timeout: float = 10.0,
         connect_timeout: float = 3.0,
-        protocol: Literal["rest", "mcp", "file"] = "rest",
+        protocol: Literal["rest", "mcp", "file", "postgres"] = "rest",
         file_path: Optional[str] = None,
+        pg_settings: Optional[Any] = None,
     ):
         """Initialize the memory client.
 
@@ -1258,11 +1259,18 @@ class MemoryClient:
             connect_timeout: Connection check timeout in seconds
             protocol: ``"file"``, ``"rest"`` or ``"mcp"``
             file_path: Absolute path of the store file (file)
+            pg_settings: ``PgSettings`` (postgres)
         """
         self._protocol = protocol
 
         if protocol == "file":
             self._backend: MemoryBackend = FileMemoryBackend(file_path or "")
+        elif protocol == "postgres":
+            from .postgres_backend import PgSettings, PostgresMemoryBackend
+
+            self._backend = PostgresMemoryBackend(
+                pg_settings or PgSettings(), connect_timeout=connect_timeout
+            )
         elif protocol == "mcp":
             self._backend = McpMemoryBackend(
                 base_url=base_url,

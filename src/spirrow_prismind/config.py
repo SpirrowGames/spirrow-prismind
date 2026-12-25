@@ -29,8 +29,15 @@ class ServicesConfig:
     # "file": the local JSON store at memory_file_path (POSIX only);
     # "rest" / "mcp": a memory server at memory_server_url. No fallback
     # between them: an unreachable server makes memory operations fail.
-    memory_server_type: Literal["rest", "mcp", "file"] = "rest"
+    # "postgres": the memory_kv table reached with the memory_pg_* settings
+    # below; none of them is secret, the password is in its own 0600 file.
+    memory_server_type: Literal["rest", "mcp", "file", "postgres"] = "rest"
     memory_file_path: str = ""  # absolute path; required for "file"
+    memory_pg_host: str = "127.0.0.1"
+    memory_pg_port: int = 5432
+    memory_pg_db: str = "prismind"
+    memory_pg_user: str = "prismind_app"
+    memory_pg_password_file: str = ""  # absolute path; required for "postgres"
     rag_server_url: str = "http://localhost:8000"
     rag_collection: str = "prismind"
 
@@ -220,6 +227,21 @@ class Config:
                 memory_file_path=data.get("services", {}).get(
                     "memory_file_path", ""
                 ),
+                memory_pg_host=data.get("services", {}).get(
+                    "memory_pg_host", "127.0.0.1"
+                ),
+                memory_pg_port=int(data.get("services", {}).get(
+                    "memory_pg_port", 5432
+                )),
+                memory_pg_db=data.get("services", {}).get(
+                    "memory_pg_db", "prismind"
+                ),
+                memory_pg_user=data.get("services", {}).get(
+                    "memory_pg_user", "prismind_app"
+                ),
+                memory_pg_password_file=data.get("services", {}).get(
+                    "memory_pg_password_file", ""
+                ),
                 rag_server_url=data.get("services", {}).get(
                     "rag_server_url", "http://localhost:8000"
                 ),
@@ -276,8 +298,15 @@ class Config:
                 "(must be 'google' or 'filesystem')"
             )
 
-        if self.services.memory_server_type not in ["rest", "mcp", "file"]:
-            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest', 'mcp' or 'file')")
+        if self.services.memory_server_type not in ["rest", "mcp", "file", "postgres"]:
+            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest', 'mcp', 'file' or 'postgres')")
+        elif self.services.memory_server_type == "postgres" and not Path(
+            self.services.memory_pg_password_file
+        ).is_absolute():
+            errors.append(
+                "memory_server_type 'postgres' needs memory_pg_password_file to be "
+                f"an absolute path (got {self.services.memory_pg_password_file!r})"
+            )
         elif self.services.memory_server_type == "file" and not Path(
             self.services.memory_file_path
         ).is_absolute():
@@ -332,7 +361,7 @@ class Config:
         return self.services.memory_server_url
 
     @property
-    def memory_type(self) -> Literal["rest", "mcp", "file"]:
+    def memory_type(self) -> Literal["rest", "mcp", "file", "postgres"]:
         """Get Memory server protocol type."""
         return self.services.memory_server_type
 
@@ -340,6 +369,19 @@ class Config:
     def memory_file_path(self) -> str:
         """Absolute path of the file store (``memory_server_type = "file"``)."""
         return self.services.memory_file_path
+
+    @property
+    def memory_pg_settings(self) -> "PgSettings":
+        """Connection settings for ``memory_server_type = "postgres"``."""
+        from .integrations.postgres_backend import PgSettings
+
+        return PgSettings(
+            host=self.services.memory_pg_host,
+            port=self.services.memory_pg_port,
+            dbname=self.services.memory_pg_db,
+            user=self.services.memory_pg_user,
+            password_file=self.services.memory_pg_password_file,
+        )
 
     @property
     def user_name(self) -> str:
