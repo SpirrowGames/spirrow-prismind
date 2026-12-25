@@ -1,14 +1,13 @@
-"""PR-1b of T-prismind-session-user-from-authenticated-principal.
+"""``upsert_identity`` on every transport, and its input checks.
 
-Design r9 (msg-598) as revised by r10 (msg-600) and r11 (msg-602); go in
-Einstein's round 12.
+Originally PR-1b of T-prismind-session-user-from-authenticated-principal
+(design r9 msg-598, r10 msg-600, r11 msg-602), which refused every
+``upsert_identity`` on the network transport (B32). That refusal is removed
+by PR-C of T-prismind-idempotent-atomic-update (ruling msg-1099, Takahito
+2026-12-25: agent identities are registered through Magickit). The network
+tests below now check the reverse: a call over the network is accepted and
+the identity is written.
 
-- B32: the network transport (``unauthenticated-legacy``) refuses every
-  ``upsert_identity``. For every input the call is refused and the stored
-  identity records are unchanged, compared as raw stored values (before
-  ``from_dict``), so a lost unknown key or legacy ``embodiment`` would show.
-  A call that reaches dispatch gets ``identity_write_not_available_on_network``;
-  one the MCP schema refuses first is refused there (r11 §1).
 - B31 (ADR-25 D-6) on every transport: role ``human`` is granted only to the
   identity whose ADR-11 key is ``human``.
 - r11 §2: a supplied ``allowed_roles`` must be a list of strings; omitted and
@@ -33,7 +32,6 @@ from tests.test_session_thread_partition import FakeProjectTools
 DEFAULT_USER = "sgadmin"
 BOB = "Bob"
 NAME = "Heisenberg"
-NETWORK_CODE = "identity_write_not_available_on_network"
 IDENTITY_PREFIX = "prismind:identity:"
 
 
@@ -83,77 +81,49 @@ def call(srv: PrismindServer, args: dict) -> dict:
     return json.loads(out[0].text)
 
 
-# r10 §3 network inputs. Some fail the published schema (no
-# independence_class, a non-list allowed_roles); at dispatch they are refused
-# with the dedicated code all the same.
-NETWORK_INPUTS = {
-    "create": {"identity_name": "Newcomer", "independence_class": "main-chain",
-               "allowed_roles": []},
-    "update-unchanged": {"identity_name": NAME, "independence_class": "main-chain",
-                         "allowed_roles": ["implementer"]},
-    "change-independence-class": {"identity_name": NAME, "independence_class": "human",
-                                  "allowed_roles": ["implementer"]},
-    "clear-roles": {"identity_name": NAME, "independence_class": "main-chain",
-                    "allowed_roles": []},
-    "add-role": {"identity_name": NAME, "independence_class": "main-chain",
-                 "allowed_roles": ["implementer", "proposer"]},
-    "grant-human": {"identity_name": NAME, "independence_class": "main-chain",
-                    "allowed_roles": ["human"]},
-    "keep": {"identity_name": NAME, "independence_class": "main-chain",
-             "keep_allowed_roles": True},
-    "description-only": {"identity_name": NAME, "persona_description": "new"},
-    "keep-with-list": {"identity_name": NAME, "independence_class": "main-chain",
-                       "keep_allowed_roles": True, "allowed_roles": ["human"]},
-    "bare-string-roles": {"identity_name": NAME, "independence_class": "main-chain",
-                          "allowed_roles": "human"},
-    "embodiment": {"identity_name": NAME, "independence_class": "main-chain",
-                   "allowed_roles": ["implementer"], "embodiment": "web_ai_chat"},
-    "empty": {},
-}
+class TestNetworkDispatchAccepted:
+    """PR-C (ruling msg-1099): the network transport writes identities."""
 
+    def test_create_writes_identity_under_caller_user(self, store):
+        srv = _server(store)
+        out = call(srv, {"identity_name": "Newcomer", "independence_class": "main-chain",
+                         "allowed_roles": ["proposer"], "user": BOB})
+        assert out["success"] is True
+        saved = store.get_identity(BOB, "Newcomer")
+        assert saved is not None
+        assert saved.allowed_roles == ["proposer"]
+        assert store.get_identity(DEFAULT_USER, "Newcomer") is None
 
-class TestNetworkDispatchRefusal:
-    @pytest.mark.parametrize("user", [None, DEFAULT_USER, BOB], ids=["omitted", "default", "bob"])
-    @pytest.mark.parametrize("case", sorted(NETWORK_INPUTS))
-    def test_refused_and_store_unchanged(self, store, case, user):
+    def test_update_writes_identity(self, store):
+        srv = _server(store)
+        out = call(srv, {"identity_name": NAME, "independence_class": "main-chain",
+                         "allowed_roles": ["implementer", "proposer"], "user": BOB})
+        assert out["success"] is True
+        assert store.get_identity(BOB, NAME).allowed_roles == ["implementer", "proposer"]
+        assert store.get_identity(DEFAULT_USER, NAME).allowed_roles == ["implementer"]
+
+    def test_dispatch_reaches_session_tools(self, store):
         srv = _server(store)
         spy = MagicMock(wraps=srv._session_tools.upsert_identity)
         srv._session_tools.upsert_identity = spy
-        args = dict(NETWORK_INPUTS[case])
-        if user is not None:
-            args["user"] = user
-        before = store.identity_snapshot()
-
-        out = call(srv, args)
-
-        assert out["success"] is False
-        assert out["error"] == NETWORK_CODE
-        assert store.identity_snapshot() == before
-        spy.assert_not_called()
-
-    def test_refused_before_user_resolution(self, store, monkeypatch):
-        """The guard runs before ``_effective_user``: the network never
-        resolves a user for an identity write (``call_auth.NETWORK_REFUSED_TOOLS``)."""
-        def must_not_run(*a, **k):
-            raise AssertionError("_effective_user ran for a network upsert_identity")
-
-        monkeypatch.setattr(server_mod, "_effective_user", must_not_run)
-        srv = _server(store)
-        before = store.identity_snapshot()
         out = srv._dispatch_tool_sync(
-            "upsert_identity", {**NETWORK_INPUTS["update-unchanged"], "user": BOB},
+            "upsert_identity",
+            {"identity_name": NAME, "independence_class": "main-chain",
+             "allowed_roles": ["implementer"], "user": BOB},
             CallAuth.legacy(),
         )
-        assert out["success"] is False
-        assert out["error"] == NETWORK_CODE
-        assert store.identity_snapshot() == before
-
-    def test_stdio_is_not_refused(self, store):
-        """The same call that the network refuses succeeds on stdio."""
-        srv = _server(store, "stdio")
-        out = call(srv, NETWORK_INPUTS["update-unchanged"])
         assert out["success"] is True
-        assert "error" not in out
+        assert spy.call_count == 1
+
+    def test_human_grant_still_refused_on_network(self, store):
+        """B31 lives in ``SessionTools``, so it holds on the network too."""
+        srv = _server(store)
+        before = store.identity_snapshot()
+        out = call(srv, {"identity_name": NAME, "independence_class": "main-chain",
+                         "allowed_roles": ["human"], "user": BOB})
+        assert out["success"] is False
+        assert out["error"] == "human_role_grant_not_allowed"
+        assert store.identity_snapshot() == before
 
 
 def _mcp_call(srv: PrismindServer, args: dict) -> types.CallToolResult:
@@ -166,19 +136,17 @@ def _mcp_call(srv: PrismindServer, args: dict) -> types.CallToolResult:
 
 
 class TestNetworkThroughMcp:
-    """r11 §3: through the low-level server, with its schema validation."""
+    """Through the low-level server, with its schema validation."""
 
-    def test_schema_valid_call_reaches_b32(self, store):
+    def test_schema_valid_call_writes_identity(self, store):
         srv = _server(store)
-        before = store.identity_snapshot()
         res = _mcp_call(srv, {
             "identity_name": NAME, "independence_class": "main-chain",
-            "allowed_roles": ["implementer", "proposer"],
+            "allowed_roles": ["implementer", "proposer"], "user": BOB,
         })
         out = json.loads(res.content[0].text)
-        assert out["success"] is False
-        assert out["error"] == NETWORK_CODE
-        assert store.identity_snapshot() == before
+        assert out["success"] is True
+        assert store.get_identity(BOB, NAME).allowed_roles == ["implementer", "proposer"]
 
     def test_schema_invalid_call_refused_before_dispatch(self, store):
         srv = _server(store)
