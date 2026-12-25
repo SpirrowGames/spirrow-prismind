@@ -17,6 +17,7 @@ directory and check that:
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -94,7 +95,9 @@ def _leftovers(backups: Path) -> list[str]:
 
 def _wrap(tmp_path: Path, name: str, body: str) -> dict:
     """Put an executable `name` first on PATH; return the env to use it.
-    All wrappers of one test share one bin directory."""
+    All wrappers of one test share one bin directory. Every path written
+    into a wrapper's source goes through shlex.quote, so a basetemp with
+    `$` or quotes in it stays literal."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     wrapper = bindir / name
@@ -112,7 +115,7 @@ def _tar_wrapper(tmp_path: Path) -> dict:
     return _wrap(
         tmp_path,
         "tar",
-        f'REAL="{TAR}"\n'
+        f'REAL={shlex.quote(TAR)}\n'
         'if [[ "$1" != -czhf ]]; then exec "$REAL" "$@"; fi\n'
         'out=$2; repo=$4; shift 4; items=("$@")\n'
         'case "$BACKUP_TEST_MODE" in\n'
@@ -122,7 +125,7 @@ def _tar_wrapper(tmp_path: Path) -> dict:
         '  zero)\n'
         # Stage inside the pytest tmp dir, and stop before any write if
         # that fails: an empty $stage would turn "$stage/x" into "/x".
-        f'    stage=$(mktemp -d "{tmp_path}/stage.XXXXXX") || exit 1\n'
+        f'    stage=$(mktemp -d {shlex.quote(str(tmp_path / "stage.XXXXXX"))}) || exit 1\n'
         '    [[ -n "$stage" && -d "$stage" ]] || exit 1\n'
         '    for i in "${items[@]}"; do cp -L -- "$repo/$i" "$stage/$i" || exit 1; done\n'
         '    : > "$stage/token.json"\n'
@@ -141,17 +144,19 @@ def _fixed_date(tmp_path: Path) -> dict:
         tmp_path,
         "date",
         'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo ' + FIXED_TS + '; exit 0; fi\n'
-        f'exec "{DATE}" "$@"\n',
+        f'exec {shlex.quote(DATE)} "$@"\n',
     )
 
 
 def _fixed_mktemp(tmp_path: Path) -> dict:
-    """A `mktemp` that fills the template's XXXXXX with FIXED (refusing an
-    existing file, as mktemp does), so the published name is known."""
+    """A `mktemp` that fills the template's trailing XXXXXX with FIXED
+    (refusing an existing file, as mktemp does), so the published name is
+    known. Only the trailing `XXXXXX.tmp` is replaced: an XXXXXX in a
+    parent directory name is left alone."""
     return _wrap(
         tmp_path,
         "mktemp",
-        'path=${1/XXXXXX/FIXED}\n'
+        'path=${1%XXXXXX.tmp}FIXED.tmp\n'
         '(set -C; umask 077; : > "$path") || exit 1\n'
         'echo "$path"\n',
     )
