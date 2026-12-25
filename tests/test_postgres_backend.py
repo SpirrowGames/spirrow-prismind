@@ -211,3 +211,121 @@ class TestAgainstPostgres:
             b._execute("CREATE TABLE public.should_not_exist (x int)")
         with pytest.raises(MemoryBackendError):
             b._execute("DROP TABLE public.memory_kv")
+
+
+# ---- scripts/memory_copy_to_pg.py ---------------------------------------
+
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+
+_COPY = Path(__file__).resolve().parent.parent / "scripts" / "memory_copy_to_pg.py"
+_spec = importlib.util.spec_from_file_location("memory_copy_to_pg", _COPY)
+copy_script = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(copy_script)
+
+
+def _store(tmp_path: Path, data: dict) -> Path:
+    p = tmp_path / "store.json"
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    if POSIX:
+        os.chmod(p, 0o600)
+    return p
+
+
+def _config(tmp_path: Path, s: PgSettings) -> Path:
+    p = tmp_path / "config.toml"
+    p.write_text(
+        "[services]\n"
+        'memory_server_type = "file"\n'
+        f'memory_pg_host = "{s.host}"\n'
+        f"memory_pg_port = {s.port}\n"
+        f'memory_pg_db = "{s.dbname}"\n'
+        f'memory_pg_user = "{s.user}"\n'
+        f"memory_pg_password_file = {json.dumps(s.password_file)}\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+SAMPLE = {
+    "prismind:identity:u:alice": {"value": {"identity_name": "alice", "n": 1.0},
+                                  "created_at": "2026-01-02T03:04:05",
+                                  "updated_at": "2026-01-03T03:04:05"},
+    "prismind:session:u:p": {"value": None},
+    "prismind:thread_session:a:t": {"value": [1, "キー", True]},
+    "other": {"value": "x", "created_at": "", "updated_at": ""},
+}
+
+
+class TestCopyScriptOffline:
+    def test_counts(self):
+        assert copy_script.counts(SAMPLE) == {
+            "identity": 1, "session": 1, "thread_session": 1, "total": 4
+        }
+
+    def test_missing_config_fails_without_defaults(self, tmp_path, capsys):
+        store = _store(tmp_path, SAMPLE)
+        rc = copy_script.main(["--from-file", str(store), "--config", str(tmp_path / "no.toml")])
+        assert rc == 1
+
+    def test_unreachable_target_fails_and_prints_no_keys_or_values(self, tmp_path, capsys):
+        store = _store(tmp_path, SAMPLE)
+        s = PgSettings(port=_free_port(), password_file=str(_pw_file(tmp_path)))
+        rc = copy_script.main(["--from-file", str(store), "--config", str(_config(tmp_path, s))])
+        assert rc == 1
+        out = capsys.readouterr().out
+        for secret in ("alice", "キー", "prismind:identity", "s3cret"):
+            assert secret not in out
+
+
+@pytest.fixture
+def empty_table(pg_settings):
+    b = PostgresMemoryBackend(pg_settings)
+    if b.list_keys():
+        pytest.skip("memory_kv is not empty in the test database")
+    yield b
+    for k in b.list_keys():
+        b.delete(k)
+    b.close()
+
+
+@needs_pg
+class TestCopyToPostgres:
+    def _run(self, tmp_path, pg_settings, data):
+        store = _store(tmp_path, data)
+        return copy_script.main(
+            ["--from-file", str(store), "--config", str(_config(tmp_path, pg_settings))]
+        )
+
+    def test_copies_and_verifies(self, tmp_path, pg_settings, empty_table, capsys):
+        assert self._run(tmp_path, pg_settings, SAMPLE) == 0
+        assert empty_table.list_keys() == sorted(SAMPLE)
+        e = empty_table.get("prismind:identity:u:alice")
+        assert e.value == {"identity_name": "alice", "n": 1.0}
+        assert e.created_at.startswith("2026-01-02")
+        assert empty_table.get("prismind:session:u:p").value is None
+        out = capsys.readouterr().out
+        assert "alice" not in out and "result=copied-and-verified" in out
+
+    def test_non_empty_table_is_left_alone(self, tmp_path, pg_settings, empty_table):
+        empty_table.set("pre-existing", 1)
+        assert self._run(tmp_path, pg_settings, SAMPLE) == 2
+        assert empty_table.list_keys() == ["pre-existing"]
+
+    def test_mismatch_rolls_back_and_can_be_rerun(
+        self, tmp_path, pg_settings, empty_table, monkeypatch
+    ):
+        real = copy_script.read_back
+        monkeypatch.setattr(
+            copy_script, "read_back",
+            lambda cur: {**real(cur), "other": "tampered"},
+        )
+        assert self._run(tmp_path, pg_settings, SAMPLE) == 1
+        assert empty_table.list_keys() == []
+        monkeypatch.setattr(copy_script, "read_back", real)
+        assert self._run(tmp_path, pg_settings, SAMPLE) == 0
+
+    def test_value_jsonb_cannot_hold_rolls_back(self, tmp_path, pg_settings, empty_table):
+        bad = {**SAMPLE, "nul": {"value": "a\u0000b"}}
+        assert self._run(tmp_path, pg_settings, bad) == 1
+        assert empty_table.list_keys() == []
