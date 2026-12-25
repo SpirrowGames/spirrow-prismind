@@ -263,13 +263,17 @@ class TestT4Legacy:
         assert state.thread == ""
 
     def test_responses_without_thread_have_no_thread_fields(self, server):
+        # Since rev3 §4 (msg-554) a legacy call echoes its partition too, with
+        # an empty thread; the thread-only fields stay absent.
+        legacy_partition = {"user": DEFAULT_USER, "author": AUTHOR, "thread": ""}
         saved = call(server, "save_session", {"project": PROJECT, "author": AUTHOR})
         assert saved["success"] is True
-        assert "partition" not in saved
+        assert saved["partition"] == legacy_partition
 
         started = call(server, "start_session", {"project": PROJECT, "author": AUTHOR})
         assert "thread_state" not in started
-        assert "partition" not in started
+        assert "reason" not in started
+        assert started["partition"] == legacy_partition
 
         unread = call(server, "start_session", {"project": "unregistered"})
         assert unread["success"] is True
@@ -504,15 +508,26 @@ class TestT11PartitionMatchesKey:
 
 
 # --------------------------------------------------------------------------
-# T12 — dispatch drops ``user``: the echo shows the resolved user (F1 stays)
+# T12 — a sent ``user`` is never silently swapped (F1 landed:
+# T-prismind-forward-caller-user, scope B, msg-338 / msg-362). The write tools
+# refuse a user that differs from the resolved one; start_session reads under
+# the sent user and does not fall back to the default user's identities.
+# Full coverage: tests/test_session_forward_user.py (U1-U8).
 # --------------------------------------------------------------------------
 
 
 class TestT12EchoShowsResolvedUser:
-    def test_sent_user_is_dropped_and_echo_shows_resolved_user(self, server, store):
+    def test_sent_user_is_never_silently_replaced(self, server, store):
         saved = call(server, "save_session", {
             "project": PROJECT, "author": AUTHOR, "thread": "T-12",
             "user": "someone-else", "summary": "s",
+        })
+        assert saved["success"] is False
+        assert "partition" not in saved
+
+        saved = call(server, "save_session", {
+            "project": PROJECT, "author": AUTHOR, "thread": "T-12",
+            "user": DEFAULT_USER, "summary": "s",
         })
         assert saved["partition"]["user"] == DEFAULT_USER
 
@@ -520,10 +535,10 @@ class TestT12EchoShowsResolvedUser:
             "project": PROJECT, "author": AUTHOR, "thread": "T-12",
             "user": "someone-else",
         })
-        assert started["thread_state"] == "found"
-        assert started["partition"]["user"] == DEFAULT_USER
+        assert started["success"] is False
+        assert started["error_kind"] == "partition_not_found"
         assert all(f":{DEFAULT_USER}:" in k for k in store.session_keys("set"))
-        assert not any("someone-else" in k for _, k in store.calls)
+        assert not any("someone-else" in k for k in store.session_keys("get"))
 
 
 # --------------------------------------------------------------------------
@@ -697,18 +712,361 @@ class TestT17NormalisationCollisionRejected:
         assert store.session_keys("delete") == []
 
 
-class TestT18LegacyKeepsRawAuthor:
-    def test_no_thread_keeps_the_raw_author_and_does_not_resolve(self, tools, store):
-        tools.save_session(project=PROJECT, author="bohr", summary="s")
-        tools.start_session(project=PROJECT, author="bohr")
-        assert store.session_keys("set") == [f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:bohr"]
+class TestLegacyAuthorResolution:
+    """Legacy keys resolve the author too (thread
+    T-prismind-adr11-resolver-remaining-paths rev3 §1, msg-554; replaces
+    T18). No fallback to a key built from the raw author."""
+
+    @pytest.mark.parametrize("spelling", ["bohr", "BOHR", " Bohr ", "bohr_main"])
+    def test_spelling_writes_and_reads_the_canonical_legacy_key(self, tools, store, spelling):
+        key = f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:Bohr"
+        saved = tools.save_session(project=PROJECT, author=spelling, summary=spelling)
+        assert saved.partition.author == "Bohr"
+        assert store.session_keys("set") == [key]
+        store.calls.clear()
+
+        ctx = tools.start_session(project=PROJECT, author=spelling)
+        assert ctx.author == "Bohr"
+        assert ctx.last_summary == spelling
+        assert store.session_keys("get") == [key]
+
+    def test_no_raw_key_fallback(self, tools, store):
+        # A record stored under a non-canonical spelling (pre-existing data)
+        # is not read through a resolved spelling: the key is canonical only.
+        store.save_session_state(SessionState(
+            project=PROJECT, user=DEFAULT_USER, author="bohr", last_summary="old",
+        ))
+        store.calls.clear()
+        ctx = tools.start_session(project=PROJECT, author="bohr")
+        assert ctx.last_summary == ""
+        assert store.session_keys("get") == [f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:Bohr"]
+        # the old record stays where it was
+        assert f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:bohr" in store.get_all_entries()
+
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    @pytest.mark.parametrize("author", ["main", "naysayer", "claude.ai", "nobody"])
+    def test_unknown_legacy_author_is_refused_before_any_session_key(
+        self, server, store, tool, author,
+    ):
+        # A pre-existing legacy record under that author is left untouched.
+        store.save_session_state(SessionState(
+            project=PROJECT, user=DEFAULT_USER, author=author, last_summary="kept",
+        ))
+        before = dict(store.get_all_entries())
+        store.calls.clear()
+        resp = call(server, tool, {"project": PROJECT, "author": author, **SAVE_ARGS[tool]})
+        assert resp["success"] is False
+        assert resp["error_kind"] == "partition_not_found"
+        assert resp["candidates"] == sorted(REGISTERED)
+        assert "partition" not in resp
+        assert store.session_keys("get") == []
+        assert store.session_keys("set") == []
+        assert store.session_keys("delete") == []
+        assert dict(store.get_all_entries()) == before
+
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    def test_legacy_normalisation_collision_is_refused(self, server, store, tool):
+        store.register("bohr")
+        store.calls.clear()
+        resp = call(server, tool, {"project": PROJECT, "author": "BOHR", **SAVE_ARGS[tool]})
+        assert resp["success"] is False
+        assert resp["collisions"] == ["Bohr", "bohr"]
+        assert store.session_keys("get") == []
+        assert store.session_keys("set") == []
+        assert store.session_keys("delete") == []
+
+    @pytest.mark.parametrize("tool", SESSION_TOOLS)
+    def test_legacy_alias_collision_is_refused(self, server, store, tool):
+        store.register("bohr-main")
+        store.calls.clear()
+        resp = call(server, tool, {"project": PROJECT, "author": "bohr_main", **SAVE_ARGS[tool]})
+        assert resp["success"] is False
+        assert resp["collisions"] == ["Bohr", "bohr-main"]
+        assert store.session_keys("get") == []
+        assert store.session_keys("set") == []
+        assert store.session_keys("delete") == []
+
+
+class IdentityReadForbiddenStore(RecordingStore):
+    """Any identity read raises (rev3.1 Obj-3-3, msg-556)."""
+
+    def list_identities(self, user=""):
+        raise AssertionError("identity store read")
+
+    def get_identity(self, user, identity_name):
+        raise AssertionError("identity store read")
+
+
+class TestLegacyDefaultPartition:
+    """An empty author keeps the default partition with no identity read
+    (rev3.1 Obj-3-3, msg-556)."""
+
+    def test_empty_author_save_and_resume_without_identity_reads(self):
+        store = IdentityReadForbiddenStore()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=store,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        srv = PrismindServer()
+        srv._initialized = True
+        srv._project_tools = tools.project_tools
+        srv._session_tools = tools
+        default_key = f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}"
+        assert store._session_key(PROJECT, DEFAULT_USER) == default_key
+        echo = {"user": DEFAULT_USER, "author": "", "thread": ""}
+
+        for tool in ("save_session", "update_session_progress", "end_session"):
+            resp = call(srv, tool, {"project": PROJECT, **SAVE_ARGS[tool]})
+            assert resp["success"] is True, (tool, resp)
+            assert resp["partition"] == echo
+        assert set(store.session_keys("set")) == {default_key}
+
+        store.calls.clear()
+        started = call(srv, "start_session", {"project": PROJECT})
+        assert started["success"] is True
+        assert started["partition"] == echo
+        assert started["last_summary"] == "s"
+        assert store.session_keys("get") == [default_key]
+
+        resp = call(srv, "delete_session", {"project": PROJECT})
+        assert resp["success"] is True
+        assert store.session_keys("delete") == [default_key]
         assert not any(k.startswith(IDENTITY_PREFIX) for _, k in store.calls)
 
-    def test_no_thread_unknown_author_is_not_rejected(self, server, store):
-        resp = call(server, "save_session", {"project": PROJECT, "author": "nobody"})
+
+class TestCanonicalPartitionEcho:
+    """The carried-over gate advisory: each tool whose result model has
+    ``partition`` echoes the canonical author, legacy and threaded, and the
+    store key uses the same value (rev3 §4 msg-554, rev3.1 Obj-3-5 msg-556).
+    ``delete_session`` has no ``partition`` in its result and is checked on
+    the store side."""
+
+    @staticmethod
+    def _key(thread):
+        if thread:
+            return f"{THREAD_PREFIX}{PROJECT}:{DEFAULT_USER}:Bohr:{thread}"
+        return f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:Bohr"
+
+    @pytest.mark.parametrize("thread", ["", "A"], ids=["legacy", "threaded"])
+    @pytest.mark.parametrize("spelling", ["bohr_main", "BOHR"])
+    @pytest.mark.parametrize("tool", [
+        "start_session", "end_session", "save_session", "update_session_progress",
+    ])
+    def test_echo_is_canonical_and_is_the_key(self, server, store, tool, spelling, thread):
+        args = {"project": PROJECT, "author": spelling, **SAVE_ARGS[tool]}
+        if thread:
+            args["thread"] = thread
+        resp = call(server, tool, args)
+        assert resp["success"] is True, resp
+        assert resp["partition"] == {"user": DEFAULT_USER, "author": "Bohr", "thread": thread}
+        op = "get" if tool == "start_session" else "set"
+        assert store.session_keys(op) == [self._key(thread)]
+
+    @pytest.mark.parametrize("thread", ["", "A"], ids=["legacy", "threaded"])
+    @pytest.mark.parametrize("spelling", ["bohr_main", "BOHR"])
+    def test_delete_session_deletes_the_canonical_key(self, server, store, spelling, thread):
+        extra = {"thread": thread} if thread else {}
+        call(server, "save_session", {"project": PROJECT, "author": "Bohr", "summary": "s", **extra})
+        assert self._key(thread) in store.get_all_entries()
+        store.calls.clear()
+        resp = call(server, "delete_session", {"project": PROJECT, "author": spelling, **extra})
         assert resp["success"] is True
-        assert "error_kind" not in resp
-        assert store.session_keys("set") == [f"{LEGACY_PREFIX}{PROJECT}:{DEFAULT_USER}:nobody"]
+        assert store.session_keys("delete") == [self._key(thread)]
+        assert self._key(thread) not in store.get_all_entries()
+
+
+def _upsert(tools, name, user=None):
+    return tools.upsert_identity(
+        identity_name=name, independence_class="main-chain",
+        allowed_roles=["proposer"], user=user,
+    )
+
+
+class TestUpsertIdentityInjectivity:
+    """``upsert_identity`` judges the identity set as it would be after the
+    write (rev3 §2 msg-554 as amended by rev3.1 Obj-3-1 msg-556)."""
+
+    @pytest.fixture
+    def empty(self):
+        s = RecordingStore()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=s,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        return s, tools
+
+    @pytest.mark.parametrize("first,second,collision", [
+        pytest.param("bohr_main", "Bohr", ["Bohr", "bohr_main"], id="reverse-order"),
+        pytest.param("Bohr", "bohr_main", ["Bohr", "bohr_main"], id="forward-order"),
+        pytest.param("Bohr", "bohr", ["Bohr", "bohr"], id="other-spelling"),
+    ])
+    def test_second_registration_is_refused_and_store_unchanged(
+        self, empty, first, second, collision,
+    ):
+        store, tools = empty
+        assert _upsert(tools, first).success is True
+        before = dict(store.get_all_entries())
+        store.calls.clear()
+
+        result = _upsert(tools, second)
+
+        assert result.success is False
+        assert result.identity is None
+        for name in collision:
+            assert name in result.message
+        assert dict(store.get_all_entries()) == before
+        assert not any(op == "set" for op, _ in store.calls)
+
+    def test_same_name_update_is_allowed(self, empty):
+        store, tools = empty
+        assert _upsert(tools, "Bohr").success is True
+        again = _upsert(tools, "Bohr")
+        assert again.success is True
+        assert again.created is False
+
+    def test_alias_target_of_other_user_does_not_collide(self, empty):
+        store, tools = empty
+        assert _upsert(tools, "Bohr", user="someone-else").success is True
+        assert _upsert(tools, "bohr_main").success is True
+
+    def test_unrelated_existing_collision_does_not_block(self, empty):
+        # Pre-existing data that already collides (written past the check)
+        # does not block a write that is not part of that collision.
+        store, tools = empty
+        store.register("Bohr", "bohr")
+        assert _upsert(tools, "Heisenberg").success is True
+        refused = _upsert(tools, "BOHR")
+        assert refused.success is False
+
+    def test_unreadable_identity_set_refuses_without_writing(self):
+        class Failing(RecordingStore):
+            def list_identities(self, user=""):
+                raise RuntimeError("backend down")
+
+        store = Failing()
+        tools = SessionTools(
+            rag_client=MockRAGClient(), memory_client=store,
+            sheets_client=MagicMock(), project_tools=FakeProjectTools(),
+            user_name=DEFAULT_USER,
+        )
+        result = _upsert(tools, "Bohr")
+        assert result.success is False
+        assert "backend down" in result.message
+        assert not any(op == "set" for op, _ in store.calls)
+        assert store.get_all_entries() == {}
+
+
+class TestListContextAuthorsResolution:
+    """``list_context_authors`` resolves each raw ``(user, author)`` entry once
+    (rev3 §3 msg-554, rev3.1 Obj-3-4 msg-556)."""
+
+    def _seed_raw(self, store, *authors, user=DEFAULT_USER):
+        for author in authors:
+            store.save_session_state(SessionState(
+                project=PROJECT, user=user, author=author, last_summary=author,
+            ))
+
+    def test_entries_stay_raw_and_resolve_once(self, tools, store):
+        store.register("bohr-main", user="other")
+        store.register("Bohr", "BOHR", user="other")  # a collision for "other"
+        self._seed_raw(store, "Bohr", "bohr_main", "BOHR", "main", "")
+        self._seed_raw(store, "bohr", "Nobody", user="other")
+        store.calls.clear()
+
+        result = tools.list_context_authors(project=PROJECT)
+
+        assert result.success is True
+        by = {(a.user, a.author): a for a in result.authors}
+        assert set(by) == {
+            (DEFAULT_USER, "Bohr"), (DEFAULT_USER, "bohr_main"), (DEFAULT_USER, "BOHR"),
+            (DEFAULT_USER, "main"), (DEFAULT_USER, ""), ("other", "bohr"), ("other", "Nobody"),
+        }
+        for spelling in ("Bohr", "bohr_main", "BOHR"):
+            entry = by[(DEFAULT_USER, spelling)]
+            assert entry.canonical_author == "Bohr"
+            assert entry.identity is not None
+            assert entry.canonical_author == entry.identity.identity_name
+            assert entry.unresolved_reason is None
+        assert by[(DEFAULT_USER, "main")].canonical_author is None
+        assert by[(DEFAULT_USER, "main")].identity is None
+        assert by[(DEFAULT_USER, "main")].unresolved_reason == "not_found"
+        assert by[(DEFAULT_USER, "")].canonical_author is None
+        assert by[(DEFAULT_USER, "")].unresolved_reason is None
+        assert by[("other", "bohr")].unresolved_reason == "collision"
+        assert by[("other", "bohr")].identity is None
+        assert by[("other", "Nobody")].unresolved_reason == "not_found"
+
+        identity_listings = [
+            k for op, k in store.calls if op == "list_keys" and k.startswith(IDENTITY_PREFIX)
+        ]
+        # one identity listing per user, none per entry
+        assert sorted(identity_listings) == sorted([
+            f"{IDENTITY_PREFIX}{DEFAULT_USER}:", f"{IDENTITY_PREFIX}other:",
+        ])
+        # each registered record is read once (by that listing), and no
+        # identity key is read per author entry
+        identity_gets = [
+            k for op, k in store.calls if op == "get" and k.startswith(IDENTITY_PREFIX)
+        ]
+        assert sorted(identity_gets) == sorted(
+            k for k in store.get_all_entries() if k.startswith(IDENTITY_PREFIX)
+        )
+
+    def test_alias_entry_carries_the_full_identity_payload(self, server, store):
+        # Gate round 1 Obj-2: the joined identity of an alias entry keeps the
+        # whole payload, field for field, through the dispatched JSON.
+        store.save_identity(Identity(
+            identity_name="Bohr", user=DEFAULT_USER,
+            allowed_roles=["proposer", "reviewer"],
+            independence_class="main-chain",
+            persona_description="Bohr persona",
+        ))
+        stored = store.get_identity(DEFAULT_USER, "Bohr")
+        assert stored.created_at and stored.updated_at
+        self._seed_raw(store, "bohr_main")
+
+        out = call(server, "list_context_authors", {"project": PROJECT})
+
+        json.dumps(out)  # serializable as a whole
+        (entry,) = [a for a in out["authors"] if a["author"] == "bohr_main"]
+        assert entry["canonical_author"] == "Bohr"
+        assert entry["unresolved_reason"] is None
+        assert entry["identity"] == {
+            "identity_name": "Bohr",
+            "user": DEFAULT_USER,
+            "allowed_roles": ["proposer", "reviewer"],
+            "independence_class": "main-chain",
+            "persona_description": "Bohr persona",
+            "created_at": stored.created_at,
+            "updated_at": stored.updated_at,
+        }
+
+    def test_listed_variant_is_not_reachable_through_its_canonical_name(
+        self, server, tools, store,
+    ):
+        # Gate round 1 Obj-5: a record stored under another spelling is
+        # listed with its canonical identity, but session tools read only the
+        # canonical key, so neither spelling returns it.
+        self._seed_raw(store, "bohr")
+        listed = call(server, "list_context_authors", {"project": PROJECT})
+        (entry,) = [a for a in listed["authors"] if a["author"] == "bohr"]
+        assert entry["canonical_author"] == "Bohr"
+        for spelling in ("bohr", "Bohr"):
+            assert tools.start_session(project=PROJECT, author=spelling).last_summary == ""
+
+    def test_dispatch_carries_the_resolution(self, server, store):
+        self._seed_raw(store, "bohr_main", "main")
+        out = call(server, "list_context_authors", {"project": PROJECT})
+        assert out["success"] is True
+        by = {a["author"]: a for a in out["authors"]}
+        assert by["bohr_main"]["canonical_author"] == "Bohr"
+        assert by["bohr_main"]["identity"]["identity_name"] == "Bohr"
+        assert by["bohr_main"]["unresolved_reason"] is None
+        assert by["main"]["canonical_author"] is None
+        assert by["main"]["identity"] is None
+        assert by["main"]["unresolved_reason"] == "not_found"
 
 
 class TestT19ExplicitAlias:

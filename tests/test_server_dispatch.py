@@ -14,6 +14,7 @@ the fields so MCP validation does not silently strip them.
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -204,6 +205,14 @@ class TestUpdateTaskStatusInputSchema:
             )
 
 
+def _stdio_identity_server() -> PrismindServer:
+    """A server answering on stdio whose principal is ``test_user``."""
+    server = PrismindServer()
+    server._transport = "stdio"
+    server.config = SimpleNamespace(user_name="test_user")
+    return server
+
+
 class TestUpsertIdentityDispatch:
     """Verify upsert_identity dispatch forwards all fields and shapes the response.
 
@@ -212,12 +221,15 @@ class TestUpsertIdentityDispatch:
     keep_allowed_roles=True. ``embodiment`` was removed in G1
     (T-adr12-g1-identity-embodiment-removal): non-null is refused before any
     write, absent / null are accepted.
+
+    These tests run on stdio; the network transport is covered by
+    ``tests/test_identity_network_dispatch.py``.
     """
 
     def test_dispatch_forwards_fields_and_returns_identity(self):
         from spirrow_prismind.models import IdentityInfo, UpsertIdentityResult
 
-        server = PrismindServer()
+        server = _stdio_identity_server()
         server._initialized = True
         server._project_tools = MagicMock()
         session = MagicMock()
@@ -270,7 +282,7 @@ class TestUpsertIdentityDispatch:
         """keep_allowed_roles is forwarded as False when omitted from args."""
         from spirrow_prismind.models import UpsertIdentityResult
 
-        server = PrismindServer()
+        server = _stdio_identity_server()
         server._initialized = True
         server._project_tools = MagicMock()
         session = MagicMock()
@@ -293,13 +305,13 @@ class TestUpsertIdentityDispatch:
 
     @pytest.mark.parametrize(
         "value",
-        ["terminal_coding_agent", "web_ai_chat", "unknown", "", False, 0, [], {}],
-        ids=["terminal", "web", "unknown", "empty-str", "false", "zero", "list", "dict"],
+        ["terminal_coding_agent", "web_ai_chat", "duet_app", "unknown", "", False, 0, [], {}],
+        ids=["terminal", "web", "duet-app", "unknown", "empty-str", "false", "zero", "list", "dict"],
     )
     def test_upsert_identity_refuses_non_null_embodiment(self, value):
         """Any non-null embodiment -- falsy ones included -- is refused and
         no write path (session tools / memory) is reached."""
-        server = PrismindServer()
+        server = _stdio_identity_server()
         server._initialized = True
         server._project_tools = MagicMock()
         session = MagicMock()
@@ -329,7 +341,7 @@ class TestUpsertIdentityDispatch:
     def test_upsert_identity_accepts_absent_or_null_embodiment(self, with_key):
         from spirrow_prismind.models import UpsertIdentityResult
 
-        server = PrismindServer()
+        server = _stdio_identity_server()
         server._initialized = True
         server._project_tools = MagicMock()
         session = MagicMock()

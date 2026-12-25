@@ -70,10 +70,13 @@ class DeleteKnowledgeResult:
     success: bool
     knowledge_id: str = ""
     project: str = ""
-    category: str = ""  # the entry's category, when it was found
     rag_deleted: bool = False
     cache_cleared: bool = False
     message: str = ""
+    # Appended after the existing fields so positional constructors keep
+    # their meaning. Pinned by tests/test_knowledge_get_and_delete_guard.py::
+    # TestDeleteKnowledgeResultFields::test_positional_fields_keep_their_order.
+    category: str = ""  # the entry's category, when it was found
 
 
 @dataclass
@@ -87,7 +90,7 @@ class GetKnowledgeResult:
     success: bool
     found: bool = False
     knowledge: Optional[KnowledgeEntry] = None
-    doc_type: str = ""  # metadata "type" ("knowledge", "catalog", ...); "" if absent
+    doc_type: str = ""  # metadata "type" of the returned row: "knowledge", or "" for a legacy untyped row
     message: str = ""
 
 

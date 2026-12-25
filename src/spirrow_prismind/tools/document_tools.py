@@ -2,8 +2,10 @@
 
 import logging
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
+from ..call_auth import CallAuth, is_producer
+from ..integrations import wiki_update as wu
 from ..integrations import (
     ConditionalWriteUnsupported,
     DocumentAlreadyExists,
@@ -499,11 +501,9 @@ class DocumentTools:
                 doc_type_obj = self.get_document_type(new_doc_type, user=user)
 
                 if not doc_type_obj:
-                    return UpdateDocumentResult(
-                        success=False,
-                        doc_id=doc_id,
-                        updated_fields=updated_fields,
-                        message=f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
+                    return self._failed_after_write(
+                        doc_id, updated_fields, revision,
+                        f"ドキュメントタイプ '{new_doc_type}' は登録されていません。",
                     )
 
                 # Determine project config: explicit project > current project
@@ -519,7 +519,25 @@ class DocumentTools:
                             folder_path=doc_type_obj.folder_name,
                         )
                     except Exception as e:
+                        # Reported, not swallowed: the store refuses a move
+                        # it cannot finish safely, and a success here would
+                        # hide that the document is not where the caller
+                        # asked (thread T-prismind-memory-server-url-hits-
+                        # mcp-proxy msg-665 step 2; pinned by tests/
+                        # test_document_tools_store_rejections.py::
+                        # test_move_onto_the_target_waits_and_is_refused
+                        # and ::test_move_onto_itself_is_refused_before_locking).
+                        # The store's message is kept whole, so a refusal
+                        # naming both paths keeps both for recovery (::
+                        # test_two_path_move_error_keeps_both_paths_in_message);
+                        # only Exception is caught, so an interrupt is not
+                        # turned into a result (::
+                        # test_interrupt_during_move_is_not_a_result).
                         logger.warning(f"Failed to move document to new folder: {e}")
+                        return self._failed_after_write(
+                            doc_id, updated_fields, revision,
+                            f"ドキュメントの移動に失敗しました: {e}",
+                        )
 
                 # Update doc_type in metadata (will be stored in the display name)
                 metadata["doc_type"] = doc_type_obj.name
@@ -583,12 +601,105 @@ class DocumentTools:
 
         except Exception as e:
             logger.error(f"Failed to update document '{doc_id}': {e}")
-            return UpdateDocumentResult(
-                success=False,
-                doc_id=doc_id,
-                updated_fields=[],
-                message=f"ドキュメントの更新に失敗しました: {e}",
+            return self._failed_after_write(
+                doc_id, updated_fields, revision,
+                f"ドキュメントの更新に失敗しました: {e}",
             )
+
+    def update_wiki_page(
+        self,
+        arguments: dict[str, Any],
+        *,
+        auth: Optional[CallAuth] = None,
+    ) -> dict[str, Any]:
+        """``update_wiki_page`` (PR-A: not registered on any transport).
+
+        Decision 1 is authorisation, before anything else: a caller that
+        :func:`~..call_auth.is_producer` does not accept gets
+        ``{"success": False, "status": "unauthorized"}`` and nothing more --
+        no input check, no store call, no idempotency verdict (msg-867).
+        :func:`is_producer` accepts nobody yet, so every call ends there
+        (pinned by ``tests/test_wiki_update.py::TestUnauthorized``).
+        Decisions 2-6 are the store's
+        (:meth:`DocumentStore.apply_wiki_update`). An argument that was not
+        sent is passed on as not sent, so ``content`` absent and
+        ``content: null`` stay different.
+        """
+        if not is_producer(auth):
+            return {"success": False, "status": "unauthorized"}
+        args = {
+            name: arguments[name] if name in arguments else wu.MISSING
+            for name in (
+                "doc_id", "expected_revision", "idempotency_key", "content",
+                "sources_upsert", "expect_no_prior_producer_write",
+            )
+        }
+        doc_id = args.pop("doc_id")
+        try:
+            result = self.store.apply_wiki_update(doc_id, **args)
+        except wu.WikiUpdateInputError as e:
+            return {"success": False, "status": "invalid_input", "message": str(e)}
+        except ConditionalWriteUnsupported as e:
+            return {
+                "success": False,
+                "status": "unsupported",
+                "message": f"このストアは {e.what} に対応していません。何も書いていません。",
+            }
+        except wu.SealRenderInvariantError as e:
+            # Nothing was written and no record exists, so a resend starts
+            # again from decision 1 (msg-877 R3'''', msg-878).
+            return {"success": False, "status": "internal_error", "message": str(e)}
+        response: dict[str, Any] = {
+            "success": result.status in ("applied", "already_applied"),
+            "status": result.status,
+        }
+        if result.status == "applied":
+            response["revision"] = result.revision
+        elif result.status == "already_applied":
+            response["applied_revision"] = result.revision
+            if result.applied_revision_status is not None:
+                response["applied_revision_status"] = result.applied_revision_status
+        elif result.status == "revision_mismatch":
+            response["current_revision"] = result.current_revision
+        return response
+
+    @staticmethod
+    def _failed_after_write(
+        doc_id: str,
+        updated_fields: list[str],
+        revision: Optional[str],
+        message: str,
+    ) -> UpdateDocumentResult:
+        """A failure that may come after a committed content/frontmatter write.
+
+        The write is not undone by a later failure (a refused move, an
+        unknown doc_type, a catalog error), so the result keeps what was
+        already applied -- ``updated_fields`` and the post-write
+        ``revision`` -- and says so in the message, letting a caller see
+        that a retry would write again (PR #60 gate round 4, finding 1;
+        pinned by tests/test_document_tools_store_rejections.py::
+        test_failure_after_write_keeps_revision).
+        """
+        applied = list(updated_fields)
+        if applied:
+            # A revisionless store (Google) has no revision to show, so the
+            # parenthetical is left out rather than printing "None" (PR #60
+            # gate round 5, advisory 1; pinned by tests/test_document_tools.py::
+            # TestConditionalUpdateDocument::
+            # test_failure_after_write_without_revision_omits_it).
+            shown = f"（revision: {revision}）" if revision is not None else ""
+            message = (
+                f"{message} ただし {', '.join(applied)} の書き込みは"
+                f"反映済みです{shown}。"
+                "再試行する前に get_document で現在の内容を確認してください。"
+            )
+        return UpdateDocumentResult(
+            success=False,
+            doc_id=doc_id,
+            updated_fields=applied,
+            message=message,
+            revision=revision,
+        )
 
     def _update_sheets_catalog_row(
         self,

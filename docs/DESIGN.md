@@ -39,8 +39,26 @@
 
 | サービス | 用途 |
 |----------|------|
-| MCP Memory Server | セッション状態、現在のプロジェクト |
+| Memory（ファイル / REST / MCP Memory Server） | セッション状態、identity、現在のプロジェクト |
 | RAG Server | 知見検索、目録キャッシュ、プロジェクト設定 |
+
+#### Memory の保存先
+
+`services.memory_server_type` で保存先を 1 つ選ぶ。保存先の間のフォールバックは無い。
+
+| 値 | 保存先 | 注意 |
+|----|--------|------|
+| `file` | `services.memory_file_path`（絶対パス）の JSON ファイル 1 本 | POSIX 限定（`fcntl` が要る。無い環境では起動時に失敗）。ファイルは自動で作らない。無い・読めない・形が違う・symlink・単独サロゲートを含む・深すぎる入れ子の場合は起動時も読み書きごとにもエラー。パーミッションは所有者だけ（0600 以下）でなければ起動時と書き込み時にエラー（group / other に権限があると、ディレクトリの default ACL が置き換え後のファイルで有効になりうるため）。新しい環境では `{}` を書いたファイルを先に用意する |
+| `rest` | `services.memory_server_url` の REST memory サーバ | 既定値。サーバに届かない・`/health` が 2xx でない場合、memory の操作は失敗する（ローカルファイルには落ちない）。404 は「キーが無い」の読み取りも含めて一律エラー（API 契約上の「キー無し」応答を確かめるまで）。書き込みは 2xx でも本文が `"success"` ≠ true や `"error"` を含めば失敗（空の本文は成功扱い） |
+| `mcp` | `services.memory_server_url` の MCP/SSE memory サーバ | 接続失敗・tool error・形の違う応答はエラー。「キーが無い」は get tool の明示の `"found": false` だけ。`"found": true` には `value` が必須。set / delete は `{"success": true}` を返したときだけ成功 |
+
+file モードの保証：
+- 書き込みは固定のロックファイル `<path>.lock` に `flock` を取り、ディスクから読み直して更新し、同じディレクトリの一時ファイルを fsync → `os.replace` → ディレクトリを fsync してから成功を返す。置換後のディレクトリ同期に失敗した場合は「結果不確定」のエラー（新しい値は既に見えている可能性がある。自動では再試行しない）。
+- 一時ファイルは所有者だけの権限で作り、元のファイルの所有者・グループ・パーミッション（所有者だけ）を付けてから書く。付けられなければ書き込みは失敗し、ストアは変わらない。
+- 保存ファイルを移動・差し替えるときは、それを開いているプロセスを先に全部止める（書き込み中に消えたファイルは作り直さずエラーにするが、最後の rename との間の競合はコードでは塞げない）。
+- 読み取りはロックを取らず毎回ファイルを読む。旧版か新版の、完全な JSON のどちらかを読む。メモリ上のコピーは持たず、`close()` も何も書かない。
+
+保存ファイル同士の照合（移行時など）は `scripts/memory_store_verify.py` で行う。出力は一致したかどうか・件数・ダイジェストだけで、キーや値は出さない。
 
 ---
 
@@ -50,7 +68,7 @@
 
 - **グローバル設定**: ローカルファイル（環境依存の認証情報等）
 - **プロジェクト設定**: RAGに保存（共有可能、ファイル書き換え不要）
-- **現在のプロジェクト**: MCP Memory Server（セッション状態の一部）
+- **現在のプロジェクト**: Memory（`services.memory_server_type` の保存先。セッション状態の一部）
 
 ### グローバル設定（config.toml）
 
@@ -62,7 +80,9 @@ credentials_path = "credentials.json"
 token_path = "token.json"
 
 [services]
-memory_server_url = "http://localhost:8080"
+memory_server_type = "file"          # file / rest / mcp（既定 rest）
+memory_file_path = "/absolute/path/to/memory.json"   # file のとき（絶対パス）
+memory_server_url = "http://localhost:8080"      # rest / mcp のとき
 rag_server_url = "http://localhost:8000"
 
 [log]
@@ -79,7 +99,9 @@ default_user = "default"
 |----------|------|------------|
 | `google.credentials_path` | OAuth認証用JSON | `credentials.json` |
 | `google.token_path` | トークン保存先 | `token.json` |
-| `services.memory_server_url` | MCP Memory Server URL | `http://localhost:8080` |
+| `services.memory_server_type` | Memory の保存先（`file` / `rest` / `mcp`） | `rest` |
+| `services.memory_file_path` | file モードの保存ファイル（絶対パス、POSIX のみ） | `""` |
+| `services.memory_server_url` | Memory Server URL（rest / mcp） | `http://localhost:8080` |
 | `services.rag_server_url` | RAG Server URL | `http://localhost:8000` |
 | `log.level` | ログレベル | `INFO` |
 | `log.file` | ログファイルパス | `""`（stdout） |
@@ -1253,12 +1275,12 @@ class KnowledgeEntry:
 出どころは spirrow-prismind/T-prismind-conditional-write-and-sources-index（設計は msg-216・msg-218・msg-220・msg-222・msg-224）です。実装は `integrations/filesystem_document_store.py` と `integrations/doc_lock.py` にあります。
 
 - **revision**：`"sha256:" + hex(sha256(ファイルの生バイト列))` です。frontmatter と本文の両方を含みます。`get_document` / `read` / `scan` は、ファイルを 1 回だけ読んだバイト列から本文・frontmatter・revision を作ります。Google store の revision は常に `None` で、`expected_revision` と `frontmatter` の指定は何も書かずに断ります（`ConditionalWriteUnsupported`）。
-- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `<tempdir>/spirrow-prismind-locks/` に置きます。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
-- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの `.<name>.<rand>.tmp` に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。1 時間より古い同じ文書の tmp は、次に lock を取った書き込みが消します。
+- **排他区間**：プロセス内で path ごとに持つ Lock と OS のファイルロック（POSIX は `fcntl.flock`、Windows は `msvcrt.locking`）を重ねて取ります。ロックファイルは `$SPIRROW_PRISMIND_LOCK_DIR`（絶対パス）に置き、未設定なら `<tempdir>/spirrow-prismind-locks/` に置きます。プロセス間の排他が成り立つのは、同じロックディレクトリを同じファイルシステム上で解決し、文書を同じパスで見ているプロセスの間だけです。`TMPDIR` が違う、または systemd の `PrivateTmp=` で `/tmp` が分かれていると、別のロックファイルを取ってしまいます。そのため、同じ docs ツリーに書くプロセス（MCP サーバ、sync ジョブ）は、`<tempdir>` を共有していると分かっている場合を除き、すべて同じ `SPIRROW_PRISMIND_LOCK_DIR` を設定してください。POSIX では、このディレクトリはサービスの uid だけのものでなければなりません（0o700 で作る。既にあるものは、symlink でない・所有者が実効 uid であることを確かめ、広ければ 0o700 に狭める。満たさなければ `LockDirUnsafe` で書き込みを断る）。ロックファイルは symlink をたどらずに開き、実効 uid の通常ファイルであることを確かめます。同じ docs ツリーに書くプロセスは、すべて同じユーザーで動かしてください。canonical の文書を編集するときのキーは、書き込み先の working 側のパスです。
+- **更新**：lock を取る → 対象を 1 回だけ読む → 比べる → 同じディレクトリの tmp に書いて fsync する → 対象を読み直して比べる → `os.replace` する。失敗の検査はすべて `os.replace` より前に行います。lock を取った後に対象が無くなっていれば、作り直さずに `DocumentNotFound` で失敗させます。lock の中で読んだバイト列から id を求め（索引と同じ規則）、頼まれた id と違えば、同じ名前に別の文書が来ているので `DocumentNotFound` で失敗させます（更新・アーカイブ・完全削除・移動のすべて）。書き込み権限の無いファイル（`0o444` など）は置き換えずに `PermissionError` で断ります。`os.replace` の直前にも、対象がまだ書き込めること、POSIX では mode・所有者・グループが tmp と同じで ACL が無いことを確かめ、tmp を用意した後に変わっていれば `PermissionError` で断ります（置き換えで元の設定に戻してしまわないため）。アーカイブも同じ手順（読み直しと最後の検査を含む）で置き換えます。置き換えるファイルの所有者とグループは、内容を書く前に tmp へ引き継ぎます。引き継げないとき（別ユーザーのファイル、サービスが属していないグループ）や POSIX ACL があるときは、書かずに `PermissionError` で断ります。tmp の名前は `.<文書名の sha256 の先頭 16 桁>.<16 桁の乱数>.tmp`（文書名によらず 38 バイト）です。1 時間より古い同じ文書の tmp（この形と完全に一致するものだけ）は、その文書の更新かアーカイブが置き換えに成功した後に消します。新規作成と移動は掃除しません。
 - **新規作成**：書き切った tmp を上書き禁止の `os.link` で公開します。名前が埋まっていれば `DocumentAlreadyExists` を投げます。同じ相対パスの canonical 文書がある場合も同じです。
-- **移動**：移動元と移動先の lock をキーの昇順で取り、上書き禁止で移します。条件付きの更新と移動を同時には指定できません（`update_document` の側で断ります）。
+- **移動**（段階 2b-2。段階 2b-1 の約束はすべて引き継ぎます）：同じホスト、同じロックディレクトリで `doc_lock` の規約に参加する `write`、`archive`、`move` は、取得対象のロックキーが重なる場合、そのキーを保持する処理区間を相互排他で実行します。`move` は移動元と移動先の両方のロックを、キーの昇順で取り、保持したまま移動元の読み取りと確認、移動先の公開、移動元の削除を実行します。パスのロックの後に、文書 id のロック（`id_lock`）も取り、移動元の削除が終わるまで保持します。1 回目の移動でも、移動済みの作業コピーをさらに動かす 2 回目以降の移動でも同じです（段階 3、#48）。id の解決が正本に行き着いた `write` も、パスのロックの後に同じ id ロックを取ってから索引を引き直すので、移動の途中を見て作業コピーを二重に作ることはありません。ロックは必ずパス、id の順に取り、id ロックを持ったままパスのロックは取りません。パスのロックキーは、親ディレクトリだけを実パスに解決し、名前はそのまま残した形です（`normcase(join(realpath(parent), name))`）。移動元と移動先のキーが同じかどうかの判定も、このキーで行います。キーが重ならない操作は同時に実行され得ます。ロックを取る前の処理も、キーが重なる操作の間で並行し得ます。移動元と移動先のロックキーが同じになる `move` は、ロックを取る前に拒否します。ロックの中で、移動元を 1 つの記述子から読み、そのバイト列が頼まれた id の文書であることを確かめます（違えば、または無くなっていれば `DocumentNotFound`）。frontmatter に `id` が無く移動先で仮の id が変わる文書の `move` は拒否します。ロックの中で確認した時点で移動先に既にあるディレクトリエントリ（リンク先の無いシンボリックリンクを含む。`lstat` で確かめます）への `move` は拒否します。移動先は移動元の `os.link` で、上書き禁止で公開します。確認の後に移動先の名前が埋まっていても、上書きせずに失敗させます。別のファイルシステムやマウントへの移動（`EXDEV`）はコピーせずに拒否し、移動元はそのまま残します。公開した直後に、移動先が読んだのと同じファイル（同じ dev と inode）で、読んだのと同じバイト列であることを確かめます。読んだ後に移動元が差し替えられていた、またはその場で書き換えられていた場合は、移動先は移動元の今のファイルの余分な名前なので、それを消して戻し、失敗させます。消す前に、移動元がまだ移動先と同じファイルであることをもう一度確かめ、無くなっていたり、置き換わっていたり、調べられなかったりすれば、移動先を残して両方のパスを示します。消せなかったときも両方のパスを示すエラーにします。移動元を消す直前に、移動先がまだ自分の公開したファイルで読んだバイト列のままであること、移動元がまだ移したファイル（同じ dev と inode、同じバイト列）であることを確かめます。移動先が置き換わっていれば移動元を残して失敗させ、移動元が置き換わっていれば移動元を残して移動先を消して戻し、移動元が消えていれば移動先を残して失敗させます。移動元を消せなかったとき（割り込みを含む）は、消そうとした後に移動元を調べ直し、移動元がまだ移したファイルで、移動先も自分の公開したファイル（dev と inode が同じ、同じバイト列）である場合だけ移動先を消して戻します。移動元が無くなっていれば（消す操作は効いていた）移動先を残し、移動元が別のファイルになっていたり調べられなかったりすれば、何も消さずに両方のパスを示します。割り込み（`KeyboardInterrupt` など）は、そのまま投げ直します。移動先が別のファイルに置き換わっていれば触らず、両方のパスを示すエラーにします。消そうとして移動元が無かったときも移動先を残し、調べられなかった（不在以外のエラー）ときは何も消さずに両方のパスを示します。約束しないこと：規約に参加していない外部のエディタが、移動元を消す直前の確認から削除（または戻すための移動先の削除）までの間に移動元や移動先を変更・置き換えた場合は検出できません。外部のエディタは `doc_lock` を取らないので、ロックはこの区間を守りません。
 
-保証の範囲（msg-222、保証 1 は msg-224 の文）：
+保証の範囲（msg-222、保証 1 は msg-224 の文）。保証の文はここだけに置きます。`FilesystemDocumentStore.write` の docstring はここを指すだけです：
 
 1. 条件付き更新：lock の中で比べた時点の revision（最初の読み取りと `os.replace` 直前の読み直しのどちらでも）が `expected_revision` と違えば、`RevisionMismatch` で失敗し、何も書きません。同じ revision をもとにした更新が競合したときは、先の更新で内容のハッシュが変わり、後の更新が比べる時点までその値が保たれていれば、後の更新は失敗します。先の更新が同じバイト列を書き戻した場合や、ほかの書き込みで元のバイト列に戻った場合（ABA）は、ハッシュが同じなので後の更新も成功します。
 2. 無条件の更新：`expected_revision` の無い更新は、lock の順番に従って実行され、先の更新を上書きしえます。条件付き更新が先に終わっていた場合も、その後に来た無条件の更新は成功しえます。
@@ -1269,7 +1291,44 @@ class KnowledgeEntry:
 4. 新規作成：同じ名前で同時に作ったとき、成功するのは 1 件だけです（上書き禁止の link で公開します）。
 5. 読み取りの一貫性：ストアが公開する更新は atomic なので、ストアの書き込みと同時に読んだ結果は、旧版か新版のどちらかです。本文・frontmatter・revision は 1 回だけ読んだバイト列から作ります。外部のエディタがファイルをその場で書き換えている最中の読み取りは、この保証の外です。
 
-MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。
+MCP の口：`get_document` は `document.revision` を返します。`update_document` は `expected_revision` と `frontmatter` を受け取り、`revision`・`conflict`・`current_revision` を返します。`create_document` は `revision` を返し、名前が衝突したときは `already_exists: true` を返します。条件付きの更新と移動を同時に指定したとき、また `expected_revision` に `content` も `frontmatter` も伴わないときは、`update_document` が何も書かずに断ります。`update_document` の移動（`doc_type` の変更）を store が拒否したとき（移動先と移動元のロックキーが同じ、仮の id が変わる、移動先が埋まっている、マウントをまたぐ、移動の途中で文書が変わった・戻せなかった）は `success=False` を返し、`message` に store のエラーをそのまま含めます。両方のパスを示すエラーでは、復旧に要る移動元と移動先の両方のパスが `message` に残ります。割り込み（`KeyboardInterrupt` など）は変換せずにそのまま投げ直します。本文や frontmatter の書き込みが済んだあとで失敗したとき（移動の拒否、未登録の `doc_type`、目録更新の例外）は、書き込みを取り消しません。`success=False` に書き込み後の `revision` と `updated_fields` を付け、`message` で書き込みが反映済みであることを伝えます。
+
+## update_wiki_page（冪等キー付きの原子的な条件付き更新、PR-A：非公開）
+
+設計：thread T-prismind-idempotent-atomic-update。依頼は msg-867（P3 の文面）、設計は msg-869 を msg-871・msg-873・msg-875・msg-877 で改訂したもので、Einstein の go は msg-878 です。PR-A は内部の実装だけで、どの transport の `list_tools` にも出さず、名前を指定した `call_tool` でも実行されません（`tests/test_wiki_update.py::TestNotPublished`）。公開（PR-B）の前提は 2 つです：producer を呼び手が操作できない情報で区別できること（session-user スレッド）と、下の「適用時 revision を返せない場合」を P3 が受け入れること。
+
+判定の順序（固定）：1 認可 → 2 入力検証 → 3 同じ `doc_id` と `idempotency_key` の記録の照合（指紋が同じなら `already_applied`、違えば `idempotency_conflict`）→ 4 `expect_no_prior_producer_write` が `true` のときだけ（この発動条件は PR #68 のもので、R3-a でも変えません。`false` を明示した要求と、キーを送らない要求は 4 を飛ばします）、上から順に確かめます：記録が 1 件以上あれば `prior_producer_write_exists`、記録が無く frontmatter に空でない `sources` があれば `prior_sources_exist`（R3-a）→ 5 `expected_revision` が合わなければ `revision_mismatch` → 6 適用して `applied`。`sources` は、キーが無い・`null`・空の list のとき空、要素が 1 つ以上の list のとき空でない、`null` 以外で list でない値（空文字列、空の mapping、`false`、`0` を含みます）は判断できない値として空でない側に倒します（真偽値ではなく型と要素の数で判定します）。`prior_producer_write_exists`・`prior_sources_exist`・`revision_mismatch` は、3 で「このキーはまだ適用されていない」と確かめたあとにしか返らず、どれも何も変更せず冪等記録も残しません。再送も毎回 1 の認可と 2 の入力検証から始まります。失敗した書き込み（`SealRenderInvariantError` を含む）は冪等記録を残さないので、3 はその失敗を適用済みとして扱いません。PR-A の認可（`call_auth.is_producer`）は誰も producer と認めないので、すべての呼び出しが `unauthorized` で終わり、入力検証も store の呼び出しも起きません。
+
+- 指紋：`idempotency_key` を除く引数全体を正規化した JSON（`sort_keys`、区切り文字固定、UTF-8）の sha256。送られなかったキーは指紋に含めません。`expected_revision` も含みます。
+- `content` を送らなければ本文は変わりません。`content: null` は入力エラーです。
+- `sources_upsert` は `key` が同じ要素を置き換え、無ければ末尾に足します。要素は `sources` の索引と同じ規則で検証します。
+- `ingested` は `sources` の要素ごとの項目で、Prismind だけが付けます（依頼は msg-1031 §2、設計は msg-1034 を msg-1036 で改訂したもの、go は msg-1037。PR-A3）。値は UTC の日付（`YYYY-MM-DD`、年は常に 4 桁に 0 埋め）です。時計を注入しない場合（`now=None`）、時刻は判定 6 で文書のロックを取ったあとに読みます（ロック待ちで日付をまたいでも、要素を足した日の日付になります）。時計を注入する場合（`now`）、ファイルを読む前に検査し、timezone 付きの `datetime` は UTC に変換してから日付を取り、timezone の無い `datetime`、それ以外の値、UTC に変換すると範囲外になる値は `ValueError` で断ります（`wiki_update.utc_clock` / `wiki_update.ingested_date`、`tests/test_wiki_update.py::TestIngestedDate`）。`sources_upsert` の要素に `ingested` キーがあれば（`null` を含む）判定 2 の入力エラーで、何も変更しません。
+
+  | 場合 | その要素の `ingested` |
+  |---|---|
+  | `sources_upsert` で新しく足した要素（`content` の有無は問わない） | その日の日付を付ける |
+  | `content` を伴う更新で、`sources_upsert` に含まれていた既存の要素 | その日の日付にする |
+  | `content` の無い更新で、`sources_upsert` に含まれていた既存の要素 | 変えない（もともと無ければ無いまま） |
+  | `sources_upsert` に含まれていない要素 | 変えない |
+
+  frontmatter の最上位の `ingested` は `update_wiki_page` が書かなくなりました。すでに値がある文書ではそのまま残します（移行処理はしません）。最上位の `ingested` は、下の内部の項目として通常の保存経路から守る扱いのままです。`ingested` は要求に含まれないので指紋は変わらず、`already_applied` の再送では何も書かないので日付も変わりません（`tests/test_wiki_update.py::TestPerItemIngested`）。
+- filesystem store だけが実装します。Google store は `ConditionalWriteUnsupported` で断ります。
+
+revision の定義は変えません（ファイル全体のバイト列の sha256）。冪等記録は frontmatter の `prismind_idempotency` に `{<key>: {fp, applied_revision}}` の形で置き、判定と本文・`sources`・`ingested`・記録を、既存の lock の中の 1 回の読み取りと 1 回の `os.replace` で確定します。初版では記録を消しません。
+
+最新の適用の記録（`applied_revision: current`、文書ごとに多くても 1 件）だけが `seal_pad`（書き込みごとの乱数。秘密ではありません）と `seal` を持ちます。`seal` の行の字句形式は `^[ ]+seal: "sha256:<64 桁の小文字 hex>"$` に固定で、`seal` はファイルの文字列のうちその行の hex を `seal_pad` の hex に置き換えたものの sha256 です。
+
+- 管理下の保存（通常の更新、frontmatter の書き込み、archive、`update_wiki_page`）は、lock の中で最初に読んだバイト列で `current` を検証し、封印が一致すればそのバイト列の revision、一致しなければ `unknown` に具体化して、`seal` と `seal_pad` を消します。具体化はその保存と同じ `os.replace` に入ります。
+- `current` を持つ文書への無条件の書き込みは、最初に読んだバイト列と `os.replace` 直前の読み直しで観測したバイト列が違えば `ConcurrentExternalEdit` で失敗し、何も書きません。読み直した時点で元のバイト列に戻っている変更（A→B→A）と、読み直しのあとの変更は対象外です（保証 3 と同じ限定）。読み直しのあとの変更が上書きされた場合、具体化した値は最初に読んだバイト列のもので、置き換えられた直前の版とは対応しません。
+- 封印の行が 1 行でないとき（0 行は renderer の出力形式の違反、2 行以上は乱数の偶然の重複）は、引き直さずに `SealRenderInvariantError` で失敗し、一時ファイルも作らず何も書きません。
+
+適用時 revision を返せない場合：そのキーが `current` の状態で、再送時または次の管理下の保存時に、管理外編集による封印の不一致を検出した場合です。後者では `unknown` が保存され、その後の再送でも同じ応答になります。応答は `already_applied` に `applied_revision: null` と `applied_revision_status: "unknown_after_unmanaged_edit"` を付けたものです。封印が一致する状態で管理下の保存が行われ、適用時 revision が具体値として保存された場合、その後の管理外編集によってその値が失われることはありません。管理外の編集で冪等記録そのもの（`seal` と `seal_pad` の行の書き方を含む）が変えられた・消された・計算し直された場合は保証しません。
+
+Prismind だけが書く frontmatter のキーは `sources`・`ingested`・`prismind_idempotency` です。通常の保存経路（`create`、`write`、archive）では：
+
+- キーを送らなければ、今の値をそのまま残します。
+- キーを送り、今の値と型まで含めて同じなら受け付け、保存するのは lock の中で読んだ今の値です（`True` と `1`、`1` と `1.0` は別物です。キーが無いことと `null` も区別します）。
+- それ以外（今の値が無い場合、新規作成の場合を含む）は `InternalFieldProtected` で断り、何も書きません。frontmatter の無い文書で、本文の先頭の frontmatter 形のブロックからこれらのキーを入れることも断ります。
 
 ---
 

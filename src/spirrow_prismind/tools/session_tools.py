@@ -3,7 +3,7 @@
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from ..integrations import (
     GoogleSheetsClient,
@@ -20,6 +20,7 @@ from ..models import (
     DocReference,
     EndSessionResult,
     GetIdentityResult,
+    ListIdentitiesResult,
     IdentityInfo,
     ListSessionsResult,
     SaveSessionResult,
@@ -29,8 +30,20 @@ from ..models import (
     UpdateSummaryResult,
     UpsertIdentityResult,
 )
-from ..integrations.memory_client import validate_session_partition
-from ..partition_resolver import resolve_partition
+from ..integrations.memory_client import (
+    IdentityListingError,
+    MemoryBackendError,
+    _identity_to_response_dict,
+    validate_embodiment,
+    validate_session_partition,
+)
+from ..partition_resolver import (
+    PartitionNotFoundError,
+    check_identity_set,
+    normalize_author,
+    resolve_in,
+    resolve_partition,
+)
 from ..models.session import (
     THREAD_STATE_FOUND,
     THREAD_STATE_NONE,
@@ -41,12 +54,45 @@ from .project_tools import ProjectTools
 logger = logging.getLogger(__name__)
 
 
+def _identity_info_from_response_dict(ident_raw: dict[str, Any]) -> IdentityInfo:
+    """Map an identity response dict (``_identity_to_response_dict``) to
+    ``IdentityInfo``: the one mapping ``list_context_authors`` uses."""
+    return IdentityInfo(
+        identity_name=ident_raw.get("identity_name", ""),
+        user=ident_raw.get("user", ""),
+        allowed_roles=list(ident_raw.get("allowed_roles") or []),
+        independence_class=ident_raw.get("independence_class", ""),
+        persona_description=ident_raw.get("persona_description", ""),
+        created_at=ident_raw.get("created_at", ""),
+        updated_at=ident_raw.get("updated_at", ""),
+    )
+
+
 class SessionPartitionError(ValueError):
     """A session call named a ``(author, thread)`` pair that is not allowed.
 
     Raised by ``SessionTools._resolve_partition`` before the store is touched;
     the server dispatch turns it into ``success: False`` with ``error``.
     """
+
+
+def validate_explicit_user(value: object) -> str:
+    """Check a ``user`` the caller stated explicitly (T-prismind-forward-caller-user).
+
+    An explicit user is never swapped for the server default, so a value that
+    cannot name a partition is refused rather than ignored: anything that is
+    not a string (JSON ``null`` included), ``""``, whitespace only, or a value
+    containing ``:`` (the session-key separator) raises
+    ``SessionPartitionError``. A valid value is returned unchanged -- no
+    trimming or case folding. Pinned by
+    ``tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser``
+    and ``::TestU8WriteToolsRefuseOnlyMismatch::test_e_invalid_user_rejected``.
+    """
+    if not isinstance(value, str) or not value.strip() or ":" in value:
+        raise SessionPartitionError(
+            f"user must be a non-empty string without ':' (got {value!r})"
+        )
+    return value
 
 
 class SessionTools:
@@ -108,6 +154,7 @@ class SessionTools:
         thread: Optional[str],
         *,
         for_start: bool,
+        require_user: Optional[str] = None,
     ) -> SessionPartition:
         """Fill in the defaults for ``(user, author, thread)`` in one place.
 
@@ -119,11 +166,33 @@ class SessionTools:
         access) for an author-less thread, a whitespace-only thread, or a
         thread containing ``:`` -- pinned by
         ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``.
+
+        ``require_user`` is a constraint, never a selector: the user is
+        resolved exactly as without it, and if ``require_user`` is set and
+        differs from that result, ``SessionPartitionError`` is raised before
+        any store access. The returned partition is the one that was compared,
+        so the caller writes under the user it checked. The write tools pass
+        ``require_user`` and never ``user`` (T-prismind-forward-caller-user,
+        msg-362) -- pinned by
+        ``tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch``.
         """
         if for_start:
             resolved_user = user or self.user_name
         else:
             resolved_user = user or self._current_user or self.user_name
+        if require_user is not None:
+            validate_explicit_user(require_user)
+            if require_user != resolved_user:
+                # The resolved user is not named: an unauthenticated caller
+                # must not learn the configured or active user from a
+                # refusal. Pinned by
+                # tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch
+                # (test_b / test_d assert it is absent).
+                raise SessionPartitionError(
+                    f"user {require_user!r} does not match the user this "
+                    "write acts for; the write tools do not select a user "
+                    "partition from the argument"
+                )
         resolved_author = author or ""
         resolved_thread = thread or ""
         try:
@@ -135,21 +204,25 @@ class SessionTools:
         )
 
     def _canonicalize_author(self, part: SessionPartition) -> SessionPartition:
-        """Resolve a threaded call's author to its canonical identity name.
+        """Resolve the call's author to its canonical identity name.
 
-        Second stage of partition resolution (design revision 4, msg-201 §2):
-        it runs after the input checks and the early exits (no project / no
-        project config), and before any session key is read or written. The
-        key and the ``partition`` echo are both built from what it returns.
+        Second stage of partition resolution (design revision 4, msg-201 §2;
+        extended to the legacy namespace by thread
+        T-prismind-adr11-resolver-remaining-paths rev3 §1, msg-554): it runs
+        after the input checks and the early exits (no project / no project
+        config), and before any session key is read or written. The key and
+        the ``partition`` echo are both built from what it returns.
 
-        Calls without a thread return ``part`` unchanged: the legacy key keeps
-        the raw author, and the identity store is not read
-        (``tests/test_session_thread_partition.py::TestT18LegacyKeepsRawAuthor``).
-        An author that does not resolve raises
-        ``partition_resolver.PartitionNotFoundError`` before any session key
-        is touched (``TestT16UnknownAuthorRejected``).
+        A call with an empty author returns ``part`` unchanged: the default
+        partition, with no identity read
+        (``tests/test_session_thread_partition.py::TestLegacyDefaultPartition``).
+        A non-empty author, with or without a thread, that does not resolve
+        raises ``partition_resolver.PartitionNotFoundError`` before any
+        session key is touched (``TestT16UnknownAuthorRejected``,
+        ``TestLegacyAuthorResolution``). There is no fallback to a key built
+        from the raw author.
         """
-        if not part.thread:
+        if not part.author:
             return part
         canonical = resolve_partition(self.memory, part.user, part.author)
         return SessionPartition(user=part.user, author=canonical, thread=part.thread)
@@ -160,6 +233,8 @@ class SessionTools:
         user: Optional[str] = None,
         author: Optional[str] = None,
         thread: Optional[str] = None,
+        *,
+        user_from_caller: bool = False,
     ) -> SessionContext:
         """Start a session and load saved state.
 
@@ -172,10 +247,29 @@ class SessionTools:
                 ``thread_state``; an unwritten thread answers ``none`` with an
                 empty state and is not filled from the author-level record.
 
+            user_from_caller: ``True`` when ``user`` came from an MCP caller
+                (the dispatcher sets it). Direct Python callers leave it
+                ``False`` and keep the behaviour they had before F1.
+
+        With ``user_from_caller`` set, a non-``None`` ``user`` is checked by
+        ``validate_explicit_user`` before any store access. If it differs from
+        the user a start without ``user`` resolves (the configured
+        ``user_name``), the call is a read only: it neither records that user
+        as the server's current user, nor the project or start time, nor
+        writes that user's current-project pointer, so a later save without
+        ``user`` still lands under the server-resolved user
+        (``tests/test_session_forward_user.py::TestU4ExplicitUserNotSticky``).
+        A caller-sent user equal to ``user_name`` tracks the session exactly
+        as an omitted one does
+        (``tests/test_session_forward_user.py::TestU4bMatchingUserKeepsTracking``).
+
         Returns:
             SessionContext with loaded state and recommendations
         """
+        if user_from_caller and user is not None:
+            validate_explicit_user(user)
         part = self._resolve_partition(user, author, thread, for_start=True)
+        track = not (user_from_caller and part.user != self.user_name)
         user = part.user
         author = part.author
         threaded = bool(part.thread)
@@ -255,13 +349,15 @@ class SessionTools:
             project, user, author, part.thread
         )
         
-        # Track session
-        self._session_start = datetime.now()
-        self._current_project = project
-        self._current_user = user
-        
-        # Set as current project
-        self.memory.set_current_project(user, project)
+        started_at = datetime.now()
+        if track:
+            # Track session
+            self._session_start = started_at
+            self._current_project = project
+            self._current_user = user
+
+            # Set as current project
+            self.memory.set_current_project(user, project)
         
         # Build context
         if session_state:
@@ -293,7 +389,7 @@ class SessionTools:
             project_name=config.name,
             user=user,
             author=author,
-            started_at=self._session_start,
+            started_at=started_at,
             current_phase=current_phase,
             current_task=current_task,
             last_completed=last_completed,
@@ -308,7 +404,7 @@ class SessionTools:
                 if threaded
                 else None
             ),
-            partition=part if threaded else None,
+            partition=part,
         )
 
     def end_session(
@@ -322,6 +418,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> EndSessionResult:
         """End the session and save state.
 
@@ -335,11 +433,19 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             EndSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -411,7 +517,7 @@ class SessionTools:
             session_duration=duration,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def save_session(
@@ -427,6 +533,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Save session state without ending.
 
@@ -442,11 +550,19 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -504,7 +620,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def update_progress(
@@ -518,6 +634,8 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
+        *,
+        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Update progress in the session.
 
@@ -531,11 +649,19 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
+            require_user: The user the caller stated. It never selects the
+                partition; a value different from the server-resolved user
+                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(user, author, thread, for_start=False)
+        part = self._resolve_partition(
+            user, author, thread, for_start=False, require_user=require_user
+        )
+        # Before any session write; raises EmbodimentValueError (pinned by
+        # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
+        validate_embodiment(embodiment)
         user = part.user
         author = part.author
         if project is None or project == "":
@@ -595,7 +721,7 @@ class SessionTools:
             success=True,
             saved_to=saved_to,
             message=message,
-            partition=part if part.thread else None,
+            partition=part,
         )
 
     def update_summary(
@@ -1002,6 +1128,18 @@ class SessionTools:
         caller can avoid duplicates from naming variations and can verify
         whether their own author's context exists.
 
+        One entry per raw ``(user, author)`` pair, as stored: spelling
+        variants are not merged, so the variation itself stays visible
+        (rev3 §3, msg-554). Each non-empty author is resolved once with the
+        ADR-11 resolver (``partition_resolver.resolve_in``) against its
+        user's identity set, which is read once per user per call.
+        ``canonical_author`` and the ``identity`` join both come from that one
+        result. An author that does not resolve is not an error here (the
+        listing is read-only): it gets ``canonical_author=None``,
+        ``identity=None`` and ``unresolved_reason`` ``"not_found"`` or
+        ``"collision"``. Pinned by
+        ``tests/test_session_thread_partition.py::TestListContextAuthorsResolution``.
+
         Args:
             project: Project to inspect.
             user: Optional user filter (None = all users for the project).
@@ -1016,7 +1154,10 @@ class SessionTools:
             )
 
         try:
-            raw = self.memory.list_context_authors(project, user or "")
+            raw = self.memory.list_context_authors(
+                project, user or "", join_identity=False,
+            )
+            identities_by_user: dict[str, dict[str, Any]] = {}
             authors = []
             for entry in raw:
                 updated_at = None
@@ -1028,25 +1169,44 @@ class SessionTools:
                         pass
                 elif isinstance(value, datetime):
                     updated_at = value
+
+                entry_author = entry.get("author", "")
+                entry_user = entry.get("user", "")
+                canonical: Optional[str] = None
+                reason: Optional[str] = None
                 identity_info = None
-                ident_raw = entry.get("identity")
-                if isinstance(ident_raw, dict):
-                    identity_info = IdentityInfo(
-                        identity_name=ident_raw.get("identity_name", ""),
-                        user=ident_raw.get("user", ""),
-                        allowed_roles=list(ident_raw.get("allowed_roles") or []),
-                        independence_class=ident_raw.get("independence_class", ""),
-                        persona_description=ident_raw.get("persona_description", ""),
-                        created_at=ident_raw.get("created_at", ""),
-                        updated_at=ident_raw.get("updated_at", ""),
-                    )
+                if entry_author:
+                    if entry_user not in identities_by_user:
+                        identities_by_user[entry_user] = (
+                            {
+                                i.identity_name: i
+                                for i in self.memory.list_identities(entry_user)
+                                if i.identity_name
+                            }
+                            if entry_user
+                            else {}
+                        )
+                    by_name = identities_by_user[entry_user]
+                    try:
+                        canonical = resolve_in(by_name, entry_author)
+                    except PartitionNotFoundError as e:
+                        reason = "collision" if e.collisions else "not_found"
+                    else:
+                        # The same conversion boundary the low-level join
+                        # uses (``_identity_to_response_dict``), then the
+                        # one dict -> IdentityInfo mapping below.
+                        identity_info = _identity_info_from_response_dict(
+                            _identity_to_response_dict(by_name[canonical])
+                        )
                 authors.append(ContextAuthor(
-                    author=entry.get("author", ""),
-                    user=entry.get("user", ""),
+                    author=entry_author,
+                    user=entry_user,
                     current_phase=entry.get("current_phase", ""),
                     current_task=entry.get("current_task", ""),
                     updated_at=updated_at,
                     identity=identity_info,
+                    canonical_author=canonical,
+                    unresolved_reason=reason,
                 ))
 
             return ContextAuthorsResult(
@@ -1063,6 +1223,41 @@ class SessionTools:
                 project=project,
                 message=f"コンテキストauthor一覧の取得に失敗しました: {e}",
             )
+
+    def list_identities(self) -> ListIdentitiesResult:
+        """The identity names saved under the configured ``user_name``.
+
+        Takes no owner: the caller cannot choose whose names are listed
+        (T-prismind-list-identities-for-conclair-sync v0.2, Obj-1-1). Any
+        detected failure, including a record without a usable name, gives
+        ``success=False`` and no names, never a partial list
+        (``MemoryClient.list_identities_strict``, which also states what
+        cannot be detected: a truncated backend listing, concurrent writes). The message names the
+        failure only, never a record's content.
+        Pinned by ``tests/test_list_identities.py::TestSessionToolsListIdentities``.
+        """
+        if not self.user_name:
+            return ListIdentitiesResult(
+                success=False, message="user_name が設定されていません。",
+            )
+        try:
+            names = self.memory.list_identities_strict(self.user_name)
+        except Exception as e:
+            # Neither the log nor the reply carries the exception text: a
+            # backend error may quote record content. Only a fixed category
+            # goes out. Pinned by
+            # tests/test_list_identities.py::TestListIdentitiesDispatch::test_backend_exception_text_is_not_disclosed.
+            category = _identity_listing_failure_category(e)
+            logger.error(f"Failed to list identities: {category}")
+            return ListIdentitiesResult(
+                success=False,
+                message=f"identity一覧の取得に失敗しました: {category}",
+            )
+        return ListIdentitiesResult(
+            success=True,
+            identity_names=names,
+            message=f"{len(names)} 件のidentityがあります。",
+        )
 
     def get_identity(
         self,
@@ -1218,7 +1413,75 @@ class SessionTools:
                 ),
             )
 
+        # PR-1b of T-prismind-session-user-from-authenticated-principal (r10
+        # §2 msg-600, r11 §2 msg-602), on every transport. A supplied
+        # ``allowed_roles`` must be a list of strings: a bare string would
+        # otherwise pass the membership test below and be split into
+        # characters by ``list()``. Omitted and ``None`` stay the existing
+        # "not supplied" branch (keep, or refused below). Then B31, ADR-25
+        # D-6: role ``human`` is granted only to the identity whose ADR-11
+        # key is ``human``. Both run before any store access. Pinned by
+        # tests/test_identity_network_dispatch.py::TestStdioAllowedRolesInput
+        # and ::TestHumanRoleGrant.
+        if allowed_roles is not None:
+            if not isinstance(allowed_roles, list) or not all(
+                isinstance(r, str) for r in allowed_roles
+            ):
+                return UpsertIdentityResult(
+                    success=False,
+                    error="invalid_allowed_roles",
+                    message="allowed_roles は文字列のリストで指定してください。",
+                )
+            if "human" in allowed_roles and not (
+                isinstance(identity_name, str)
+                and normalize_author(identity_name) == "human"
+            ):
+                return UpsertIdentityResult(
+                    success=False,
+                    error="human_role_grant_not_allowed",
+                    message=(
+                        f"role 'human' は identity 'human' にだけ付与できます "
+                        f"({identity_name!r} には付与できません、ADR-2026-11-28-25 D-6)。"
+                    ),
+                )
+
         owner = user or self.user_name
+
+        # ADR-11 injectivity before any write (rev3 §2 msg-554, as amended by
+        # rev3.1 Obj-3-1 msg-556): judge the identity set as it would be after
+        # this write, with the resolver's own rule (``check_identity_set``),
+        # so the order of registration does not matter. A collision that
+        # involves ``identity_name`` refuses the write; a different spelling
+        # is never treated as an update of the existing record. A set that
+        # cannot be read refuses too (fail-closed). The check and the write
+        # are not atomic (best-effort); atomic identity creation is tracked
+        # on T-prismind-identity-create-atomic. Pinned by
+        # ``tests/test_session_thread_partition.py::TestUpsertIdentityInjectivity``.
+        try:
+            registered = [
+                i.identity_name for i in self.memory.list_identities(owner)
+                if i.identity_name
+            ]
+        except Exception as e:
+            logger.error(f"Failed to list identities: {e}")
+            return UpsertIdentityResult(
+                success=False,
+                message=f"identity一覧を読めないため保存しませんでした: {e}",
+            )
+        collisions = [
+            c for c in check_identity_set(set(registered) | {identity_name})
+            if identity_name in c.names
+        ]
+        if collisions:
+            names = sorted({n for c in collisions for n in c.names})
+            return UpsertIdentityResult(
+                success=False,
+                message=(
+                    f"identity '{identity_name}' は既存の identity と正規化後の名前が衝突するため"
+                    f"保存しませんでした (衝突: {', '.join(names)})。"
+                ),
+            )
+
         existing = self.memory.get_identity(owner, identity_name)
 
         if keep_allowed_roles:
@@ -1288,3 +1551,12 @@ class SessionTools:
                 else f"identity '{identity_name}' を更新しました。"
             ),
         )
+
+
+def _identity_listing_failure_category(error: Exception) -> str:
+    """A fixed category for a listing failure; never the exception's text."""
+    if isinstance(error, IdentityListingError):
+        return "invalid_record"
+    if isinstance(error, MemoryBackendError):
+        return "backend_error"
+    return "unexpected_error"

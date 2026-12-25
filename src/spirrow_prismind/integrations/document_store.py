@@ -33,7 +33,10 @@ __all__ = [
     "RevisionMismatch",
     "ConditionalWriteUnsupported",
     "UnsupportedDocumentFormat",
+    "InternalFieldProtected",
+    "ConcurrentExternalEdit",
     "StoredDoc",
+    "WikiUpdateResult",
     "slugify",
 ]
 
@@ -111,6 +114,66 @@ class UnsupportedDocumentFormat(DocumentStoreError):
         super().__init__(
             f"Document '{doc_id}' has unsupported mimeType '{mime_type}'"
         )
+
+
+class InternalFieldProtected(DocumentStoreError):
+    """A normal save tried to set, change or remove a Prismind-only field.
+
+    The fields are ``sources``, ``ingested`` and ``prismind_idempotency``
+    (``wiki_update.INTERNAL_FIELDS``). Only ``update_wiki_page`` changes
+    them; a normal save that omits them keeps them, and one that repeats
+    the stored value exactly (type included) is accepted and keeps the
+    stored value. Nothing was written (thread
+    T-prismind-idempotent-atomic-update, msg-869 §5 / msg-871 R7; pinned
+    by ``tests/test_wiki_update.py::TestNormalSaveKeepsInternalFields``).
+    """
+
+    def __init__(self, doc_id: str, field_name: str, why: str):
+        self.doc_id = doc_id
+        self.field_name = field_name
+        super().__init__(
+            f"Document '{doc_id}': '{field_name}' is kept by Prismind and "
+            f"cannot be {why} by a normal save"
+        )
+
+
+class ConcurrentExternalEdit(DocumentStoreError):
+    """An unconditional write saw the bytes change between its two reads.
+
+    Raised only for a document that carries a ``current`` idempotency
+    record, whose materialisation must come from the bytes actually being
+    replaced (msg-875 R4'''). Nothing was written (pinned by
+    ``tests/test_wiki_update.py::TestConcurrentExternalEdit``).
+    """
+
+    def __init__(self, doc_id: str):
+        self.doc_id = doc_id
+        super().__init__(
+            f"Document '{doc_id}' changed on disk while it was being written; "
+            "nothing was written, retry"
+        )
+
+
+@dataclass
+class WikiUpdateResult:
+    """The outcome of decisions 3-6 of ``update_wiki_page`` (msg-867).
+
+    ``status`` is one of ``applied``, ``already_applied``,
+    ``idempotency_conflict``, ``prior_producer_write_exists``,
+    ``prior_sources_exist``, ``revision_mismatch``.
+
+    - ``applied``: ``revision`` is the revision after the write.
+    - ``already_applied``: ``revision`` is the revision the key was applied
+      at, or ``None`` with ``applied_revision_status ==
+      "unknown_after_unmanaged_edit"`` when an unmanaged edit made it
+      unknowable (msg-873 R5').
+    - ``revision_mismatch``: ``current_revision`` is what the store saw.
+    """
+
+    status: str
+    revision: Optional[str] = None
+    applied_revision_status: Optional[str] = None
+    current_revision: Optional[str] = None
 
 
 @dataclass
@@ -230,6 +293,25 @@ class DocumentStore(ABC):
                 ``expected_revision`` / ``frontmatter``. Nothing was written.
         """
         ...
+
+    def apply_wiki_update(
+        self,
+        doc_id: str,
+        *,
+        expected_revision: Any,
+        idempotency_key: Any,
+        content: Any,
+        sources_upsert: Any,
+        expect_no_prior_producer_write: Any,
+    ) -> WikiUpdateResult:
+        """Decisions 2-6 of ``update_wiki_page`` in one atomic write.
+
+        Only the filesystem store implements it. This default refuses with
+        :class:`ConditionalWriteUnsupported` before anything is read or
+        written, as the Google store refuses ``expected_revision``
+        (msg-869 §2).
+        """
+        raise ConditionalWriteUnsupported(doc_id, "update_wiki_page")
 
     @abstractmethod
     def move(self, doc_id: str, *, project_id: str, folder_path: str) -> str:

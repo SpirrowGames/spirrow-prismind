@@ -59,10 +59,11 @@ class SessionContext:
     # Context-author partition this context belongs to ("" = default/legacy)
     author: str = ""
 
-    # Thread partition ("" = not called with a thread). The fields below are
-    # only set when the call carried a thread: ``thread_state`` is
-    # found / none / unread; ``partition`` is set for found / none;
-    # ``unread_reason`` and ``resolved`` are set for unread.
+    # Thread partition ("" = not called with a thread). ``thread_state``,
+    # ``unread_reason`` and ``resolved`` are only set when the call carried a
+    # thread: ``thread_state`` is found / none / unread; ``unread_reason`` and
+    # ``resolved`` are set for unread. ``partition`` is set whenever the
+    # session key was read (legacy and threaded; not on an early exit).
     thread: str = ""
     thread_state: Optional[str] = None
     partition: Optional[SessionPartition] = None
@@ -141,7 +142,8 @@ class EndSessionResult:
     session_duration: timedelta = field(default_factory=lambda: timedelta(0))
     saved_to: list[str] = field(default_factory=list)
     message: str = ""
-    # Set only when the call carried a thread and a state was written.
+    # Set whenever the call got as far as building its session key
+    # (legacy and threaded); unset on an early exit.
     partition: Optional[SessionPartition] = None
 
 
@@ -152,7 +154,8 @@ class SaveSessionResult:
     success: bool
     saved_to: list[str] = field(default_factory=list)
     message: str = ""
-    # Set only when the call carried a thread and a state was written.
+    # Set whenever the call got as far as building its session key
+    # (legacy and threaded); unset on an early exit.
     partition: Optional[SessionPartition] = None
 
 
@@ -240,6 +243,12 @@ class ContextAuthor:
     current_task: str = ""
     updated_at: Optional[datetime] = None
     identity: Optional[IdentityInfo] = None
+    # The identity name ``author`` resolves to under ``user`` (ADR-11
+    # resolver), or None when it does not resolve or ``author`` is empty.
+    # ``identity`` is joined on this same name.
+    canonical_author: Optional[str] = None
+    # None (resolved, or empty author), "not_found" or "collision".
+    unresolved_reason: Optional[str] = None
 
 
 @dataclass
@@ -255,11 +264,34 @@ class ContextAuthorsResult:
 
 @dataclass
 class UpsertIdentityResult:
-    """Result of upsert_identity."""
+    """Result of upsert_identity.
+
+    ``error`` is a machine-readable refusal code, empty unless a check in
+    ``SessionTools.upsert_identity`` names one (``invalid_allowed_roles``,
+    ``human_role_grant_not_allowed``).
+    """
 
     success: bool
     identity: Optional[IdentityInfo] = None
     created: bool = False
+    message: str = ""
+    error: str = ""
+
+
+@dataclass
+class ListIdentitiesResult:
+    """Result of list_identities: the names under the configured owner.
+
+    ``success=False`` means a failure was detected, and then
+    ``identity_names`` is empty; a detected failure never yields a partial
+    list. Completeness depends on the backend's listing: a successful but
+    truncated listing, or a write during the listing, is not detected
+    (``MemoryClient.list_identities_strict``). ``success=True`` with no
+    names means the backend lists none.
+    """
+
+    success: bool
+    identity_names: list[str] = field(default_factory=list)
     message: str = ""
 
 
