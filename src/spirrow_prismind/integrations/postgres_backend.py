@@ -72,13 +72,16 @@ def pg_settings_from_services(services: dict) -> PgSettings:
     from :data:`PG_DEFAULTS`; an explicitly empty or wrongly typed host,
     port, db or user raises :class:`PgSettingsError` instead of falling
     back. ``memory_pg_password_file`` is only type-checked here (a string,
-    possibly empty). Its mandatory checks (absolute path, regular 0600 file
-    owned by the service user, one line) are made by
-    :func:`read_password_file` when :class:`PostgresMemoryBackend` opens a
-    connection, whichever path constructed it (server, setup diagnostics,
-    migration). ``Config.validate`` checks the path earlier too, but only
-    when ``memory_server_type`` is ``"postgres"``; it is not what every
-    path relies on (``tests/test_postgres_backend.py::TestSettingsParser``,
+    possibly empty). Its mandatory checks (absolute path, regular file
+    owned by the service user with no permission bits outside 0600, one
+    line) are made by :func:`read_password_file` while
+    :class:`PostgresMemoryBackend` is being constructed, before any
+    connection, whichever path constructs it (server, setup diagnostics,
+    migration; ``tests/test_postgres_backend.py::TestPasswordFile::
+    test_backend_does_not_open_with_a_bad_password_file``).
+    ``Config.validate`` checks the path earlier too, but only when
+    ``memory_server_type`` is ``"postgres"``; it is not what every path
+    relies on (``tests/test_postgres_backend.py::TestSettingsParser``,
     ``tests/test_postgres_backend.py::TestPasswordFile``).
     """
 
