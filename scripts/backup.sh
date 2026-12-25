@@ -24,14 +24,17 @@
 # All five are required. A missing item, a symlink whose target is gone,
 # an item that is not a regular file, or an empty one fails the backup
 # (exit 1) instead of producing a partial archive -- a backup that is
-# reported as ok but cannot restore the refresh token is the failure this
-# script exists to prevent.
+# reported as ok while holding none of the files' contents is the failure
+# this script exists to prevent. The checks are structural (each item
+# present, a regular file, not empty); they do not prove the contents are
+# valid or that the refresh token still works.
 #
 # On a production slot each of these is a symlink into ../shared/, so the
 # archive is made with tar -h: it stores what the links point at, not the
 # links. After writing it, the script reads the archive's listing back and
-# fails (deleting the archive) unless every item is in it exactly once, as
-# a regular file of non-zero size. Nothing is extracted to disk for this,
+# fails -- removing its own temporary archive, so nothing is published --
+# unless every item is in it exactly once, as a regular file of non-zero
+# size. Nothing is extracted to disk for this,
 # so no extra copy of the credentials is made.
 #
 # The deploy runner runs this before it touches anything. A deploy itself
@@ -86,33 +89,46 @@ mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$BACKUP_DIR/prismind-state-${TS}.tar.gz"
 
-# umask before tar, so the archive is never briefly group-readable.
+# Write and verify under a name only this run owns, then publish it. Two
+# runs in the same second would otherwise share one path, and a failing
+# run's cleanup would delete the other run's good archive. The temporary
+# name starts with a dot and ends in .tmp, so the retention find below
+# never matches it; the EXIT trap removes it on every way out.
+# mktemp creates it 0600; umask 077 keeps tar from widening that.
+TMP=$(mktemp "$BACKUP_DIR/.prismind-state-${TS}-XXXXXX.tmp")
+trap 'rm -f -- "$TMP"' EXIT
+SUFFIX=${TMP##*-}
+SUFFIX=${SUFFIX%.tmp}
+OUT="$BACKUP_DIR/prismind-state-${TS}-${SUFFIX}.tar.gz"
+
 # -h: store the files the symlinks point at, not the links.
-verify_fail() {
-    rm -f -- "$OUT"
-    fail "$*"
-}
-if ! (umask 077 && tar -czhf "$OUT" -C "$REPO_DIR" "${ITEMS[@]}"); then
-    verify_fail "tar could not write $OUT"
+if ! (umask 077 && tar -czhf "$TMP" -C "$REPO_DIR" "${ITEMS[@]}"); then
+    fail "tar could not write $TMP"
 fi
-chmod 600 "$OUT"
+chmod 600 "$TMP"
 
 # Verify what was written, not what was asked for. The listing format is
-# pinned (C locale, numeric owner) so the fields are: mode owner/group
-# size date time name (a symlink adds "-> target" after the name).
-if ! listing=$(LC_ALL=C tar -tvzf "$OUT" --numeric-owner); then
-    verify_fail "could not list $OUT"
+# pinned (C locale, numeric owner; GNU tar) so the fields are: mode
+# owner/group size date time name (a symlink adds "-> target" after the
+# name). This is a structural check -- each item is in the archive once,
+# as a regular file with bytes in it. It does not parse the JSON or test
+# that the token still works.
+if ! listing=$(LC_ALL=C tar -tvzf "$TMP" --numeric-owner); then
+    fail "could not list $TMP"
 fi
 for item in "${ITEMS[@]}"; do
     lines=$(printf '%s\n' "$listing" | awk -v n="$item" '$6 == n')
     count=$(printf '%s' "$lines" | grep -c '' || true)
-    [[ "$count" -eq 1 ]] || verify_fail "$item appears $count times in archive"
+    [[ "$count" -eq 1 ]] || fail "$item appears $count times in archive"
     read -r mode _ size _ <<<"$lines"
-    [[ "${mode:0:1}" == "-" ]] || verify_fail "$item not a regular file in archive (mode $mode)"
-    [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || verify_fail "$item empty in archive (size $size)"
+    [[ "${mode:0:1}" == "-" ]] || fail "$item not a regular file in archive (mode $mode)"
+    [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || fail "$item empty in archive (size $size)"
 done
+
+# ln, not mv: it refuses an existing destination instead of replacing it.
+ln -- "$TMP" "$OUT" || fail "could not publish $OUT"
+rm -f -- "$TMP"
 
 find "$BACKUP_DIR" -maxdepth 1 -name 'prismind-state-*.tar.gz' -mtime +"$RETENTION_DAYS" -delete
 
