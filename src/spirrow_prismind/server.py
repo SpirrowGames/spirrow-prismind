@@ -7,7 +7,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import Any, Optional
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -42,8 +42,6 @@ from .tools import (
 )
 from .call_auth import (
     LEGACY_CONSUMES_USER,
-    LEGACY_REQUIRES_USER,
-    LEGACY_SELECTS_USER,
     LEGACY_IGNORES_USER,
     LEGACY_USER,
     MODE_LEGACY,
@@ -62,7 +60,7 @@ from .integrations.memory_client import (
     EmbodimentValueError,
     validate_embodiment,
 )
-from .tools.session_tools import SessionPartitionError, validate_explicit_user
+from .tools.session_tools import SessionPartitionError
 from .principal_socket import (
     PRINCIPAL_META_KEY,
     PRINCIPAL_SOCKET_DIR,
@@ -117,24 +115,7 @@ def principal_call_auth(meta: Any) -> CallAuth:
     return CallAuth.uds(extra.get(PRINCIPAL_META_KEY))
 
 
-class UserSelection(NamedTuple):
-    """What ``_effective_user`` decided for one ``user_scoped`` call.
-
-    ``user`` is the user the handler acts for (``None``: the handler's
-    default). ``require_user`` and ``user_from_caller`` are set only on the
-    legacy network app for the four F1 session tools
-    (T-prismind-forward-caller-user, PR #49): ``require_user`` is the
-    caller's ``user`` that a session write checks but never selects, and
-    ``user_from_caller`` tells ``SessionTools.start_session`` that ``user``
-    came from an MCP caller.
-    """
-
-    user: Optional[str]
-    require_user: Optional[str] = None
-    user_from_caller: bool = False
-
-
-def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
+def _effective_user(tool: str, args: dict, auth: CallAuth) -> Optional[str]:
     """The user a ``user_scoped`` call acts for. The only reader of ``args["user"]``.
 
     That this is the only reader is pinned by
@@ -160,17 +141,7 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
     On the network app (``unauthenticated-legacy``) the tool's frozen base
     behaviour applies (``LEGACY_USER``): the caller's ``user`` is passed on,
     or ``None`` so the handler's default applies. Pinned against the base
-    revision by ``tests/test_legacy_user_frozen.py``. The four F1 session
-    tools follow F1's rules there instead (the follow-up thread's "base with
-    #49" rule, msg-524): ``start_session`` reads the partition of the
-    caller's ``user`` (``LEGACY_SELECTS_USER``), and the three session
-    writes keep the default partition and refuse a ``user`` that differs
-    from it (``LEGACY_REQUIRES_USER``). An explicit JSON ``null`` raises
-    ``SessionPartitionError`` for both. Pinned by
-    ``tests/test_session_forward_user.py`` (legacy CallAuth throughout).
-    With a principal, F1 does not apply: those four tools follow the
-    uniform rule above like every other ``user_scoped`` tool. Pinned by
-    ``tests/test_session_forward_user.py::TestPrincipalPathsIgnoreF1``.
+    revision by ``tests/test_legacy_user_frozen.py``.
 
     A legacy ``delete_knowledge`` (the one deliberate exception to the
     ``LEGACY_USER`` freeze) writes one WARNING record, ``delete_knowledge.unauthenticated-legacy``,
@@ -187,24 +158,9 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
                 args.get("knowledge_id"),
             )
         if kind == LEGACY_CONSUMES_USER:
-            return UserSelection(args.get("user"))
+            return args.get("user")
         if kind == LEGACY_IGNORES_USER:
-            return UserSelection(None)
-        if kind in (LEGACY_SELECTS_USER, LEGACY_REQUIRES_USER):
-            # F1 tells omission from JSON null: a missing field is None (the
-            # server resolves the user as before); an explicit null is
-            # refused, not collapsed into omission. Any other value is passed
-            # as sent and validated by the session tools before any store
-            # access (validate_explicit_user). Pinned by
-            # tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser.
-            explicit = None
-            if "user" in args:
-                explicit = args["user"]
-                if explicit is None:
-                    validate_explicit_user(None)  # always raises
-            if kind == LEGACY_SELECTS_USER:
-                return UserSelection(explicit, user_from_caller=True)
-            return UserSelection(None, require_user=explicit)
+            return None
         raise UserAuthError(
             "principal_required", f"{tool} has no legacy behaviour recorded"
         )
@@ -219,7 +175,7 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
         )
 
     if args.get("user") is None:
-        return UserSelection(auth.principal)
+        return auth.principal
     value = args["user"]
     if not isinstance(value, str) or not value.strip():
         raise UserAuthError(
@@ -230,7 +186,7 @@ def _effective_user(tool: str, args: dict, auth: CallAuth) -> UserSelection:
             "user_mismatch",
             f"user {value!r} is not the caller this call is authenticated as",
         )
-    return UserSelection(auth.principal)
+    return auth.principal
 
 
 def _with_partition(result: Any, response: dict) -> dict:
@@ -373,10 +329,6 @@ TOOLS, TOOL_USER_SCOPE = build_inventory([
                     "type": ["string", "null"],
                     "enum": [*EMBODIMENT_VALUES, None],
                     "description": "Self-declared runtime form (ADR-2026-05-29-12). Optional; validated but not recorded by start_session.",
-                },
-                "user": {
-                    "type": "string",
-                    "description": "On the network app without a principal: user partition to read (omit for the server default); affects this call only and is not remembered for later save/end/progress calls, which always write under the server-resolved user; must be a non-empty string that is not whitespace only and does not contain ':'. With a principal (stdio, principal socket): must name the principal or is refused with user_mismatch.",
                 },
             },
         },
@@ -2253,15 +2205,12 @@ class PrismindServer:
         ``user_scoped`` tool gets its user from ``_effective_user`` -- or is
         refused there -- before any store access.
         """
-        selection = UserSelection(None)
+        user: Optional[str] = None
         if TOOL_USER_SCOPE.get(name) == USER_SCOPED:
             try:
-                selection = _effective_user(name, args, auth)
+                user = _effective_user(name, args, auth)
             except UserAuthError as e:
                 return e.response()
-            except SessionPartitionError as e:
-                return _partition_error_response(e)
-        user = selection.user
 
         # Setup tools - always available (before full initialization)
         if name == "get_setup_status":
@@ -2455,7 +2404,6 @@ class PrismindServer:
                     user=user,
                     author=args.get("author"),
                     thread=args.get("thread"),
-                    user_from_caller=selection.user_from_caller,
                 )
             except (SessionPartitionError, PartitionNotFoundError) as e:
                 return _partition_error_response(e)
@@ -2488,7 +2436,6 @@ class PrismindServer:
         elif name == "end_session":
             try:
                 result = self._session_tools.end_session(
-                    require_user=selection.require_user,
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
@@ -2513,7 +2460,6 @@ class PrismindServer:
         elif name == "save_session":
             try:
                 result = self._session_tools.save_session(
-                    require_user=selection.require_user,
                     summary=args.get("summary"),
                     next_action=args.get("next_action"),
                     blockers=args.get("blockers"),
@@ -2539,7 +2485,6 @@ class PrismindServer:
         elif name == "update_session_progress":
             try:
                 result = self._session_tools.update_progress(
-                    require_user=selection.require_user,
                     current_phase=args.get("current_phase"),
                     current_task=args.get("current_task"),
                     completed_task=args.get("completed_task"),
