@@ -21,8 +21,9 @@
 # - Nothing is ever deleted by age: retention is a separate decision.
 # - The password file holds one line ending in a newline; it is opened
 #   without following symlinks and checked on the opened descriptor.
-# - BACKUP_PG_PINNED is internal (set by the directory-pinning pass); do
-#   not set it yourself.
+# - There is no re-entry flag: every run opens and validates <backup-dir>
+#   before the body runs (tests/test_backup_pg_script.py::
+#   test_inherited_pinned_flag_does_not_skip_selection).
 # - Needs GNU coreutils (stat -c, mv -T) and python3 on the host.
 set -euo pipefail
 umask 077
@@ -42,16 +43,18 @@ fail() { echo "backup_pg: $*" >&2; exit 1; }
 case "$PWFILE" in /*) ;; *) fail "password file must be an absolute path" ;; esac
 case "$DIR" in */) fail "backup dir must be given without a trailing slash: $DIR" ;; esac
 
-# Pin the directory. The first pass hands DIR to a helper that opens it with
+# Pin the directory, then run the body there. The helper opens DIR with
 # O_DIRECTORY|O_NOFOLLOW (a symlink as the final component is refused at
 # open, not by a separate check), validates the opened descriptor (fstat:
-# a directory, owned by us, mode 0700), fchdir()s to it and re-executes
-# this script. From then on every path is relative to that inode, and a
-# 0700 directory we own cannot have its entries swapped by anyone else
-# (root aside).
-if [ "${BACKUP_PG_PINNED:-}" != 1 ]; then
-  SELF="$(readlink -f -- "$0")"
-  exec python3 -c '
+# a directory, owned by us, mode 0700), fchdir()s to it and only then
+# executes the body (everything below the __BODY__ marker of this file,
+# read once here) with "bash -c". Every run goes through this helper: there
+# is no flag or argument that skips it. From then on every path is relative
+# to that inode, and a 0700 directory we own cannot have its entries
+# swapped by anyone else (root aside).
+BODY="$(sed -n '/^# __BODY__$/,$p' -- "$0")"
+[ -n "$BODY" ] || fail "cannot read the backup body from $0"
+exec python3 -c '
 import os, stat, sys
 d = sys.argv[1]
 try:
@@ -67,13 +70,15 @@ if stat.S_IMODE(st.st_mode) != 0o700:
     sys.exit("backup_pg: backup dir must have mode 0700: %s" % d)
 os.fchdir(fd)
 os.close(fd)
-os.environ["BACKUP_PG_PINNED"] = "1"
-os.execvp("bash", ["bash"] + sys.argv[2:])
-' "$DIR" "$SELF" "$@"
-fi
-# Pinned pass: the cwd is the validated directory; check "." once more.
-[ "$(stat -c %u .)" = "$(id -u)" ] || fail "backup dir must be owned by $(id -un): $DIR"
-[ "$(stat -c %a .)" = "700" ] || fail "backup dir must have mode 0700: $DIR"
+os.execvp("bash", ["bash", "-c", sys.argv[2], "backup_pg"] + sys.argv[3:])
+' "$DIR" "$BODY" "$DIR" "$PWFILE" "$CONTAINER" "$DB" "$DBUSER"
+
+# __BODY__
+# Runs in the pinned directory with $1..$5 = DIR PWFILE CONTAINER DB DBUSER.
+set -euo pipefail
+umask 077
+DIR="$1"; PWFILE="$2"; CONTAINER="$3"; DB="$4"; DBUSER="$5"
+fail() { echo "backup_pg: $*" >&2; exit 1; }
 
 # The password is read by a helper that opens the file with O_NOFOLLOW and
 # O_NONBLOCK and checks the opened descriptor (fstat): regular file, owned

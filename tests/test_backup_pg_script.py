@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.pg_password_cases import MALFORMED_PASSWORD_FILES
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "backup_pg.sh"
 pytestmark = pytest.mark.skipif(
     os.name != "posix" or shutil.which("bash") is None, reason="POSIX shell script"
@@ -149,26 +151,33 @@ def test_trailing_slash_dir_is_refused(tmp_path):
     assert list(out.iterdir()) == []
 
 
-def test_pinned_flag_from_the_caller_still_checks_the_cwd(tmp_path):
+@pytest.mark.parametrize("requested", ["missing", "other"])
+def test_inherited_pinned_flag_does_not_skip_selection(tmp_path, requested):
+    # A caller-set BACKUP_PG_PINNED (the old re-entry flag) and a cwd that
+    # would pass every check (ours, 0700) must not stand in for the
+    # requested directory: the dump lands in the requested dir, or nowhere.
     out, pw, log, env = _setup(tmp_path)
-    open_dir = tmp_path / "open"
-    open_dir.mkdir()
-    open_dir.chmod(0o755)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    cwd.chmod(0o700)
     env["BACKUP_PG_PINNED"] = "1"
-    r = subprocess.run(["bash", str(SCRIPT), str(out), str(pw)], env=env,
-                       capture_output=True, text=True, cwd=open_dir)
-    assert r.returncode == 1
-    assert not (log / "args").exists()
+    target = tmp_path / "nope" if requested == "missing" else out
+    r = subprocess.run(["bash", str(SCRIPT), str(target), str(pw)], env=env,
+                       capture_output=True, text=True, cwd=cwd)
+    assert list(cwd.iterdir()) == []
+    if requested == "missing":
+        assert r.returncode == 1
+        assert not (log / "args").exists()
+    else:
+        assert r.returncode == 0, r.stderr
+        assert len(list(out.iterdir())) == 1
 
 
 # The same malformed password files the backend refuses
-# (tests/test_postgres_backend.py::TestPasswordFile::test_bad_format_is_refused),
-# plus one longer than a single 64 KiB read.
-@pytest.mark.parametrize("content", [
-    b"s3cret", b"\n", b"", b"a\nb\n", b"s3cret\r\n", b"\xff\n",
-    b"a" * 65535 + b"\nsecond-line\n",
-], ids=["no-newline", "empty-line", "empty", "two-lines", "crlf", "not-utf8",
-        "second-line-after-64k"])
+# (tests/test_postgres_backend.py::TestPasswordFile::test_bad_format_is_refused):
+# one shared list, tests/pg_password_cases.py.
+@pytest.mark.parametrize("content", list(MALFORMED_PASSWORD_FILES.values()),
+                         ids=list(MALFORMED_PASSWORD_FILES))
 def test_malformed_password_file_is_refused(tmp_path, content):
     out, pw, log, env = _setup(tmp_path)
     pw.write_bytes(content)

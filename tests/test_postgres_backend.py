@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.pg_password_cases import MALFORMED_PASSWORD_FILES
+
 from spirrow_prismind.config import Config
 from spirrow_prismind.integrations.memory_client import (
     MemoryBackendError,
@@ -52,10 +54,8 @@ class TestPasswordFile:
 
     @pytest.mark.parametrize(
         "content",
-        [b"s3cret", b"\n", b"", b"a\nb\n", b"s3cret\r\n", b"\xff\n",
-         b"a" * 65535 + b"\nsecond-line\n"],
-        ids=["no-newline", "empty-line", "empty", "two-lines", "crlf", "not-utf8",
-             "second-line-after-64k"],
+        list(MALFORMED_PASSWORD_FILES.values()),
+        ids=list(MALFORMED_PASSWORD_FILES),
     )
     def test_bad_format_is_refused(self, tmp_path, content):
         with pytest.raises(PgPasswordFileError) as e:
@@ -302,10 +302,35 @@ class TestCopyScriptOffline:
             assert secret not in out
 
 
-# Every key the migration tests may create. Teardown deletes only these,
-# never "whatever is in the table", so rows another writer added to a
-# shared database survive.
-OWNED_KEYS = set(SAMPLE) | {"pre-existing", "nul"}
+def _unique_sample(tag: str) -> dict:
+    """SAMPLE with every key made unique to one test (``tag`` is a fresh
+    uuid), keeping the identity / session / thread_session prefixes the
+    copy script counts by."""
+    return {
+        f"prismind:identity:{tag}:alice": SAMPLE["prismind:identity:u:alice"],
+        f"prismind:session:{tag}:p": SAMPLE["prismind:session:u:p"],
+        f"prismind:thread_session:{tag}:t": SAMPLE["prismind:thread_session:a:t"],
+        f"test:{tag}:other": SAMPLE["other"],
+    }
+
+
+class _Migration:
+    """One migration test's data. Every key it can create carries the
+    test's own uuid, and teardown deletes only those keys, so a row any
+    other writer put in a shared database (whatever its name, including
+    the fixed SAMPLE names) is never touched."""
+
+    def __init__(self, backend):
+        self.tag = uuid.uuid4().hex
+        self.backend = backend
+        self.sample = _unique_sample(self.tag)
+        self.pre_existing = f"test:{self.tag}:pre-existing"
+        self.nul = f"test:{self.tag}:nul"
+        self.identity_key = f"prismind:identity:{self.tag}:alice"
+        self.session_key = f"prismind:session:{self.tag}:p"
+
+    def owned(self):
+        return set(self.sample) | {self.pre_existing, self.nul}
 
 
 @pytest.fixture
@@ -313,8 +338,9 @@ def empty_table(pg_settings):
     b = PostgresMemoryBackend(pg_settings)
     if b.count_keys():
         pytest.skip("memory_kv is not empty in the test database")
-    yield b
-    for k in OWNED_KEYS:
+    m = _Migration(b)
+    yield m
+    for k in m.owned():
         b.delete(k)
     b.close()
 
@@ -328,37 +354,47 @@ class TestCopyToPostgres:
         )
 
     def test_copies_and_verifies(self, tmp_path, pg_settings, empty_table, capsys):
-        assert self._run(tmp_path, pg_settings, SAMPLE) == 0
-        assert set(SAMPLE) <= set(empty_table.list_keys())
-        e = empty_table.get("prismind:identity:u:alice")
+        m = empty_table
+        assert self._run(tmp_path, pg_settings, m.sample) == 0
+        assert set(m.sample) <= set(m.backend.list_keys())
+        e = m.backend.get(m.identity_key)
         assert e.value == {"identity_name": "alice", "n": 1.0}
         assert e.created_at.startswith("2026-01-02")
-        assert empty_table.get("prismind:session:u:p").value is None
+        assert m.backend.get(m.session_key).value is None
         out = capsys.readouterr().out
         assert "alice" not in out and "result=copied-and-verified" in out
 
     def test_non_empty_table_is_left_alone(self, tmp_path, pg_settings, empty_table):
-        empty_table.set("pre-existing", 1)
-        assert self._run(tmp_path, pg_settings, SAMPLE) == 2
-        assert empty_table.list_keys() == ["pre-existing"]
+        m = empty_table
+        m.backend.set(m.pre_existing, 1)
+        assert self._run(tmp_path, pg_settings, m.sample) == 2
+        assert m.backend.list_keys() == [m.pre_existing]
 
     def test_mismatch_rolls_back_and_can_be_rerun(
         self, tmp_path, pg_settings, empty_table, monkeypatch
     ):
+        m = empty_table
         real = copy_script.read_back
         monkeypatch.setattr(
             copy_script, "read_back",
-            lambda cur: {**real(cur), "other": "tampered"},
+            lambda cur: {**real(cur), f"test:{m.tag}:other": "tampered"},
         )
-        assert self._run(tmp_path, pg_settings, SAMPLE) == 1
-        assert empty_table.list_keys() == []
+        assert self._run(tmp_path, pg_settings, m.sample) == 1
+        assert m.backend.list_keys() == []
         monkeypatch.setattr(copy_script, "read_back", real)
-        assert self._run(tmp_path, pg_settings, SAMPLE) == 0
+        assert self._run(tmp_path, pg_settings, m.sample) == 0
 
     def test_value_jsonb_cannot_hold_rolls_back(self, tmp_path, pg_settings, empty_table):
-        bad = {**SAMPLE, "nul": {"value": "a\u0000b"}}
+        m = empty_table
+        bad = {**m.sample, m.nul: {"value": "a\u0000b"}}
         assert self._run(tmp_path, pg_settings, bad) == 1
-        assert empty_table.list_keys() == []
+        assert m.backend.list_keys() == []
+
+    def test_teardown_owns_only_this_tests_keys(self, empty_table):
+        # The fixed SAMPLE names (which another writer may legitimately
+        # use) are never in the cleanup set.
+        assert not (empty_table.owned() & set(SAMPLE))
+        assert all(empty_table.tag in k for k in empty_table.owned())
 
 
 class TestSetupDiagnostics:
