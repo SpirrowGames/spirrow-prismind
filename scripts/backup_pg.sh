@@ -21,6 +21,8 @@
 # - Nothing is ever deleted by age: retention is a separate decision.
 # - The password file holds one line ending in a newline; it is opened
 #   without following symlinks and checked on the opened descriptor.
+# - BACKUP_PG_PINNED is internal (set by the directory-pinning pass); do
+#   not set it yourself.
 # - Needs GNU coreutils (stat -c, mv -T) and python3 on the host.
 set -euo pipefail
 umask 077
@@ -38,11 +40,38 @@ DBUSER="${5:-prismind_app}"
 fail() { echo "backup_pg: $*" >&2; exit 1; }
 
 case "$PWFILE" in /*) ;; *) fail "password file must be an absolute path" ;; esac
-[ -d "$DIR" ] && [ ! -L "$DIR" ] || fail "backup dir must be a directory, not a symlink: $DIR"
-# Pin the directory: after cd every path below is relative to the inode we
-# entered, and that inode (".") is what gets checked. A 0700 directory we
-# own cannot have its entries swapped by anyone else (root aside).
-cd -P -- "$DIR" || fail "cannot enter backup dir: $DIR"
+case "$DIR" in */) fail "backup dir must be given without a trailing slash: $DIR" ;; esac
+
+# Pin the directory. The first pass hands DIR to a helper that opens it with
+# O_DIRECTORY|O_NOFOLLOW (a symlink as the final component is refused at
+# open, not by a separate check), validates the opened descriptor (fstat:
+# a directory, owned by us, mode 0700), fchdir()s to it and re-executes
+# this script. From then on every path is relative to that inode, and a
+# 0700 directory we own cannot have its entries swapped by anyone else
+# (root aside).
+if [ "${BACKUP_PG_PINNED:-}" != 1 ]; then
+  SELF="$(readlink -f -- "$0")"
+  exec python3 -c '
+import os, stat, sys
+d = sys.argv[1]
+try:
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError as e:
+    sys.exit("backup_pg: backup dir must be a directory, not a symlink: %s (%s)" % (d, type(e).__name__))
+st = os.fstat(fd)
+if not stat.S_ISDIR(st.st_mode):
+    sys.exit("backup_pg: backup dir must be a directory: %s" % d)
+if st.st_uid != os.geteuid():
+    sys.exit("backup_pg: backup dir must be owned by the user running the backup: %s" % d)
+if stat.S_IMODE(st.st_mode) != 0o700:
+    sys.exit("backup_pg: backup dir must have mode 0700: %s" % d)
+os.fchdir(fd)
+os.close(fd)
+os.environ["BACKUP_PG_PINNED"] = "1"
+os.execvp("bash", ["bash"] + sys.argv[2:])
+' "$DIR" "$SELF" "$@"
+fi
+# Pinned pass: the cwd is the validated directory; check "." once more.
 [ "$(stat -c %u .)" = "$(id -u)" ] || fail "backup dir must be owned by $(id -un): $DIR"
 [ "$(stat -c %a .)" = "700" ] || fail "backup dir must have mode 0700: $DIR"
 
@@ -65,8 +94,18 @@ if st.st_uid != os.geteuid():
     sys.exit("password file must be owned by the service user")
 if stat.S_IMODE(st.st_mode) & ~0o600:
     sys.exit("password file must have mode 0600")
-data = os.read(fd, 65536)
+chunks = []
+while True:  # read through EOF, as the backend does
+    chunk = os.read(fd, 65536)
+    if not chunk:
+        break
+    chunks.append(chunk)
 os.close(fd)
+data = b"".join(chunks)
+try:
+    data.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit("password file is not UTF-8")
 if not data.endswith(b"\n") or b"\n" in data[:-1] or b"\r" in data or len(data) < 2:
     sys.exit("password file must be one non-empty line ending in a newline")
 sys.stdout.buffer.write(data)

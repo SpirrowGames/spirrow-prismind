@@ -135,3 +135,51 @@ def test_nothing_is_deleted_by_age(tmp_path):
     os.utime(old, (0, 0))
     assert _run(out, pw, env).returncode == 0
     assert old.exists()
+
+
+def test_trailing_slash_dir_is_refused(tmp_path):
+    out, pw, log, env = _setup(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(out)
+    for given in (f"{link}/", f"{out}/"):
+        r = subprocess.run(["bash", str(SCRIPT), given, str(pw)], env=env,
+                           capture_output=True, text=True)
+        assert r.returncode == 1
+    assert not (log / "args").exists()
+    assert list(out.iterdir()) == []
+
+
+def test_pinned_flag_from_the_caller_still_checks_the_cwd(tmp_path):
+    out, pw, log, env = _setup(tmp_path)
+    open_dir = tmp_path / "open"
+    open_dir.mkdir()
+    open_dir.chmod(0o755)
+    env["BACKUP_PG_PINNED"] = "1"
+    r = subprocess.run(["bash", str(SCRIPT), str(out), str(pw)], env=env,
+                       capture_output=True, text=True, cwd=open_dir)
+    assert r.returncode == 1
+    assert not (log / "args").exists()
+
+
+# The same malformed password files the backend refuses
+# (tests/test_postgres_backend.py::TestPasswordFile::test_bad_format_is_refused),
+# plus one longer than a single 64 KiB read.
+@pytest.mark.parametrize("content", [
+    b"s3cret", b"\n", b"", b"a\nb\n", b"s3cret\r\n", b"\xff\n",
+    b"a" * 65535 + b"\nsecond-line\n",
+], ids=["no-newline", "empty-line", "empty", "two-lines", "crlf", "not-utf8",
+        "second-line-after-64k"])
+def test_malformed_password_file_is_refused(tmp_path, content):
+    out, pw, log, env = _setup(tmp_path)
+    pw.write_bytes(content)
+    r = _run(out, pw, env)
+    assert r.returncode == 1
+    assert not (log / "args").exists()
+    assert list(out.iterdir()) == []
+
+
+def test_long_single_line_password_is_read_whole(tmp_path):
+    out, pw, log, env = _setup(tmp_path)
+    pw.write_bytes(b"p" * 70000 + b"\n")
+    assert _run(out, pw, env).returncode == 0
+    assert (log / "stdin").read_bytes() == b"p" * 70000 + b"\n"

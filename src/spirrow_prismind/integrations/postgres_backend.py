@@ -69,8 +69,12 @@ def pg_settings_from_services(services: dict) -> PgSettings:
 
     The one parser shared by the server (``Config.memory_pg_settings``) and
     the setup diagnostics. An absent key (or ``None``) takes the default
-    from :data:`PG_DEFAULTS`; an explicitly empty or wrongly typed value
-    raises :class:`PgSettingsError` instead of falling back
+    from :data:`PG_DEFAULTS`; an explicitly empty or wrongly typed host,
+    port, db or user raises :class:`PgSettingsError` instead of falling
+    back. ``memory_pg_password_file`` is only type-checked here (a string,
+    possibly empty): its absolute-path and file checks are deferred to
+    ``Config.validate`` and :func:`read_password_file`, which every
+    connection path goes through
     (``tests/test_postgres_backend.py::TestSettingsParser``).
     """
 

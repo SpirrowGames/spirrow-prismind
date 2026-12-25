@@ -51,7 +51,11 @@ class TestPasswordFile:
         assert read_password_file(str(_pw_file(tmp_path))) == "s3cret"
 
     @pytest.mark.parametrize(
-        "content", [b"s3cret", b"\n", b"", b"a\nb\n", b"s3cret\r\n", b"\xff\n"]
+        "content",
+        [b"s3cret", b"\n", b"", b"a\nb\n", b"s3cret\r\n", b"\xff\n",
+         b"a" * 65535 + b"\nsecond-line\n"],
+        ids=["no-newline", "empty-line", "empty", "two-lines", "crlf", "not-utf8",
+             "second-line-after-64k"],
     )
     def test_bad_format_is_refused(self, tmp_path, content):
         with pytest.raises(PgPasswordFileError) as e:
@@ -298,13 +302,19 @@ class TestCopyScriptOffline:
             assert secret not in out
 
 
+# Every key the migration tests may create. Teardown deletes only these,
+# never "whatever is in the table", so rows another writer added to a
+# shared database survive.
+OWNED_KEYS = set(SAMPLE) | {"pre-existing", "nul"}
+
+
 @pytest.fixture
 def empty_table(pg_settings):
     b = PostgresMemoryBackend(pg_settings)
-    if b.list_keys():
+    if b.count_keys():
         pytest.skip("memory_kv is not empty in the test database")
     yield b
-    for k in b.list_keys():
+    for k in OWNED_KEYS:
         b.delete(k)
     b.close()
 
@@ -319,7 +329,7 @@ class TestCopyToPostgres:
 
     def test_copies_and_verifies(self, tmp_path, pg_settings, empty_table, capsys):
         assert self._run(tmp_path, pg_settings, SAMPLE) == 0
-        assert empty_table.list_keys() == sorted(SAMPLE)
+        assert set(SAMPLE) <= set(empty_table.list_keys())
         e = empty_table.get("prismind:identity:u:alice")
         assert e.value == {"identity_name": "alice", "n": 1.0}
         assert e.created_at.startswith("2026-01-02")

@@ -28,8 +28,10 @@ and the outcome.
 
 Exit status: 0 copied and verified, 1 failed before COMMIT was sent
 (nothing written), 2 the target table is not empty (nothing written),
-3 COMMIT was sent but its outcome is unknown (inspect the target before
-running again; the empty-table check makes a blind re-run exit 2).
+3 COMMIT was sent but its outcome is unknown. Inspect the target before
+running again: a re-run exits 2 only if the target has rows; if the
+transaction was in fact discarded (or the source was empty) the target is
+empty and a re-run performs the copy again.
 
     python scripts/memory_copy_to_pg.py --from-file /abs/store.json --config /abs/config.toml
 """
