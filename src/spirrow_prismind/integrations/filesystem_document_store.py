@@ -1034,6 +1034,7 @@ class FilesystemDocumentStore(DocumentStore):
         content: Any = wu.MISSING,
         sources_upsert: Any = wu.MISSING,
         expect_no_prior_producer_write: Any = wu.MISSING,
+        producer: Any = wu.MISSING,
         now: Optional[Any] = None,
     ) -> WikiUpdateResult:
         """Decisions 2-6 of ``update_wiki_page``, in one write under the lock.
@@ -1076,6 +1077,7 @@ class FilesystemDocumentStore(DocumentStore):
             content=content,
             sources_upsert=sources_upsert,
             expect_no_prior_producer_write=expect_no_prior_producer_write,
+            producer=producer,
         )
         self._require_yaml_round_trip(idempotency_key, sources_upsert)
         # An injected ``now`` is checked and converted to UTC before any

@@ -303,6 +303,7 @@ class DocumentStore(ABC):
         content: Any,
         sources_upsert: Any,
         expect_no_prior_producer_write: Any,
+        producer: Any = None,
     ) -> WikiUpdateResult:
         """Decisions 2-6 of ``update_wiki_page`` in one atomic write.
 

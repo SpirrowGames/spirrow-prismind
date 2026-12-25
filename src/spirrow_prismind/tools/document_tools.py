@@ -612,26 +612,31 @@ class DocumentTools:
         *,
         auth: Optional[CallAuth] = None,
     ) -> dict[str, Any]:
-        """``update_wiki_page`` (PR-A: not registered on any transport).
+        """``update_wiki_page`` (PR-B: published, thread
+        T-prismind-idempotent-atomic-update msg-1103).
 
-        Decision 1 is authorisation, before anything else: a caller that
-        :func:`~..call_auth.is_producer` does not accept gets
-        ``{"success": False, "status": "unauthorized"}`` and nothing more --
-        no input check, no store call, no idempotency verdict (msg-867).
-        :func:`is_producer` accepts nobody yet, so every call ends there
-        (pinned by ``tests/test_wiki_update.py::TestUnauthorized``).
+        Decision 1 is authorisation, before anything else: unless
+        ``arguments["producer"]`` is exactly
+        :data:`~..call_auth.PRODUCER_ID` (:func:`~..call_auth.is_producer`),
+        the answer is ``{"success": False, "status": "unauthorized"}`` and
+        nothing more -- no input check, no store call, no idempotency
+        verdict (msg-867; pinned by
+        ``tests/test_wiki_update.py::TestUnauthorized`` and, through the MCP
+        transport, ``tests/test_wiki_update.py::TestPublished``). ``auth``
+        is not read: the producer is self-declared (msg-1099, msg-1103).
         Decisions 2-6 are the store's
-        (:meth:`DocumentStore.apply_wiki_update`). An argument that was not
-        sent is passed on as not sent, so ``content`` absent and
-        ``content: null`` stay different.
+        (:meth:`DocumentStore.apply_wiki_update`); ``producer`` is passed on
+        with the other arguments, so it is part of the fingerprint. An
+        argument that was not sent is passed on as not sent, so ``content``
+        absent and ``content: null`` stay different.
         """
-        if not is_producer(auth):
+        if not is_producer(arguments.get("producer")):
             return {"success": False, "status": "unauthorized"}
         args = {
             name: arguments[name] if name in arguments else wu.MISSING
             for name in (
                 "doc_id", "expected_revision", "idempotency_key", "content",
-                "sources_upsert", "expect_no_prior_producer_write",
+                "sources_upsert", "expect_no_prior_producer_write", "producer",
             )
         }
         doc_id = args.pop("doc_id")
