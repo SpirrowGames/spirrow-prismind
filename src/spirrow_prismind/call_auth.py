@@ -153,11 +153,6 @@ def _usable(value: object) -> bool:
 # Legacy behaviour, frozen per tool from d3688d5 (design r4 B13, r8 A14 table).
 LEGACY_CONSUMES_USER = "consumes_user"  # base passes the caller's ``user`` on
 LEGACY_IGNORES_USER = "ignores_user"  # base never reads ``user``: the default applies
-# F1 (T-prismind-forward-caller-user, PR #49), merged on top of this table.
-# The follow-up's "base with #49" rule (its msg-524, Obj-4-1) copies F1's
-# selection and refusal rules unchanged into the legacy column:
-LEGACY_SELECTS_USER = "selects_user"  # start_session: the caller's ``user`` selects the partition read
-LEGACY_REQUIRES_USER = "requires_user"  # session writes: ``user`` is checked, never selects
 
 #: Every ``user_scoped`` tool has exactly one entry
 #: (tests/test_call_auth.py::TestClassificationCoverage::test_legacy_table_covers_every_user_scoped_tool).
@@ -172,12 +167,10 @@ LEGACY_USER: dict[str, str] = {
     "get_task": LEGACY_CONSUMES_USER,
     "delete_task": LEGACY_CONSUMES_USER,
     "update_task": LEGACY_CONSUMES_USER,
-    # d3688d5 ignored ``user`` on these four; F1 (#49) changed them, and the
-    # follow-up's "base with #49" rule (msg-524) keeps F1's rules here.
-    "start_session": LEGACY_SELECTS_USER,
-    "end_session": LEGACY_REQUIRES_USER,
-    "save_session": LEGACY_REQUIRES_USER,
-    "update_session_progress": LEGACY_REQUIRES_USER,
+    "start_session": LEGACY_IGNORES_USER,
+    "end_session": LEGACY_IGNORES_USER,
+    "save_session": LEGACY_IGNORES_USER,
+    "update_session_progress": LEGACY_IGNORES_USER,
     "list_context_authors": LEGACY_IGNORES_USER,
     # Deliberate exception to the d3688d5 freeze: delete_knowledge failed on
     # every MCP call there (its dispatch branch named an undefined ``user``),
@@ -205,18 +198,29 @@ class UserAuthError(Exception):
         return {"success": False, "error": self.code, "message": self.message}
 
 
-def is_producer(auth: Optional["CallAuth"]) -> bool:
-    """Decision 1 of ``update_wiki_page``: is this call the Magickit producer?
+#: The one producer name ``update_wiki_page`` accepts (thread
+#: T-prismind-idempotent-atomic-update msg-1103, go msg-1104 / msg-1125).
+#: It is shared with P3 (spirrow-magickit/T-llm-wiki-ingest-and-query).
+PRODUCER_ID = "magickit-wiki-ingest"
 
-    Always ``False`` for now, so the operation is refused with
-    ``unauthorized`` before any input check or store access. Prismind cannot
-    yet tell a call the authenticated Magickit service makes as the producer
-    from one it relays for a normal request: ``CallAuth`` carries no such
-    distinction, and a missing ``principal`` is not evidence of the producer
-    (thread T-prismind-idempotent-atomic-update msg-869 §0, msg-871 R8). A
-    call that cannot be classified is refused. PR-B replaces this once the
-    session-user thread supplies that distinction; until then
-    ``update_wiki_page`` is in no transport's tool list either. Pinned by
-    tests/test_wiki_update.py::TestUnauthorized::test_refused_without_store_access.
+
+def is_producer(producer: Any) -> bool:
+    """Decision 1 of ``update_wiki_page``: did the call declare the producer?
+
+    ``True`` only when ``producer`` is exactly :data:`PRODUCER_ID`: the same
+    type and the same characters. Another name, another case, surrounding
+    or only whitespace, an empty string, a missing key (``MISSING`` or
+    ``None``) and a non-string are all ``False``, and the tool then answers
+    ``unauthorized`` before any input check or store access (pinned by
+    tests/test_wiki_update.py::TestUnauthorized::test_only_the_exact_id_is_a_producer
+    and ::test_refused_without_store_access).
+
+    This is a self-declaration, like ``author``: it does not prove who the
+    caller is. Its purpose is to let through only calls that name
+    themselves the Magickit producer and to refuse use under any other
+    name. R8 (msg-871, "distinguish by something the caller cannot
+    control") was withdrawn by the ruling msg-1099 (Takahito 2026-12-25,
+    no protection against impersonation); the limit to the Magickit
+    producer is msg-867's.
     """
-    return False
+    return type(producer) is str and producer == PRODUCER_ID

@@ -215,6 +215,7 @@ def validate_request(
     content: Any = MISSING,
     sources_upsert: Any = MISSING,
     expect_no_prior_producer_write: Any = MISSING,
+    producer: Any = MISSING,
 ) -> str:
     """Decision step 2. Raises :class:`WikiUpdateInputError`.
 
@@ -280,7 +281,7 @@ def validate_request(
         encoded = _canonical_json(
             _fingerprint_payload(
                 doc_id, expected_revision, content, sources_upsert,
-                expect_no_prior_producer_write,
+                expect_no_prior_producer_write, producer,
             )
         ).encode("utf-8")
     except UnicodeEncodeError:
@@ -305,6 +306,7 @@ def _fingerprint_payload(
     content: Any,
     sources_upsert: Any,
     expect_no_prior_producer_write: Any,
+    producer: Any = MISSING,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "doc_id": doc_id,
@@ -318,6 +320,10 @@ def _fingerprint_payload(
         payload["sources_upsert"] = sources_upsert
     if expect_no_prior_producer_write is not MISSING:
         payload["expect_no_prior_producer_write"] = expect_no_prior_producer_write
+    # ``producer`` is an argument like any other, so it is in the
+    # fingerprint (msg-867: every argument but the key; msg-1101).
+    if producer is not MISSING:
+        payload["producer"] = producer
     return payload
 
 
@@ -328,12 +334,13 @@ def request_fingerprint(
     content: Any = MISSING,
     sources_upsert: Any = MISSING,
     expect_no_prior_producer_write: Any = MISSING,
+    producer: Any = MISSING,
 ) -> str:
     """``sha256:`` + hex of the canonical JSON of every argument but the key."""
     text = _canonical_json(
         _fingerprint_payload(
             doc_id, expected_revision, content, sources_upsert,
-            expect_no_prior_producer_write,
+            expect_no_prior_producer_write, producer,
         )
     )
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()

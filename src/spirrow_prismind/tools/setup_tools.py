@@ -14,6 +14,8 @@ import tomli_w
 
 import httpx
 
+from ..integrations.postgres_backend import PG_DEFAULTS
+
 from ..models import (
     CheckServicesResult,
     ConfigureResult,
@@ -78,10 +80,35 @@ SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "required": False,
         "sensitive": False,
         "default": "rest",
-        "description_ja": "Memory の保存先（file: ローカル JSON ファイル / rest: REST API / mcp: MCP over SSE）",
-        "benefit_ja": "file は memory_file_path の JSON ファイルに保存（POSIX のみ）。rest / mcp はサーバに届かないと失敗し、ローカルには落ちない",
+        "description_ja": "Memory の保存先（file: ローカル JSON ファイル / rest: REST API / mcp: MCP over SSE / postgres: PostgreSQL）",
+        "benefit_ja": "file は memory_file_path の JSON ファイルに保存（POSIX のみ）。postgres は memory_pg_* の DB に保存。rest / mcp / postgres は届かないと失敗し、ローカルには落ちない",
         "validator": "choice",
-        "allowed_values": ["rest", "mcp", "file"],
+        "allowed_values": ["rest", "mcp", "file", "postgres"],
+    },
+    "services.memory_pg_host": {
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_host"],
+        "description_ja": "PostgreSQL のホスト（memory_server_type = postgres）",
+        "benefit_ja": "", "validator": None,
+    },
+    "services.memory_pg_port": {
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_port"],
+        "description_ja": "PostgreSQL のポート（memory_server_type = postgres）",
+        "benefit_ja": "", "validator": None,
+    },
+    "services.memory_pg_db": {
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_db"],
+        "description_ja": "PostgreSQL の DB 名（memory_server_type = postgres）",
+        "benefit_ja": "", "validator": None,
+    },
+    "services.memory_pg_user": {
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_user"],
+        "description_ja": "PostgreSQL の role（memory_server_type = postgres）",
+        "benefit_ja": "", "validator": None,
+    },
+    "services.memory_pg_password_file": {
+        "required": False, "sensitive": False, "default": PG_DEFAULTS["memory_pg_password_file"],
+        "description_ja": "PostgreSQL のパスワードを置いたファイル（絶対パス、0600、改行で終わる 1 行）。パスワードそのものは config に書かない",
+        "benefit_ja": "", "validator": None,
     },
     "services.memory_file_path": {
         "required": False,
@@ -416,6 +443,8 @@ class SetupTools:
                 detailed,
                 now,
             )
+        elif memory_type == "postgres":
+            memory_status = self._check_memory_postgres(config_data, detailed, now)
         else:
             memory_status = self._check_memory_service(
                 memory_url, memory_type, timeout, detailed, now
@@ -527,6 +556,51 @@ class SetupTools:
             url=path,
             message=message,
             protocol="file" if detailed else "",
+            last_checked=now,
+        )
+
+    def _check_memory_postgres(
+        self, config_data: dict, detailed: bool, now: str
+    ) -> ServiceStatus:
+        """Report the postgres store by opening ``PostgresMemoryBackend``
+        with the config's ``memory_pg_*`` settings, the same way the server
+        does. The message carries the key count only, never a key, a value
+        or the password. Pinned by
+        ``tests/test_postgres_backend.py::TestSetupDiagnostics``."""
+        from ..integrations.memory_client import MemoryBackendError
+        from ..integrations.postgres_backend import (
+            PostgresMemoryBackend,
+            pg_settings_from_services,
+        )
+
+        services = config_data.get("services", {}) if isinstance(config_data, dict) else {}
+        try:
+            # The same parser the server uses (Config.memory_pg_settings).
+            settings = pg_settings_from_services(services)
+        except MemoryBackendError as e:
+            return ServiceStatus(
+                name="Memory Store (postgres)", available=False, url="",
+                message=f"接続設定が不正です: {e}",
+                protocol="postgres" if detailed else "", last_checked=now,
+            )
+        url = f"postgresql://{settings.user}@{settings.host}:{settings.port}/{settings.dbname}"
+        available = False
+        try:
+            backend = PostgresMemoryBackend(settings)
+            try:
+                count = backend.count_keys()
+                available = True
+                message = f"DB に接続できました（{count} キー）。"
+            finally:
+                backend.close()
+        except MemoryBackendError as e:
+            message = f"DB を使えません: {e}"
+        return ServiceStatus(
+            name="Memory Store (postgres)",
+            available=available,
+            url=url,
+            message=message,
+            protocol="postgres" if detailed else "",
             last_checked=now,
         )
 
@@ -676,6 +750,15 @@ class SetupTools:
                 url=file_status.url,
                 protocol="file",
                 status="connected" if file_status.available else "disconnected",
+                last_checked=now,
+            )
+        elif memory_type == "postgres":
+            pg_status = self._check_memory_postgres(config_data, True, now)
+            memory_info = ServiceConnectionInfo(
+                name="Memory Store (postgres)",
+                url=pg_status.url,
+                protocol="postgres",
+                status="connected" if pg_status.available else "disconnected",
                 last_checked=now,
             )
         else:

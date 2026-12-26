@@ -76,25 +76,6 @@ class SessionPartitionError(ValueError):
     """
 
 
-def validate_explicit_user(value: object) -> str:
-    """Check a ``user`` the caller stated explicitly (T-prismind-forward-caller-user).
-
-    An explicit user is never swapped for the server default, so a value that
-    cannot name a partition is refused rather than ignored: anything that is
-    not a string (JSON ``null`` included), ``""``, whitespace only, or a value
-    containing ``:`` (the session-key separator) raises
-    ``SessionPartitionError``. A valid value is returned unchanged -- no
-    trimming or case folding. Pinned by
-    ``tests/test_session_forward_user.py::TestU3StartSessionRejectsInvalidUser``
-    and ``::TestU8WriteToolsRefuseOnlyMismatch::test_e_invalid_user_rejected``.
-    """
-    if not isinstance(value, str) or not value.strip() or ":" in value:
-        raise SessionPartitionError(
-            f"user must be a non-empty string without ':' (got {value!r})"
-        )
-    return value
-
-
 class SessionTools:
     """Tools for managing sessions."""
 
@@ -154,7 +135,6 @@ class SessionTools:
         thread: Optional[str],
         *,
         for_start: bool,
-        require_user: Optional[str] = None,
     ) -> SessionPartition:
         """Fill in the defaults for ``(user, author, thread)`` in one place.
 
@@ -166,33 +146,11 @@ class SessionTools:
         access) for an author-less thread, a whitespace-only thread, or a
         thread containing ``:`` -- pinned by
         ``tests/test_session_thread_partition.py::TestT14RejectedThreadInputs``.
-
-        ``require_user`` is a constraint, never a selector: the user is
-        resolved exactly as without it, and if ``require_user`` is set and
-        differs from that result, ``SessionPartitionError`` is raised before
-        any store access. The returned partition is the one that was compared,
-        so the caller writes under the user it checked. The write tools pass
-        ``require_user`` and never ``user`` (T-prismind-forward-caller-user,
-        msg-362) -- pinned by
-        ``tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch``.
         """
         if for_start:
             resolved_user = user or self.user_name
         else:
             resolved_user = user or self._current_user or self.user_name
-        if require_user is not None:
-            validate_explicit_user(require_user)
-            if require_user != resolved_user:
-                # The resolved user is not named: an unauthenticated caller
-                # must not learn the configured or active user from a
-                # refusal. Pinned by
-                # tests/test_session_forward_user.py::TestU8WriteToolsRefuseOnlyMismatch
-                # (test_b / test_d assert it is absent).
-                raise SessionPartitionError(
-                    f"user {require_user!r} does not match the user this "
-                    "write acts for; the write tools do not select a user "
-                    "partition from the argument"
-                )
         resolved_author = author or ""
         resolved_thread = thread or ""
         try:
@@ -233,8 +191,6 @@ class SessionTools:
         user: Optional[str] = None,
         author: Optional[str] = None,
         thread: Optional[str] = None,
-        *,
-        user_from_caller: bool = False,
     ) -> SessionContext:
         """Start a session and load saved state.
 
@@ -247,29 +203,10 @@ class SessionTools:
                 ``thread_state``; an unwritten thread answers ``none`` with an
                 empty state and is not filled from the author-level record.
 
-            user_from_caller: ``True`` when ``user`` came from an MCP caller
-                (the dispatcher sets it). Direct Python callers leave it
-                ``False`` and keep the behaviour they had before F1.
-
-        With ``user_from_caller`` set, a non-``None`` ``user`` is checked by
-        ``validate_explicit_user`` before any store access. If it differs from
-        the user a start without ``user`` resolves (the configured
-        ``user_name``), the call is a read only: it neither records that user
-        as the server's current user, nor the project or start time, nor
-        writes that user's current-project pointer, so a later save without
-        ``user`` still lands under the server-resolved user
-        (``tests/test_session_forward_user.py::TestU4ExplicitUserNotSticky``).
-        A caller-sent user equal to ``user_name`` tracks the session exactly
-        as an omitted one does
-        (``tests/test_session_forward_user.py::TestU4bMatchingUserKeepsTracking``).
-
         Returns:
             SessionContext with loaded state and recommendations
         """
-        if user_from_caller and user is not None:
-            validate_explicit_user(user)
         part = self._resolve_partition(user, author, thread, for_start=True)
-        track = not (user_from_caller and part.user != self.user_name)
         user = part.user
         author = part.author
         threaded = bool(part.thread)
@@ -349,15 +286,18 @@ class SessionTools:
             project, user, author, part.thread
         )
         
+        # Track session. Keep the timestamp local so a concurrent
+        # start_session on the same instance cannot swap it into this
+        # call's returned context (pinned by
+        # tests/test_session_forward_user.py::
+        # test_start_session_returns_its_own_started_at_when_interleaved).
         started_at = datetime.now()
-        if track:
-            # Track session
-            self._session_start = started_at
-            self._current_project = project
-            self._current_user = user
-
-            # Set as current project
-            self.memory.set_current_project(user, project)
+        self._session_start = started_at
+        self._current_project = project
+        self._current_user = user
+        
+        # Set as current project
+        self.memory.set_current_project(user, project)
         
         # Build context
         if session_state:
@@ -418,8 +358,6 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
-        *,
-        require_user: Optional[str] = None,
     ) -> EndSessionResult:
         """End the session and save state.
 
@@ -433,16 +371,11 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
-            require_user: The user the caller stated. It never selects the
-                partition; a value different from the server-resolved user
-                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             EndSessionResult
         """
-        part = self._resolve_partition(
-            user, author, thread, for_start=False, require_user=require_user
-        )
+        part = self._resolve_partition(user, author, thread, for_start=False)
         # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)
@@ -533,8 +466,6 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
-        *,
-        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Save session state without ending.
 
@@ -550,16 +481,11 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
-            require_user: The user the caller stated. It never selects the
-                partition; a value different from the server-resolved user
-                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(
-            user, author, thread, for_start=False, require_user=require_user
-        )
+        part = self._resolve_partition(user, author, thread, for_start=False)
         # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)
@@ -634,8 +560,6 @@ class SessionTools:
         author: Optional[str] = None,
         thread: Optional[str] = None,
         embodiment: Optional[str] = None,
-        *,
-        require_user: Optional[str] = None,
     ) -> SaveSessionResult:
         """Update progress in the session.
 
@@ -649,16 +573,11 @@ class SessionTools:
             thread: Thread partition under ``author`` ("" = author-level record).
             embodiment: Self-declared runtime form (ADR-2026-05-29-12).
                 ``None`` preserves the existing SessionState.embodiment.
-            require_user: The user the caller stated. It never selects the
-                partition; a value different from the server-resolved user
-                raises ``SessionPartitionError`` before any store access.
 
         Returns:
             SaveSessionResult
         """
-        part = self._resolve_partition(
-            user, author, thread, for_start=False, require_user=require_user
-        )
+        part = self._resolve_partition(user, author, thread, for_start=False)
         # Before any session write; raises EmbodimentValueError (pinned by
         # tests/test_session_embodiment_values.py::TestUnknownValuesRefused).
         validate_embodiment(embodiment)

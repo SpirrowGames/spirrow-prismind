@@ -3,7 +3,7 @@
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 try:
     import tomllib
@@ -29,8 +29,17 @@ class ServicesConfig:
     # "file": the local JSON store at memory_file_path (POSIX only);
     # "rest" / "mcp": a memory server at memory_server_url. No fallback
     # between them: an unreachable server makes memory operations fail.
-    memory_server_type: Literal["rest", "mcp", "file"] = "rest"
+    # "postgres": the memory_kv table reached with the memory_pg_* settings
+    # below; none of them is secret, the password is in its own 0600 file.
+    memory_server_type: Literal["rest", "mcp", "file", "postgres"] = "rest"
     memory_file_path: str = ""  # absolute path; required for "file"
+    # Raw values as written (None = absent). Defaults and validation live in
+    # postgres_backend.pg_settings_from_services, shared with the diagnostics.
+    memory_pg_host: Any = None
+    memory_pg_port: Any = None
+    memory_pg_db: Any = None
+    memory_pg_user: Any = None
+    memory_pg_password_file: Any = None  # absolute path; required for "postgres"
     rag_server_url: str = "http://localhost:8000"
     rag_collection: str = "prismind"
 
@@ -220,6 +229,13 @@ class Config:
                 memory_file_path=data.get("services", {}).get(
                     "memory_file_path", ""
                 ),
+                memory_pg_host=data.get("services", {}).get("memory_pg_host"),
+                memory_pg_port=data.get("services", {}).get("memory_pg_port"),
+                memory_pg_db=data.get("services", {}).get("memory_pg_db"),
+                memory_pg_user=data.get("services", {}).get("memory_pg_user"),
+                memory_pg_password_file=data.get("services", {}).get(
+                    "memory_pg_password_file"
+                ),
                 rag_server_url=data.get("services", {}).get(
                     "rag_server_url", "http://localhost:8000"
                 ),
@@ -276,8 +292,21 @@ class Config:
                 "(must be 'google' or 'filesystem')"
             )
 
-        if self.services.memory_server_type not in ["rest", "mcp", "file"]:
-            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest', 'mcp' or 'file')")
+        if self.services.memory_server_type not in ["rest", "mcp", "file", "postgres"]:
+            errors.append(f"Invalid memory_server_type: {self.services.memory_server_type} (must be 'rest', 'mcp', 'file' or 'postgres')")
+        elif self.services.memory_server_type == "postgres":
+            from .integrations.postgres_backend import PgSettingsError
+
+            try:
+                pw = self.memory_pg_settings.password_file
+            except PgSettingsError as e:
+                errors.append(str(e))
+            else:
+                if not Path(pw).is_absolute():
+                    errors.append(
+                        "memory_server_type 'postgres' needs memory_pg_password_file "
+                        f"to be an absolute path (got {pw!r})"
+                    )
         elif self.services.memory_server_type == "file" and not Path(
             self.services.memory_file_path
         ).is_absolute():
@@ -332,7 +361,7 @@ class Config:
         return self.services.memory_server_url
 
     @property
-    def memory_type(self) -> Literal["rest", "mcp", "file"]:
+    def memory_type(self) -> Literal["rest", "mcp", "file", "postgres"]:
         """Get Memory server protocol type."""
         return self.services.memory_server_type
 
@@ -340,6 +369,20 @@ class Config:
     def memory_file_path(self) -> str:
         """Absolute path of the file store (``memory_server_type = "file"``)."""
         return self.services.memory_file_path
+
+    @property
+    def memory_pg_settings(self) -> "PgSettings":
+        """Connection settings for ``memory_server_type = "postgres"``."""
+        from .integrations.postgres_backend import pg_settings_from_services
+
+        s = self.services
+        return pg_settings_from_services({
+            "memory_pg_host": s.memory_pg_host,
+            "memory_pg_port": s.memory_pg_port,
+            "memory_pg_db": s.memory_pg_db,
+            "memory_pg_user": s.memory_pg_user,
+            "memory_pg_password_file": s.memory_pg_password_file,
+        })
 
     @property
     def user_name(self) -> str:
