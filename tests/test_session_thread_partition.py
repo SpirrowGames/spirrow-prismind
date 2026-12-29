@@ -1058,6 +1058,61 @@ class TestListContextAuthorsResolution:
         assert by["main"]["unresolved_reason"] == "not_found"
 
 
+class TestListContextAuthorsThread:
+    """Each ``list_context_authors`` entry names the record it was taken from
+    (T-list-context-authors-entries-name-their-thread): ``thread == ""`` is the
+    author-level record, anything else the thread whose record it is. Records
+    are written with explicit, distinct ``updated_at`` values (gate advisory 2)
+    and every case is checked through the public tool's return value."""
+
+    def _put(self, store, updated_at, thread="", phase="", author=AUTHOR):
+        # save_session_state stamps updated_at with now(); write the stored
+        # dict directly so the newest record is fixed by the test, not by
+        # the clock.
+        state = SessionState(
+            project=PROJECT, user=DEFAULT_USER, author=author, thread=thread,
+            current_phase=phase,
+        )
+        data = state.to_dict()
+        data["updated_at"] = updated_at
+        store.set(store._session_key(PROJECT, DEFAULT_USER, author, thread), data)
+
+    def _entry(self, server, author=AUTHOR):
+        out = call(server, "list_context_authors", {"project": PROJECT})
+        assert out["success"] is True
+        rows = [a for a in out["authors"] if a["author"] == author]
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    def test_older_author_level_save_gives_the_thread(self, server, store):
+        self._put(store, "2026-12-01T00:00:00", phase="legacy")
+        self._put(store, "2026-12-02T00:00:00", thread="T1", phase="p-T1")
+        entry = self._entry(server)
+        assert entry["thread"] == "T1"
+        assert entry["current_phase"] == "p-T1"
+
+    def test_newer_author_level_save_gives_empty_thread(self, server, store):
+        self._put(store, "2026-12-01T00:00:00", thread="T1", phase="p-T1")
+        self._put(store, "2026-12-02T00:00:00", phase="legacy")
+        entry = self._entry(server)
+        assert "thread" in entry
+        assert entry["thread"] == ""
+        assert entry["current_phase"] == "legacy"
+
+    def test_thread_only_author_is_listed_with_its_thread(self, server, store):
+        self._put(store, "2026-12-01T00:00:00", thread="T7", author="Bohr")
+        entry = self._entry(server, author="Bohr")
+        assert entry["thread"] == "T7"
+
+    def test_thread_and_phase_come_from_the_same_record(self, server, store):
+        self._put(store, "2026-12-01T00:00:00", phase="legacy")
+        self._put(store, "2026-12-02T00:00:00", thread="T1", phase="p-T1")
+        self._put(store, "2026-12-03T00:00:00", thread="T2", phase="p-T2")
+        entry = self._entry(server)
+        assert (entry["thread"], entry["current_phase"]) == ("T2", "p-T2")
+        assert entry["updated_at"].startswith("2026-12-03")
+
+
 class TestT19ExplicitAlias:
     def test_bohr_main_round_trips_under_bohr(self, server, store):
         saved = call(server, "save_session", {

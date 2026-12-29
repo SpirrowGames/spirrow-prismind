@@ -2571,6 +2571,7 @@ class PrismindServer:
                         "identity": a.identity.to_dict() if a.identity else None,
                         "canonical_author": a.canonical_author,
                         "unresolved_reason": a.unresolved_reason,
+                        "thread": a.thread,
                     }
                     for a in result.authors
                 ],
