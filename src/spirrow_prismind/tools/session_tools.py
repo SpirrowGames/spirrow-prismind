@@ -1047,7 +1047,11 @@ class SessionTools:
         caller can avoid duplicates from naming variations and can verify
         whether their own author's context exists.
 
-        One entry per raw ``(user, author)`` pair, as stored: spelling
+        One entry per raw ``(user, author)`` pair: the newest record of that
+        pair across the author-level and thread namespaces, and ``thread``
+        says which record it is (``""`` = the author-level record; pinned by
+        ``tests/test_session_thread_partition.py::TestListContextAuthorsThread``).
+        Pairs are kept as stored: spelling
         variants are not merged, so the variation itself stays visible
         (rev3 §3, msg-554). Each non-empty author is resolved once with the
         ADR-11 resolver (``partition_resolver.resolve_in``) against its
@@ -1126,6 +1130,7 @@ class SessionTools:
                     identity=identity_info,
                     canonical_author=canonical,
                     unresolved_reason=reason,
+                    thread=entry.get("thread", ""),
                 ))
 
             return ContextAuthorsResult(

@@ -249,6 +249,11 @@ class ContextAuthor:
     canonical_author: Optional[str] = None
     # None (resolved, or empty author), "not_found" or "collision".
     unresolved_reason: Optional[str] = None
+    # The record this entry was taken from: "" = the author-level record,
+    # anything else = the thread whose record it is (the newest save per
+    # (user, author) wins, whichever namespace it is in). Pinned by
+    # tests/test_session_thread_partition.py::TestListContextAuthorsThread.
+    thread: str = ""
 
 
 @dataclass

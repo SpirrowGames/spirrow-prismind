@@ -1683,9 +1683,13 @@ class MemoryClient:
                 passes False and joins on the resolved name itself.
 
         Returns:
-            One dict per distinct author, each with ``author`` (empty string for
-            legacy/default contexts), ``user``, ``updated_at``, ``current_task``
-            and ``current_phase``, sorted most-recently-updated first.
+            One dict per distinct ``(user, author)`` pair, each with
+            ``author`` (empty string for legacy/default contexts), ``user``,
+            ``updated_at``, ``current_task``, ``current_phase`` and
+            ``thread``, sorted most-recently-updated first.
+            The entry is the newest record of that ``(user, author)`` across the
+            author-level and thread namespaces; ``thread`` names which one it
+            is (``""`` = the author-level record).
         """
         states = self.get_all_sessions_for_project(project)
         if user:
@@ -1707,6 +1711,7 @@ class MemoryClient:
                 "updated_at": s.updated_at,
                 "current_task": s.current_task,
                 "current_phase": s.current_phase,
+                "thread": s.thread,
                 "identity": None,
             }
             # Join identity record if present. Lookup is cheap (key-based) and

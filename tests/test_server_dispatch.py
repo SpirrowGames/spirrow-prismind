@@ -421,6 +421,7 @@ class TestListContextAuthorsDispatchIdentity:
                     current_task="T1",
                     updated_at=datetime(2026, 5, 28, 0, 0, 0),
                     identity=identity,
+                    thread="T1",
                 ),
                 ContextAuthor(
                     author="other",
@@ -448,6 +449,12 @@ class TestListContextAuthorsDispatchIdentity:
 
         without_ident = result["authors"][1]
         assert without_ident["identity"] is None
+
+        # thread names the record the entry came from; "" (author-level)
+        # is kept in the response, not dropped.
+        assert with_ident["thread"] == "T1"
+        assert "thread" in without_ident
+        assert without_ident["thread"] == ""
 
 
 class TestUpdateTaskDispatchUnaffected:
