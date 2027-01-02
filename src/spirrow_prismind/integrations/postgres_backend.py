@@ -343,3 +343,102 @@ class PostgresMemoryBackend(MemoryBackend):
                 fetch="all",
             )
         return [r[0] for r in rows]
+
+    # -- identity writes (T-prismind-identity-create-atomic rev6) ---------
+
+    IDENTITY_LOCK_CLASS = "prismind-identity"
+
+    def _after_identity_upsert(self) -> None:
+        """Test seam: runs after the identity upsert, before commit. No-op."""
+
+    def write_identity_serialized(
+        self,
+        owner: str,
+        prefix: str,
+        key: str,
+        decide: Any,
+    ) -> Any:
+        """Check-and-write one identity record of ``owner`` as one transaction.
+
+        Design: T-prismind-identity-create-atomic rev6 (msg-1225) D-1. Under
+        ``self._lock`` (taken once; the public ``get`` / ``set`` /
+        ``list_keys`` are not called inside), on the one connection, in one
+        transaction whose isolation level is set to ``READ COMMITTED`` here
+        (not taken from the connection default), these run as separate
+        statements, in this order:
+
+        1. ``pg_advisory_xact_lock(hashtext('prismind-identity'),
+           hashtext(owner))`` -- held until the transaction ends;
+        2. the records under ``prefix`` are listed (a statement after the
+           lock, so a writer that committed while this one waited is seen);
+        3. the current value at ``key`` is read;
+        4. ``decide(records, existing)`` is called -- ``records`` is the list
+           of listed values, ``existing`` the value at ``key`` or ``None``.
+           It returns the value to write, or ``None`` to write nothing, and
+           returns whatever second element the caller wants back as
+           ``(value, outcome)``. ``decide`` must be pure: it must not touch
+           the database or call any method of this backend (the lock is not
+           re-entrant);
+        5. if a value was returned, it is upserted at ``key``;
+        6. commit.
+
+        Any failure (including an exception raised by ``decide``) rolls the
+        whole transaction back and raises; a connection error raises
+        :class:`MemoryBackendError`. Returns ``outcome``.
+
+        Pinned by ``tests/test_identity_serialized_write.py``.
+        """
+        import psycopg
+
+        with self._lock:
+            if self._conn is None or self._conn.closed:
+                self._conn = self.connect()
+            conn = self._conn
+            try:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                            (self.IDENTITY_LOCK_CLASS, owner),
+                        )
+                        cur.execute(
+                            f"SELECT value FROM {TABLE} WHERE starts_with(key, %s) "
+                            "ORDER BY key COLLATE \"C\"",
+                            (prefix,),
+                        )
+                        records = [r[0] for r in cur.fetchall()]
+                        cur.execute(
+                            f"SELECT value FROM {TABLE} WHERE key = %s", (key,)
+                        )
+                        row = cur.fetchone()
+                        existing = row[0] if row is not None else None
+                        value, outcome = decide(records, existing)
+                        if value is not None:
+                            try:
+                                payload = json.dumps(value, ensure_ascii=False)
+                            except (TypeError, ValueError, RecursionError) as e:
+                                raise MemoryBackendError(
+                                    f"value is not JSON-serialisable ({type(e).__name__})"
+                                ) from None
+                            cur.execute(
+                                f"INSERT INTO {TABLE} (key, value, created_at, updated_at) "
+                                "VALUES (%s, %s::jsonb, now(), now()) "
+                                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
+                                "updated_at = now()",
+                                (key, payload),
+                            )
+                            self._after_identity_upsert()
+                return outcome
+            except (psycopg.OperationalError, psycopg.InterfaceError) as e:
+                self._drop()
+                raise MemoryBackendError(
+                    f"postgres connection failed during the identity write "
+                    f"({type(e).__name__}); commit state unknown, not retried"
+                ) from None
+            except psycopg.Error as e:
+                if self._conn is not None and self._conn.closed:
+                    self._drop()
+                raise MemoryBackendError(
+                    f"postgres identity write failed ({type(e).__name__})"
+                ) from None

@@ -31,6 +31,7 @@ from ..models import (
     UpsertIdentityResult,
 )
 from ..integrations.memory_client import (
+    IdentityListUnreadable,
     IdentityListingError,
     MemoryBackendError,
     _identity_to_response_dict,
@@ -1253,6 +1254,23 @@ class SessionTools:
             message=f"identity '{identity_name}' を取得しました。",
         )
 
+    def _write_identity_unserialized(self, owner: str, identity_name: str, decide):
+        """Best-effort path for a store that is not a :class:`MemoryClient`."""
+        try:
+            registered = [
+                i.identity_name for i in self.memory.list_identities(owner)
+                if i.identity_name
+            ]
+        except Exception as e:
+            raise IdentityListUnreadable(e) from e
+        existing = self.memory.get_identity(owner, identity_name)
+        identity, refusal = decide(registered, existing)
+        if identity is not None:
+            result = self.memory.save_identity(identity)
+            if not result.success:
+                raise MemoryBackendError(result.message or "identityの保存に失敗しました。")
+        return refusal
+
     def upsert_identity(
         self,
         identity_name: str,
@@ -1377,83 +1395,55 @@ class SessionTools:
         # so the order of registration does not matter. A collision that
         # involves ``identity_name`` refuses the write; a different spelling
         # is never treated as an update of the existing record. A set that
-        # cannot be read refuses too (fail-closed). The check and the write
-        # are not atomic (best-effort); atomic identity creation is tracked
-        # on T-prismind-identity-create-atomic. Pinned by
-        # ``tests/test_session_thread_partition.py::TestUpsertIdentityInjectivity``.
+        # cannot be read refuses too (fail-closed).
+        #
+        # The judgement (collision + required fields) is the one pure
+        # function ``_decide_identity_write``; where it runs depends on the
+        # store (T-prismind-identity-create-atomic rev6 D-1):
+        # ``MemoryClient.write_identity_checked`` runs it inside one
+        # transaction under a per-owner lock on postgres, and best-effort
+        # (list, read, judge, write as separate calls) on file / rest / mcp.
+        # Pinned by
+        # ``tests/test_session_thread_partition.py::TestUpsertIdentityInjectivity``
+        # and ``tests/test_identity_serialized_write.py``.
+        written: list[Identity] = []
+
+        def decide(registered: list[str], existing: Optional[Identity]):
+            out = _decide_identity_write(
+                owner=owner,
+                identity_name=identity_name,
+                registered=registered,
+                existing=existing,
+                independence_class=independence_class,
+                allowed_roles=allowed_roles,
+                keep_allowed_roles=keep_allowed_roles,
+                persona_description=persona_description,
+            )
+            if out[0] is not None:
+                written.append(out[0])
+                written.append(existing)  # type: ignore[arg-type]
+            return out
+
+        checked = getattr(type(self.memory), "write_identity_checked", None)
         try:
-            registered = [
-                i.identity_name for i in self.memory.list_identities(owner)
-                if i.identity_name
-            ]
-        except Exception as e:
-            logger.error(f"Failed to list identities: {e}")
+            if checked is not None:
+                refusal = self.memory.write_identity_checked(owner, identity_name, decide)
+            else:
+                refusal = self._write_identity_unserialized(owner, identity_name, decide)
+        except IdentityListUnreadable as e:
+            logger.error(f"Failed to list identities: {e.cause}")
             return UpsertIdentityResult(
                 success=False,
-                message=f"identity一覧を読めないため保存しませんでした: {e}",
+                message=f"identity一覧を読めないため保存しませんでした: {e.cause}",
             )
-        collisions = [
-            c for c in check_identity_set(set(registered) | {identity_name})
-            if identity_name in c.names
-        ]
-        if collisions:
-            names = sorted({n for c in collisions for n in c.names})
-            return UpsertIdentityResult(
-                success=False,
-                message=(
-                    f"identity '{identity_name}' は既存の identity と正規化後の名前が衝突するため"
-                    f"保存しませんでした (衝突: {', '.join(names)})。"
-                ),
-            )
-
-        existing = self.memory.get_identity(owner, identity_name)
-
-        if keep_allowed_roles:
-            if existing is None:
-                return UpsertIdentityResult(
-                    success=False,
-                    message=(
-                        "keep_allowed_roles=True は既存 identity の更新時のみ使用できます "
-                        f"(identity '{identity_name}' は未登録)。"
-                    ),
-                )
-            roles = list(existing.allowed_roles)
-        else:
-            if allowed_roles is None:
-                return UpsertIdentityResult(
-                    success=False,
-                    message=(
-                        "allowed_roles は必須です (preserve したい場合は "
-                        "keep_allowed_roles=True を指定してください)。"
-                    ),
-                )
-            roles = list(allowed_roles)
-
-        identity = Identity(
-            identity_name=identity_name,
-            user=owner,
-            allowed_roles=roles,
-            independence_class=independence_class,
-            persona_description=(
-                persona_description
-                if persona_description is not None
-                else (existing.persona_description if existing else "")
-            ),
-            created_at=(existing.created_at if existing else ""),
-        )
-
-        try:
-            result = self.memory.save_identity(identity)
         except Exception as e:
             logger.error(f"Failed to save identity: {e}")
             return UpsertIdentityResult(
                 success=False, message=f"identityの保存に失敗しました: {e}",
             )
-
-        if not result.success:
-            return UpsertIdentityResult(
-                success=False, message=result.message or "identityの保存に失敗しました。",
-            )
+        if refusal is not None:
+            return refusal
+        identity, existing = written[0], written[1]
 
         info = IdentityInfo(
             identity_name=identity.identity_name,
@@ -1475,6 +1465,75 @@ class SessionTools:
                 else f"identity '{identity_name}' を更新しました。"
             ),
         )
+
+
+def _decide_identity_write(
+    *,
+    owner: str,
+    identity_name: str,
+    registered: list[str],
+    existing: Optional[Identity],
+    independence_class: str,
+    allowed_roles: Optional[list[str]],
+    keep_allowed_roles: bool,
+    persona_description: Optional[str],
+) -> tuple[Optional[Identity], Optional[UpsertIdentityResult]]:
+    """The one judgement of an identity write: ``(to_write, None)`` or ``(None, refusal)``.
+
+    Pure: it reads only its arguments and touches no store, so it can run
+    while :meth:`PostgresMemoryBackend.write_identity_serialized` holds its
+    lock (T-prismind-identity-create-atomic rev6 D-1, Obj-6-1/Obj-6-2). It
+    gets the requested attributes too, so the required-field rules
+    (``keep_allowed_roles`` needs an existing record; ``allowed_roles``
+    otherwise required) are judged here with the collision check.
+    """
+    collisions = [
+        c for c in check_identity_set(set(registered) | {identity_name})
+        if identity_name in c.names
+    ]
+    if collisions:
+        names = sorted({n for c in collisions for n in c.names})
+        return None, UpsertIdentityResult(
+            success=False,
+            message=(
+                f"identity '{identity_name}' は既存の identity と正規化後の名前が衝突するため"
+                f"保存しませんでした (衝突: {', '.join(names)})。"
+            ),
+        )
+
+    if keep_allowed_roles:
+        if existing is None:
+            return None, UpsertIdentityResult(
+                success=False,
+                message=(
+                    "keep_allowed_roles=True は既存 identity の更新時のみ使用できます "
+                    f"(identity '{identity_name}' は未登録)。"
+                ),
+            )
+        roles = list(existing.allowed_roles)
+    else:
+        if allowed_roles is None:
+            return None, UpsertIdentityResult(
+                success=False,
+                message=(
+                    "allowed_roles は必須です (preserve したい場合は "
+                    "keep_allowed_roles=True を指定してください)。"
+                ),
+            )
+        roles = list(allowed_roles)
+
+    return Identity(
+        identity_name=identity_name,
+        user=owner,
+        allowed_roles=roles,
+        independence_class=independence_class,
+        persona_description=(
+            persona_description
+            if persona_description is not None
+            else (existing.persona_description if existing else "")
+        ),
+        created_at=(existing.created_at if existing else ""),
+    ), None
 
 
 def _identity_listing_failure_category(error: Exception) -> str:
