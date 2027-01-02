@@ -1232,6 +1232,25 @@ class McpMemoryBackend(MemoryBackend):
 # ===================
 
 
+class IdentityListUnreadable(Exception):
+    """The identity set could not be read reliably before an identity write.
+
+    Raised by :meth:`MemoryClient.write_identity_checked` on both paths, so
+    the caller can tell a listing failure from a write failure. On the
+    best-effort (non-postgres) path ``cause`` is the exception the listing
+    raised. On the serialized postgres path it is raised inside the
+    transaction (which then rolls back) with ``cause`` an
+    :class:`IdentityListingError` naming the validation that failed: a
+    listed or existing record that is not JSON, not an object, names another
+    owner, has no usable ``identity_name``, or is stored under a key that
+    does not match it. Nothing was written.
+    """
+
+    def __init__(self, cause: Exception):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 class MemoryClient:
     """Client for memory operations over one backend.
 
@@ -1565,6 +1584,122 @@ class MemoryClient:
 
         key = self._identity_key(identity.user, identity.identity_name)
         return self.set(key, identity.to_dict())
+
+    @staticmethod
+    def _strict_identity(value: Any, owner: str, index: int, total: int) -> Identity:
+        def bad(what: str) -> IdentityListUnreadable:
+            return IdentityListUnreadable(
+                IdentityListingError(f"identity record {index + 1} of {total} {what}")
+            )
+
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                raise bad("is not JSON") from None
+        if not isinstance(value, dict):
+            raise bad("is not an object")
+        if "user" in value and value["user"] != owner:
+            raise bad("names another owner")
+        name = value.get("identity_name")
+        if not isinstance(name, str) or not name.strip():
+            raise bad("has no usable identity_name")
+        return Identity.from_dict(value)
+
+    def write_identity_checked(self, owner: str, identity_name: str, decide: Any) -> Any:
+        """Judge and write one identity record of ``owner``.
+
+        ``decide(registered_names, existing)`` is a pure function: it gets
+        the ``identity_name`` of every record saved under ``owner`` and the
+        current record of ``identity_name`` (or ``None``), and returns
+        ``(identity_to_write_or_None, outcome)``. It must not touch the
+        store. Timestamps are stamped here (``created_at`` kept from the
+        existing record whenever it has one, whatever ``decide`` put there).
+        A listed or existing record that is not a usable identity raises
+        :class:`IdentityListUnreadable` and nothing is written. Returns
+        ``outcome``.
+
+        Guarantee by backend kind (T-prismind-identity-create-atomic rev5
+        D-3, rev6 D-1):
+
+        - ``postgres``: the listing, the read, ``decide`` and the write run
+          in one transaction under a per-owner advisory lock
+          (:meth:`PostgresMemoryBackend.write_identity_serialized`), so two
+          writers of the same owner are serialised and no new normalised
+          collision is created -- once every process writing identities
+          does so through this path. Collisions that already exist are not
+          repaired; ``decide`` refuses writes to them. A retry of the same
+          name adds no collision and no duplicate record; it does not keep
+          the record's contents unchanged (the later write wins).
+        - ``file`` / ``rest`` / ``mcp``: best-effort -- the listing and the
+          write are separate calls and are not atomic.
+
+        Pinned by ``tests/test_identity_serialized_write.py``.
+        """
+        prefix = f"prismind:identity:{owner}:"
+        key = self._identity_key(owner, identity_name)
+
+        def stamp(identity: Identity, existing: Optional[Identity]) -> Identity:
+            now = datetime.now().isoformat()
+            if existing is not None and existing.created_at:
+                identity.created_at = existing.created_at
+            elif not identity.created_at:
+                identity.created_at = now
+            identity.updated_at = now
+            return identity
+
+        backend = getattr(self, "_backend", None)
+        serial = getattr(backend, "write_identity_serialized", None)
+        if serial is not None:
+            self._require_backend()
+            def raw_decide(records: list, existing_value: Any) -> Any:
+                # Fail-closed: a listed record that is not a usable identity
+                # refuses the write (nothing is skipped), so an unreadable
+                # record cannot drop out of the collision check. Raised
+                # inside the transaction, so it rolls back. Pinned by
+                # tests/test_identity_serialized_write.py::TestSerializedRejectsUnusableRecords.
+                # Each record must also be stored at the key its own
+                # owner/identity_name give (PR #84 round 2 Obj-1): a record
+                # naming itself "Einstein" at ...:Bohr would otherwise hide
+                # "Bohr" from the collision check.
+                names = []
+                for index, (k, v) in enumerate(records):
+                    i = self._strict_identity(v, owner, index, len(records))
+                    if k != self._identity_key(owner, i.identity_name):
+                        raise IdentityListUnreadable(IdentityListingError(
+                            f"identity record {index + 1} of {len(records)} is "
+                            "stored under a key that does not match its identity_name"
+                        ))
+                    names.append(i.identity_name)
+                existing = None
+                if existing_value is not None:
+                    existing = self._strict_identity(existing_value, owner, 0, 1)
+                    if existing.identity_name != identity_name:
+                        raise IdentityListUnreadable(IdentityListingError(
+                            "the existing identity record is stored under a key "
+                            "that does not match its identity_name"
+                        ))
+                identity, outcome = decide(names, existing)
+                if identity is None:
+                    return None, outcome
+                return stamp(identity, existing).to_dict(), outcome
+
+            return serial(owner, prefix, key, raw_decide)
+
+        try:
+            names = [
+                i.identity_name for i in self.list_identities(owner) if i.identity_name
+            ]
+        except Exception as e:
+            raise IdentityListUnreadable(e) from e
+        existing = self.get_identity(owner, identity_name)
+        identity, outcome = decide(names, existing)
+        if identity is not None:
+            stamp(identity, existing)
+            result = self.set(key, identity.to_dict())
+            if not result.success:
+                raise MemoryBackendError(result.message or "identity write failed")
+        return outcome
 
     def delete_identity(self, user: str, identity_name: str) -> MemoryOperationResult:
         """Delete a saved identity record."""
