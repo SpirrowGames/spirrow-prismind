@@ -39,6 +39,16 @@ journalctl -t prismind-healthcheck -g RESTART_EVENT
 両リリース枠の venv は 2026-01-20 に入れたままの mcp 1.25.0 で動いていて、
 どの検査も正常と答えていた。**正本は `uv.lock`**。
 
+**この手順は毎回走らせる。`uv.lock` が前回リリースから動いていなくても省略しない。**
+比べる相手は前回リリースではなく、**入れる先の枠の venv**。2 つの枠は交互に使うので、
+待機枠の venv は前回リリースより古いままのことがある。実際 2027-01-01 のリリースでは、
+前回（`94ac95c`）から `uv.lock` は動いていないのに、待機枠には `psycopg` が無かった。
+venv が lock どおりなら pip は何も入れずに終わる。
+
+抜けてもデプロイは成功と表示されうる。クライアントの初期化は最初のツール呼び出しまで
+行われない ∴ `memory_server_type = "postgres"` で `psycopg` が無くても、起動・`/sse`・
+`tools/list` は通り、ツールを呼んで初めて失敗する。
+
 リリース枠（`releases/spirrow-prismind/<slot>`）の中で:
 
 ```bash
@@ -75,8 +85,6 @@ symlink をたどって live 枠の venv になり、依存が本番側に入る
 cat "$SLOT/venv/lib/python3.11/site-packages/_spirrow_prismind.pth"
 # -> /home/sgadmin/services/spirrow/spirrow-prismind/src （安定パスのままであること）
 ```
-
-`uv.lock` が前回リリースから動いていなければ何もしなくてよい。動いていたら必ず走らせる。
 
 ### プロジェクト自身は入れ直さない
 
