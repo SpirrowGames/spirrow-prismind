@@ -373,7 +373,9 @@ class PostgresMemoryBackend(MemoryBackend):
            lock, so a writer that committed while this one waited is seen);
         3. the current value at ``key`` is read;
         4. ``decide(records, existing)`` is called -- ``records`` is the list
-           of listed values, ``existing`` the value at ``key`` or ``None``.
+           of listed ``(key, value)`` pairs (the key is kept so the caller can
+           check each record against the key it is stored at), ``existing``
+           the value at ``key`` or ``None``.
            It returns the value to write, or ``None`` to write nothing, and
            returns whatever second element the caller wants back as
            ``(value, outcome)``. ``decide`` must be pure: it must not touch
@@ -403,11 +405,11 @@ class PostgresMemoryBackend(MemoryBackend):
                             (self.IDENTITY_LOCK_CLASS, owner),
                         )
                         cur.execute(
-                            f"SELECT value FROM {TABLE} WHERE starts_with(key, %s) "
+                            f"SELECT key, value FROM {TABLE} WHERE starts_with(key, %s) "
                             "ORDER BY key COLLATE \"C\"",
                             (prefix,),
                         )
-                        records = [r[0] for r in cur.fetchall()]
+                        records = [(r[0], r[1]) for r in cur.fetchall()]
                         cur.execute(
                             f"SELECT value FROM {TABLE} WHERE key = %s", (key,)
                         )

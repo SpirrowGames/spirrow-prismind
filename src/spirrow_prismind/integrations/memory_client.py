@@ -1233,11 +1233,17 @@ class McpMemoryBackend(MemoryBackend):
 
 
 class IdentityListUnreadable(Exception):
-    """The identity listing before a best-effort identity write failed.
+    """The identity set could not be read reliably before an identity write.
 
-    Raised by :meth:`MemoryClient.write_identity_checked` (non-postgres
-    path) so the caller can tell a listing failure from a write failure;
-    ``cause`` is the original exception. Nothing was written.
+    Raised by :meth:`MemoryClient.write_identity_checked` on both paths, so
+    the caller can tell a listing failure from a write failure. On the
+    best-effort (non-postgres) path ``cause`` is the exception the listing
+    raised. On the serialized postgres path it is raised inside the
+    transaction (which then rolls back) with ``cause`` an
+    :class:`IdentityListingError` naming the validation that failed: a
+    listed or existing record that is not JSON, not an object, names another
+    owner, has no usable ``identity_name``, or is stored under a key that
+    does not match it. Nothing was written.
     """
 
     def __init__(self, cause: Exception):
@@ -1652,15 +1658,27 @@ class MemoryClient:
                 # record cannot drop out of the collision check. Raised
                 # inside the transaction, so it rolls back. Pinned by
                 # tests/test_identity_serialized_write.py::TestSerializedRejectsUnusableRecords.
+                # Each record must also be stored at the key its own
+                # owner/identity_name give (PR #84 round 2 Obj-1): a record
+                # naming itself "Einstein" at ...:Bohr would otherwise hide
+                # "Bohr" from the collision check.
                 names = []
-                for index, v in enumerate(records):
-                    names.append(
-                        self._strict_identity(v, owner, index, len(records)).identity_name
-                    )
-                existing = (
-                    None if existing_value is None
-                    else self._strict_identity(existing_value, owner, 0, 1)
-                )
+                for index, (k, v) in enumerate(records):
+                    i = self._strict_identity(v, owner, index, len(records))
+                    if k != self._identity_key(owner, i.identity_name):
+                        raise IdentityListUnreadable(IdentityListingError(
+                            f"identity record {index + 1} of {len(records)} is "
+                            "stored under a key that does not match its identity_name"
+                        ))
+                    names.append(i.identity_name)
+                existing = None
+                if existing_value is not None:
+                    existing = self._strict_identity(existing_value, owner, 0, 1)
+                    if existing.identity_name != identity_name:
+                        raise IdentityListUnreadable(IdentityListingError(
+                            "the existing identity record is stored under a key "
+                            "that does not match its identity_name"
+                        ))
                 identity, outcome = decide(names, existing)
                 if identity is None:
                     return None, outcome

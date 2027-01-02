@@ -93,7 +93,7 @@ class _FakeSerialBackend:
     def write_identity_serialized(self, owner, prefix, key, decide):
         self.in_serial = True
         try:
-            records = [v for k, v in sorted(self.data.items()) if k.startswith(prefix)]
+            records = [(k, v) for k, v in sorted(self.data.items()) if k.startswith(prefix)]
             value, outcome = decide(records, self.data.get(key))
             self.decided_inside.append(True)
             if value is not None:
@@ -152,6 +152,24 @@ class TestSerializedRejectsUnusableRecords:
     def test_malformed_listed_record_refuses_and_store_unchanged(self, bad, request_name):
         b = _FakeSerialBackend()
         b.data["prismind:identity:u:Bohr"] = bad
+        before = json.dumps(b.data, sort_keys=True)
+        result = _upsert(_tools(_client_with(b)), request_name, "u")
+        assert result.success is False
+        assert "一覧を読めない" in result.message
+        assert json.dumps(b.data, sort_keys=True) == before
+
+
+class TestSerializedRejectsKeyNameMismatch:
+    """PR #84 round 2 Obj-1: a record stored under a key that does not match
+    its own identity_name refuses the write, for the exact name and for a
+    normalised alternate spelling; storage is unchanged."""
+
+    @pytest.mark.parametrize("request_name", ["Bohr", " bohr ", "Einstein"])
+    def test_mismatched_record_refuses_and_store_unchanged(self, request_name):
+        b = _FakeSerialBackend()
+        b.data["prismind:identity:u:Bohr"] = Identity(
+            identity_name="Einstein", user="u", independence_class="main-chain",
+        ).to_dict()
         before = json.dumps(b.data, sort_keys=True)
         result = _upsert(_tools(_client_with(b)), request_name, "u")
         assert result.success is False
