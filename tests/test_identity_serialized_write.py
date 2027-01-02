@@ -136,6 +136,148 @@ class TestUpsertUsesSerializedPath:
         assert b.data["prismind:identity:u:Bohr"]["allowed_roles"] == ["naysayer"]
 
 
+class TestSerializedRejectsUnusableRecords:
+    """PR #84 round 1 Obj-1: a listed record that is not a usable identity
+    refuses the write; it never drops out of the collision check."""
+
+    @pytest.mark.parametrize("bad", [
+        pytest.param("broken", id="jsonb-string-not-json"),
+        pytest.param(json.dumps(["x"]), id="jsonb-string-not-object"),
+        pytest.param([1, 2], id="not-object"),
+        pytest.param({"identity_name": "  ", "user": "u"}, id="blank-name"),
+        pytest.param({"user": "u"}, id="no-name"),
+        pytest.param({"identity_name": "Bohr", "user": "other"}, id="other-owner"),
+    ])
+    @pytest.mark.parametrize("request_name", ["Bohr", " bohr "])
+    def test_malformed_listed_record_refuses_and_store_unchanged(self, bad, request_name):
+        b = _FakeSerialBackend()
+        b.data["prismind:identity:u:Bohr"] = bad
+        before = json.dumps(b.data, sort_keys=True)
+        result = _upsert(_tools(_client_with(b)), request_name, "u")
+        assert result.success is False
+        assert "一覧を読めない" in result.message
+        assert json.dumps(b.data, sort_keys=True) == before
+
+
+class TestTimestampPrecedence:
+    """PR #84 round 1 Obj-2: the existing record's created_at wins over one
+    supplied by ``decide``."""
+
+    def test_existing_created_at_wins_over_callback(self):
+        b = _FakeSerialBackend()
+        key = "prismind:identity:u:Bohr"
+        b.data[key] = Identity(
+            identity_name="Bohr", user="u", independence_class="main-chain",
+            created_at="2025-01-01T00:00:00",
+        ).to_dict()
+        client = _client_with(b)
+
+        def decide(names, existing):
+            return Identity(
+                identity_name="Bohr", user="u", independence_class="main-chain",
+                created_at="2026-01-01T00:00:00",
+            ), "ok"
+
+        assert client.write_identity_checked("u", "Bohr", decide) == "ok"
+        assert b.data[key]["created_at"] == "2025-01-01T00:00:00"
+
+    def test_new_record_keeps_or_stamps_created_at(self):
+        b = _FakeSerialBackend()
+        client = _client_with(b)
+
+        def decide(names, existing):
+            assert existing is None
+            return Identity(identity_name="Bohr", user="u", independence_class="main-chain"), "ok"
+
+        client.write_identity_checked("u", "Bohr", decide)
+        assert b.data["prismind:identity:u:Bohr"]["created_at"]
+
+
+class _FakeCursor:
+    def __init__(self, log):
+        self.log = log
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        self.log.append(sql)
+        self._last = sql
+
+    def fetchall(self):
+        return []
+
+    def fetchone(self):
+        return None
+
+
+class _CommitLost:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import psycopg
+
+        if exc_type is None:
+            self.conn.commits_attempted += 1
+            self.conn.closed = True
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+        return False
+
+
+class _FakeConn:
+    def __init__(self):
+        self.closed = False
+        self.log: list[str] = []
+        self.commits_attempted = 0
+        self.close_calls = 0
+
+    def transaction(self):
+        return _CommitLost(self)
+
+    def cursor(self):
+        return _FakeCursor(self.log)
+
+    def close(self):
+        self.close_calls += 1
+
+
+class TestCommitStateUnknown:
+    """PR #84 round 1 Obj-3: a connection lost while the transaction commits
+    drops the connection, reports an unknown commit state, and replays
+    neither the decision nor the upsert."""
+
+    def test_connection_lost_on_commit_is_reported_and_not_replayed(self):
+        from spirrow_prismind.integrations.memory_client import MemoryBackendError
+        from spirrow_prismind.integrations.postgres_backend import PostgresMemoryBackend
+
+        b = PostgresMemoryBackend.__new__(PostgresMemoryBackend)
+        b._lock = threading.Lock()
+        conn = _FakeConn()
+        b._conn = conn
+        b.connect = lambda: pytest.fail("reconnected (the write was replayed)")
+        decisions = []
+
+        def decide(records, existing):
+            decisions.append((records, existing))
+            return {"identity_name": "Bohr", "user": "u"}, "ok"
+
+        with pytest.raises(MemoryBackendError, match="commit state unknown"):
+            b.write_identity_serialized("u", "prismind:identity:u:", "prismind:identity:u:Bohr", decide)
+
+        assert len(decisions) == 1
+        assert sum(1 for q in conn.log if q.startswith("INSERT")) == 1
+        assert conn.commits_attempted == 1
+        assert b._conn is None and conn.close_calls == 1
+
+
 # ---------------------------------------------------------------- postgres
 
 
@@ -234,7 +376,8 @@ class TestAgainstPostgres:
         finally:
             e2.set()
             ta.join(timeout=30)
-            tb.join(timeout=30)
+            if tb.ident is not None:
+                tb.join(timeout=30)
         assert blocked, "B was not observed waiting on the advisory lock"
         assert results["a"].success is True
         assert results["b"].success is False and "Bohr" in results["b"].message
@@ -294,6 +437,7 @@ class TestAgainstPostgres:
         finally:
             e2.set()
             ta.join(timeout=30)
-            tb.join(timeout=30)
+            if tb.ident is not None:
+                tb.join(timeout=30)
         assert b_done_while_a_held
         assert results["a"].success is True and results["b"].success is True

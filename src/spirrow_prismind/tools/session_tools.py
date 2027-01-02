@@ -1264,12 +1264,12 @@ class SessionTools:
         except Exception as e:
             raise IdentityListUnreadable(e) from e
         existing = self.memory.get_identity(owner, identity_name)
-        identity, refusal = decide(registered, existing)
+        identity, outcome = decide(registered, existing)
         if identity is not None:
             result = self.memory.save_identity(identity)
             if not result.success:
                 raise MemoryBackendError(result.message or "identityの保存に失敗しました。")
-        return refusal
+        return outcome
 
     def upsert_identity(
         self,
@@ -1406,10 +1406,8 @@ class SessionTools:
         # Pinned by
         # ``tests/test_session_thread_partition.py::TestUpsertIdentityInjectivity``
         # and ``tests/test_identity_serialized_write.py``.
-        written: list[Identity] = []
-
         def decide(registered: list[str], existing: Optional[Identity]):
-            out = _decide_identity_write(
+            identity, refusal = _decide_identity_write(
                 owner=owner,
                 identity_name=identity_name,
                 registered=registered,
@@ -1419,17 +1417,16 @@ class SessionTools:
                 keep_allowed_roles=keep_allowed_roles,
                 persona_description=persona_description,
             )
-            if out[0] is not None:
-                written.append(out[0])
-                written.append(existing)  # type: ignore[arg-type]
-            return out
+            if identity is None:
+                return None, refusal
+            return identity, _IdentityWritten(identity=identity, existing=existing)
 
         checked = getattr(type(self.memory), "write_identity_checked", None)
         try:
             if checked is not None:
-                refusal = self.memory.write_identity_checked(owner, identity_name, decide)
+                outcome = self.memory.write_identity_checked(owner, identity_name, decide)
             else:
-                refusal = self._write_identity_unserialized(owner, identity_name, decide)
+                outcome = self._write_identity_unserialized(owner, identity_name, decide)
         except IdentityListUnreadable as e:
             logger.error(f"Failed to list identities: {e.cause}")
             return UpsertIdentityResult(
@@ -1441,9 +1438,9 @@ class SessionTools:
             return UpsertIdentityResult(
                 success=False, message=f"identityの保存に失敗しました: {e}",
             )
-        if refusal is not None:
-            return refusal
-        identity, existing = written[0], written[1]
+        if not isinstance(outcome, _IdentityWritten):
+            return outcome
+        identity, existing = outcome.identity, outcome.existing
 
         info = IdentityInfo(
             identity_name=identity.identity_name,
@@ -1466,6 +1463,14 @@ class SessionTools:
             ),
         )
 
+
+
+@dataclass(frozen=True)
+class _IdentityWritten:
+    """Outcome of an accepted identity write: the record written and the one it replaced."""
+
+    identity: Identity
+    existing: Optional[Identity]
 
 def _decide_identity_write(
     *,

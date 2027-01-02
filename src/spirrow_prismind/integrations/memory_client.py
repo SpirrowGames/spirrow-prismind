@@ -1580,14 +1580,24 @@ class MemoryClient:
         return self.set(key, identity.to_dict())
 
     @staticmethod
-    def _identity_from_value(value: Any) -> Optional[Identity]:
+    def _strict_identity(value: Any, owner: str, index: int, total: int) -> Identity:
+        def bad(what: str) -> IdentityListUnreadable:
+            return IdentityListUnreadable(
+                IdentityListingError(f"identity record {index + 1} of {total} {what}")
+            )
+
         if isinstance(value, str):
             try:
                 value = json.loads(value)
             except json.JSONDecodeError:
-                return None
+                raise bad("is not JSON") from None
         if not isinstance(value, dict):
-            return None
+            raise bad("is not an object")
+        if "user" in value and value["user"] != owner:
+            raise bad("names another owner")
+        name = value.get("identity_name")
+        if not isinstance(name, str) or not name.strip():
+            raise bad("has no usable identity_name")
         return Identity.from_dict(value)
 
     def write_identity_checked(self, owner: str, identity_name: str, decide: Any) -> Any:
@@ -1598,7 +1608,10 @@ class MemoryClient:
         current record of ``identity_name`` (or ``None``), and returns
         ``(identity_to_write_or_None, outcome)``. It must not touch the
         store. Timestamps are stamped here (``created_at`` kept from the
-        existing record). Returns ``outcome``.
+        existing record whenever it has one, whatever ``decide`` put there).
+        A listed or existing record that is not a usable identity raises
+        :class:`IdentityListUnreadable` and nothing is written. Returns
+        ``outcome``.
 
         Guarantee by backend kind (T-prismind-identity-create-atomic rev5
         D-3, rev6 D-1):
@@ -1622,10 +1635,10 @@ class MemoryClient:
 
         def stamp(identity: Identity, existing: Optional[Identity]) -> Identity:
             now = datetime.now().isoformat()
-            if not identity.created_at:
-                identity.created_at = (
-                    existing.created_at if existing and existing.created_at else now
-                )
+            if existing is not None and existing.created_at:
+                identity.created_at = existing.created_at
+            elif not identity.created_at:
+                identity.created_at = now
             identity.updated_at = now
             return identity
 
@@ -1634,12 +1647,20 @@ class MemoryClient:
         if serial is not None:
             self._require_backend()
             def raw_decide(records: list, existing_value: Any) -> Any:
+                # Fail-closed: a listed record that is not a usable identity
+                # refuses the write (nothing is skipped), so an unreadable
+                # record cannot drop out of the collision check. Raised
+                # inside the transaction, so it rolls back. Pinned by
+                # tests/test_identity_serialized_write.py::TestSerializedRejectsUnusableRecords.
                 names = []
-                for v in records:
-                    i = self._identity_from_value(v)
-                    if i is not None and i.identity_name:
-                        names.append(i.identity_name)
-                existing = self._identity_from_value(existing_value)
+                for index, v in enumerate(records):
+                    names.append(
+                        self._strict_identity(v, owner, index, len(records)).identity_name
+                    )
+                existing = (
+                    None if existing_value is None
+                    else self._strict_identity(existing_value, owner, 0, 1)
+                )
                 identity, outcome = decide(names, existing)
                 if identity is None:
                     return None, outcome
